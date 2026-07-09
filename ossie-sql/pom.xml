@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>bi.saiku.ossie</groupId>
+        <artifactId>ossie-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>ossie-sql</artifactId>
+    <packaging>jar</packaging>
+
+    <name>ossie-sql</name>
+    <description>Apache Calcite adapter + shelf-state query engine over Open Semantic Interchange
+        semantic models.
+
+        Takes an ossie-core OssieDocument + a JDBC URL for any relational warehouse (Postgres,
+        Snowflake, BigQuery, DuckDB, H2, MySQL, ClickHouse, ...) and gives you:
+
+        - A JDBC connection you can run raw SQL against — the OSI datasets appear as virtual
+          Calcite schemas / tables backed by the warehouse.
+        - A typed shelf-state query builder (OssieQuery) that composes rows, columns, values,
+          filters, sorts, and limits against the semantic model and executes them via the
+          same Calcite planner.
+
+        The point: agents, BI tools, and apps that want to query an Ossie semantic model against
+        any warehouse can depend on this library instead of reimplementing the translator + join
+        rule + Calcite plumbing.</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>bi.saiku.ossie</groupId>
+            <artifactId>ossie-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.calcite</groupId>
+            <artifactId>calcite-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.google.guava</groupId>
+            <artifactId>guava</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-source-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-javadoc-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>com.diffplug.spotless</groupId>
+                <artifactId>spotless-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>
