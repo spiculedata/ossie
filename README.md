@@ -70,12 +70,39 @@ var doc = new OssieDocument();
 new OssieYamlWriter().write(doc, Paths.get("my-model.ossie.yaml"));
 ```
 
+Resolve AI-context synonyms to canonical entity names, without writing
+your own tree walk:
+
+```java
+import bi.saiku.ossie.OssieSynonymIndex;
+
+var model = doc.getSemanticModel().get(0);
+var metrics = OssieSynonymIndex.buildMetricIndex(model);
+// If the LLM (or the user) said "revenue" or "top-line" or "REVENUE",
+// resolve it to the canonical metric name declared in the YAML.
+String canonical = OssieSynonymIndex.resolve("revenue", metrics);
+// → "net_revenue" (assuming the metric declared that synonym)
+```
+
+Reject documents at unknown spec versions — useful in CI or when you
+want to fail fast on drift:
+
+```java
+var doc = new OssieYamlReader()
+    .setStrictVersion(true)
+    .read(Paths.get("model.ossie.yaml"));
+// Throws UnsupportedOssieVersionException if the version isn't in
+// OssieYamlReader.SUPPORTED_VERSIONS.
+```
+
 ## Compatibility
 
-- **OSI spec versions** — DTOs cover the v0.1.x and v0.2.x wire
-  formats. Version strings on documents are not validated at read time;
-  future spec additions are ignored via
-  `@JsonIgnoreProperties(ignoreUnknown = true)`.
+- **OSI spec versions** — the DTO tree covers the v0.1.x and v0.2.x
+  wire formats. `OssieYamlReader.SUPPORTED_VERSIONS` names the exact
+  versions the reader knows about. Unknown top-level and per-entity
+  fields are silently ignored (`@JsonIgnoreProperties(ignoreUnknown =
+  true)`), so additive spec changes round-trip without breaking older
+  consumers.
 - **JDK** — 21+.
 - **dbt Core** — reads `target/osi_document.json` from dbt 1.12 and up
   verbatim.
