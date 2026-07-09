@@ -4,6 +4,7 @@
  */
 package bi.saiku.ossie.model;
 
+import bi.saiku.ossie.model.ontology.OntologyEntry;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -19,7 +20,7 @@ import java.util.List;
  * up the value from the emitted YAML to route to the right parser.
  */
 @JsonInclude(JsonInclude.Include.NON_EMPTY)
-@JsonPropertyOrder({"version", "semantic_model"})
+@JsonPropertyOrder({"version", "ontology", "semantic_model"})
 public class OssieDocument {
     /**
      * Ossie spec version this document conforms to. Bump when the exporter starts emitting
@@ -51,6 +52,19 @@ public class OssieDocument {
     @JsonProperty("ontology_mappings")
     private List<OntologyMapping> ontologyMappings = new ArrayList<>();
 
+    /**
+     * Top-level {@code ontology:} block from OSI v0.2.x. Each entry pairs a concept (named entity)
+     * with its out-bound relationships — attributes to primitive types, associations to other
+     * concepts, and derived relationships. Unlike {@code semantic_model:} (SQL-adjacent) and
+     * {@code ontology_mappings:} (bridging), this block is the pure knowledge-graph shape and
+     * can appear standalone in documents produced by ontology-first modelling tools.
+     *
+     * <p>Empty for documents that don't declare an ontology — Jackson's {@code NON_EMPTY}
+     * inclusion drops the field on serialisation in that case.
+     */
+    @JsonProperty("ontology")
+    private List<OntologyEntry> ontology = new ArrayList<>();
+
     public String getVersion() {
         return version;
     }
@@ -73,6 +87,14 @@ public class OssieDocument {
 
     public void setOntologyMappings(List<OntologyMapping> v) {
         this.ontologyMappings = v == null ? new ArrayList<>() : v;
+    }
+
+    public List<OntologyEntry> getOntology() {
+        return ontology;
+    }
+
+    public void setOntology(List<OntologyEntry> v) {
+        this.ontology = v == null ? new ArrayList<>() : v;
     }
 
     /**
