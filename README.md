@@ -84,6 +84,26 @@ String canonical = OssieSynonymIndex.resolve("revenue", metrics);
 // → "net_revenue" (assuming the metric declared that synonym)
 ```
 
+Walk the knowledge-graph half of the spec — concepts, their
+attributes, and their associations to other concepts. Useful for
+consumers that want an entity-level view of the model (an LLM
+prompt-builder that names the entities before drilling into their
+SQL representation, or a schema browser that surfaces the concept
+graph alongside the tables):
+
+```java
+for (var entry : doc.getOntology()) {
+    var concept = entry.getConcept();
+    System.out.println("concept: " + concept.getName() +
+        " (id-by: " + concept.getIdentifyBy() + ")");
+    for (var rel : entry.getRelationships()) {
+        System.out.println("  " + rel.getName() + " → " +
+            rel.getRoles().get(0).getConcept() +
+            " (" + rel.getMultiplicity() + ")");
+    }
+}
+```
+
 Reject documents at unknown spec versions — useful in CI or when you
 want to fail fast on drift:
 
