@@ -2,8 +2,9 @@
  *   Copyright 2026 Spicule Ltd
  *   Apache License, Version 2.0.
  */
-package org.saiku.service.schema.ossie;
+package bi.saiku.ossie;
 
+import bi.saiku.ossie.model.OssieDocument;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
@@ -11,7 +12,6 @@ import com.fasterxml.jackson.dataformat.yaml.YAMLGenerator;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.Writer;
-import org.saiku.service.schema.ossie.model.OssieDocument;
 
 /**
  * Serialise an {@link OssieDocument} tree as Ossie-flavoured YAML.

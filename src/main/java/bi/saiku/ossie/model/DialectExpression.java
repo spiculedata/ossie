@@ -2,7 +2,7 @@
  *   Copyright 2026 Spicule Ltd
  *   Apache License, Version 2.0.
  */
-package org.saiku.service.schema.ossie.model;
+package bi.saiku.ossie.model;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 

@@ -2,14 +2,14 @@
  *   Copyright 2026 Spicule Ltd
  *   Apache License, Version 2.0.
  */
-package org.saiku.service.schema.ossie;
+package bi.saiku.ossie;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import bi.saiku.ossie.model.OssieDocument;
 import org.junit.jupiter.api.Test;
-import org.saiku.service.schema.ossie.model.OssieDocument;
 
 /**
  * Round-trip validation: the same YAML shape emitted by {@link OssieYamlWriter} must deserialise

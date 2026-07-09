@@ -2,8 +2,9 @@
  *   Copyright 2026 Spicule Ltd
  *   Apache License, Version 2.0.
  */
-package org.saiku.service.schema.ossie;
+package bi.saiku.ossie;
 
+import bi.saiku.ossie.model.OssieDocument;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
@@ -12,7 +13,6 @@ import java.io.InputStream;
 import java.io.Reader;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import org.saiku.service.schema.ossie.model.OssieDocument;
 
 /**
  * Load an {@link OssieDocument} from Ossie-flavoured YAML.

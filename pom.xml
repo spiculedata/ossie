@@ -3,63 +3,92 @@
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
-    <parent>
-        <groupId>org.saikuanalytics</groupId>
-        <artifactId>saiku-core</artifactId>
-        <version>4.6.0</version>
-    </parent>
 
+    <groupId>bi.saiku.ossie</groupId>
     <artifactId>ossie-core</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
     <packaging>jar</packaging>
-    <name>ossie - core (Ossie / OSI DTOs + YAML/JSON reader-writer)</name>
-    <description>Zero-dependency-beyond-Jackson library for reading, writing, and validating
-        Apache Ossie (Open Semantic Interchange) semantic model documents.
 
-        Provides:
+    <name>ossie-core</name>
+    <description>Zero-dependency-beyond-Jackson library for reading, writing, and round-tripping
+        Apache Ossie (Open Semantic Interchange) semantic model documents on the JVM.
+
+        Ships:
         - Immutable-ish DTO tree (SemanticModel, Dataset, Field, Metric, Relationship,
           Expression, AiContext, CustomExtension, OssieDocument) modelling the OSI
           v0.1.x / 0.2.x wire format.
-        - OssieYamlReader — reads YAML *or* JSON (Jackson YAMLMapper accepts both) into
-          the DTO tree. Consumes dbt Core 1.12's target/osi_document.json directly.
-        - OssieYamlWriter — writes a JSON-Schema-validated Ossie YAML back out;
-          bundled osi-schema.json validates against apache/ossie 0.2.0.dev0.
+        - OssieYamlReader — reads YAML *or* JSON (Jackson YAMLMapper accepts both). Consumes
+          dbt Core 1.12's target/osi_document.json directly.
+        - OssieYamlWriter — emits Ossie YAML.
 
-        Intended to be independently consumable by any JVM tool that needs to read
-        or emit Ossie semantic models — Saiku uses it, but it's designed to have
-        zero coupling to Saiku, Spring, Calcite, or Mondrian.
+        Designed for use outside Saiku: no Spring, no JAX-RS, no Mondrian, no Calcite.
+        Any JVM tool that needs to read or emit OSI semantic models can depend on it.</description>
+    <url>https://github.com/spiculedata/ossie</url>
 
-        Tracking issue: saiku#1396 (library extraction). L1 = in-tree module; L2+
-        publishes to Maven Central / OSSRH.</description>
+    <licenses>
+        <license>
+            <name>Apache License, Version 2.0</name>
+            <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+            <distribution>repo</distribution>
+        </license>
+    </licenses>
+
+    <organization>
+        <name>Spicule Ltd</name>
+        <url>https://spicule.co.uk</url>
+    </organization>
+
+    <developers>
+        <developer>
+            <name>Spicule Ltd</name>
+            <email>hello@spicule.co.uk</email>
+            <organization>Spicule Ltd</organization>
+            <organizationUrl>https://spicule.co.uk</organizationUrl>
+        </developer>
+    </developers>
+
+    <scm>
+        <connection>scm:git:https://github.com/spiculedata/ossie.git</connection>
+        <developerConnection>scm:git:git@github.com:spiculedata/ossie.git</developerConnection>
+        <url>https://github.com/spiculedata/ossie</url>
+        <tag>HEAD</tag>
+    </scm>
+
+    <issueManagement>
+        <system>GitHub</system>
+        <url>https://github.com/spiculedata/ossie/issues</url>
+    </issueManagement>
 
     <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.release>21</maven.compiler.release>
+        <jackson.version>2.18.6</jackson.version>
+        <junit.version>5.11.3</junit.version>
+        <json-schema-validator.version>1.5.9</json-schema-validator.version>
     </properties>
 
     <dependencies>
-        <!-- Jackson core + databind — DTO serialisation / deserialisation. -->
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
+            <version>${jackson.version}</version>
         </dependency>
-
-        <!-- YAML backend for Jackson — reads OSI YAML AND OSI JSON
-             (YAML is a JSON superset). -->
         <dependency>
             <groupId>com.fasterxml.jackson.dataformat</groupId>
             <artifactId>jackson-dataformat-yaml</artifactId>
+            <version>${jackson.version}</version>
         </dependency>
 
-        <!-- test-scoped: JSON Schema validator used by OssieYamlWriterTest to
-             confirm emitted YAML matches the bundled apache/ossie JSON schema.
-             Not needed at runtime — Jackson does the serialisation. -->
         <dependency>
             <groupId>com.networknt</groupId>
             <artifactId>json-schema-validator</artifactId>
+            <version>${json-schema-validator.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
+            <version>${junit.version}</version>
             <scope>test</scope>
         </dependency>
     </dependencies>
@@ -69,17 +98,123 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
-                <!-- Root pom pins compiler-plugin 3.1 + source/target 1.6 which
-                     doesn't understand the modern <release> flag. Pin 3.13.0
-                     locally (matches saiku-sql / saiku-service) so Java 21
-                     features compile cleanly. Don't 'fix' the root pom — other
-                     modules deliberately stay on the old surface. -->
                 <version>3.13.0</version>
                 <configuration>
                     <release>${maven.compiler.release}</release>
                     <encoding>UTF-8</encoding>
                 </configuration>
             </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.5.4</version>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-source-plugin</artifactId>
+                <version>3.3.1</version>
+                <executions>
+                    <execution>
+                        <id>attach-sources</id>
+                        <goals>
+                            <goal>jar-no-fork</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-javadoc-plugin</artifactId>
+                <version>3.11.2</version>
+                <configuration>
+                    <doclint>none</doclint>
+                    <notimestamp>true</notimestamp>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>attach-javadocs</id>
+                        <goals>
+                            <goal>jar</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>com.diffplug.spotless</groupId>
+                <artifactId>spotless-maven-plugin</artifactId>
+                <version>3.7.0</version>
+                <configuration>
+                    <java>
+                        <palantirJavaFormat>
+                            <version>2.66.0</version>
+                        </palantirJavaFormat>
+                        <removeUnusedImports/>
+                        <toggleOffOn/>
+                    </java>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>spotless-check</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>check</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
         </plugins>
     </build>
+
+    <distributionManagement>
+        <repository>
+            <id>github</id>
+            <name>GitHub Packages</name>
+            <url>https://maven.pkg.github.com/spiculedata/ossie</url>
+        </repository>
+        <snapshotRepository>
+            <id>github</id>
+            <name>GitHub Packages</name>
+            <url>https://maven.pkg.github.com/spiculedata/ossie</url>
+        </snapshotRepository>
+    </distributionManagement>
+
+    <profiles>
+        <profile>
+            <id>release</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-gpg-plugin</artifactId>
+                        <version>3.2.7</version>
+                        <executions>
+                            <execution>
+                                <id>sign-artifacts</id>
+                                <phase>verify</phase>
+                                <goals>
+                                    <goal>sign</goal>
+                                </goals>
+                                <configuration>
+                                    <gpgArguments>
+                                        <arg>--pinentry-mode</arg>
+                                        <arg>loopback</arg>
+                                    </gpgArguments>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.sonatype.central</groupId>
+                        <artifactId>central-publishing-maven-plugin</artifactId>
+                        <version>0.8.0</version>
+                        <extensions>true</extensions>
+                        <configuration>
+                            <publishingServerId>central</publishingServerId>
+                            <autoPublish>false</autoPublish>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>
