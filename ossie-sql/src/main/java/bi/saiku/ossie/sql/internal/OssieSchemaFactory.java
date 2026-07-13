@@ -8,12 +8,16 @@ import bi.saiku.ossie.OssieYamlReader;
 import bi.saiku.ossie.model.OssieDocument;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Locale;
 import java.util.Map;
 import javax.sql.DataSource;
 import org.apache.calcite.adapter.jdbc.JdbcSchema;
 import org.apache.calcite.schema.Schema;
 import org.apache.calcite.schema.SchemaFactory;
 import org.apache.calcite.schema.SchemaPlus;
+import org.apache.calcite.sql.SqlDialectFactory;
+import org.apache.calcite.sql.SqlDialectFactoryImpl;
+import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
 
 /**
  * Calcite entry point for the Ossie semantic layer.
@@ -136,11 +140,23 @@ public class OssieSchemaFactory implements SchemaFactory {
         if (jdbcUrl != null && !jdbcUrl.isBlank()) {
             DataSource ds = JdbcSchema.dataSource(jdbcUrl, null, jdbcUser, jdbcPassword);
             hiddenName = "__" + name + "_jdbc";
+            // Pick the pushdown SQL dialect. Calcite's default factory can't identify DuckDB
+            // (reached here via the Quack wire driver, jdbc:quack:), so it falls back to a dialect
+            // that unparses string casts as `CAST(x AS VARCHAR(n) CHARACTER SET "ISO-8859-1")` —
+            // valid ANSI, but DuckDB rejects the CHARACTER SET clause, so every query carrying a
+            // text-column filter fails at execution. DuckDB is Postgres-compatible on the wire and
+            // Calcite's Postgres dialect omits the charset, so force it for quack/duckdb URLs and
+            // leave every other warehouse on the default auto-detection.
+            String lowerUrl = jdbcUrl.toLowerCase(Locale.ROOT);
+            SqlDialectFactory dialectFactory = SqlDialectFactoryImpl.INSTANCE;
+            if (lowerUrl.startsWith("jdbc:quack") || lowerUrl.startsWith("jdbc:duckdb")) {
+                dialectFactory = metaData -> PostgresqlSqlDialect.DEFAULT;
+            }
             // Register the JdbcSchema directly under the root using SchemaPlus.add so Calcite's
             // planner can find it by name when resolving ViewTable SQL that references it. Note
             // the JdbcSchema is registered with parent=null via SchemaPlus.add — Calcite fills
             // in the parent reference when it installs the sub-schema.
-            jdbc = JdbcSchema.create(parentSchema, hiddenName, ds, null, null);
+            jdbc = JdbcSchema.create(parentSchema, hiddenName, ds, dialectFactory, null, null);
             parentSchema.add(hiddenName, jdbc);
         }
         OssieSchema schema = new OssieSchema(chosen, jdbc, hiddenName);
