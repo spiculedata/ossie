@@ -10,8 +10,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Locale;
+import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
+import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
@@ -33,6 +35,11 @@ import org.slf4j.LoggerFactory;
  * <p>Escaping also assumes the JDBC connection's {@code characterEncoding} matches the server's
  * {@code character_set_client} (Connector/J keeps them in step by default), so the server reads
  * each escaped character as the one written.
+ *
+ * <p>For the same reason a {@code LIKE} without {@code ESCAPE} is written with {@code ESCAPE ''}
+ * ({@link LikeEscapeUnparse}): MySQL's default {@code LIKE} escape is a backslash. With {@code
+ * NO_BACKSLASH_ESCAPES} it has none (and rejects {@code ESCAPE ''}), so the {@code LIKE} is left as
+ * is.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -83,6 +90,12 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
                     e.getMessage());
             return true;
         }
+    }
+
+    @Override
+    public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+        if (backslashEscapes && LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
+        super.unparseCall(writer, call, leftPrec, rightPrec);
     }
 
     @Override

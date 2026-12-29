@@ -531,6 +531,12 @@ dialect with string literals escaped as MySQL reads them (backslashes
 included), for documents of every version; when the server's `sql_mode`
 includes `NO_BACKSLASH_ESCAPES`, only quotes are doubled.
 
+A `LIKE` without `ESCAPE` has no escape character (only `%` and `_` are
+special). On Postgres, H2 and MySQL / MariaDB, which read a backslash in
+a pattern as an escape by default, it is pushed down as
+`LIKE pattern ESCAPE ''`, for documents of every version (on MySQL with
+`NO_BACKSLASH_ESCAPES`, which has no default escape, it is left as is).
+
 ---
 
 ## OSSIE_SQL_2026 semantics
