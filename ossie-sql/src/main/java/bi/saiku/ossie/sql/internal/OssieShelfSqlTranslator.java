@@ -57,7 +57,36 @@ public final class OssieShelfSqlTranslator {
     private static final Set<String> KNOWN_AGGS = Set.of("SUM", "AVG", "MIN", "MAX", "COUNT");
     private static final Pattern OUTER_AGG = Pattern.compile("^\\s*(SUM|AVG|MIN|MAX|COUNT)\\s*\\((.*)\\)\\s*$");
 
+    /**
+     * Writes shelf filter values into the SQL text. A writer may return a placeholder that is
+     * replaced later, so the text it returns may be copied into several places of a query.
+     */
+    public interface FilterValueWriter {
+
+        /** SQL for one non-null filter value. */
+        String write(String value);
+
+        /**
+         * SQL for an IN filter: {@code column} is the filtered expression's SQL and {@code values}
+         * the (non-empty) list of values, which may contain nulls.
+         */
+        default String writeIn(String column, List<String> values) {
+            List<String> items = new ArrayList<>();
+            for (String v : values) items.add(v == null ? "NULL" : write(v));
+            return column + " IN (" + String.join(", ", items) + ")";
+        }
+    }
+
+    /**
+     * Every filter value as a SQL string literal (quotes doubled). Calcite converts the literal to
+     * the type of the column it is compared with, so {@code '007'} stays text against a VARCHAR
+     * column and becomes a number against a numeric one. Calcite reads string literals as
+     * ISO-8859-1, so a value outside it only works as a bind parameter.
+     */
+    public static final FilterValueWriter STRING_LITERALS = OssieShelfSqlTranslator::stringLiteral;
+
     private final TargetEngine engine;
+    private final FilterValueWriter filterValues;
 
     /** Translator for an unknown warehouse; portable expressions get engine-neutral rewrites. */
     public OssieShelfSqlTranslator() {
@@ -66,7 +95,25 @@ public final class OssieShelfSqlTranslator {
 
     /** @param engine warehouse that portable (OSSIE_SQL_2026) expressions are rewritten for */
     public OssieShelfSqlTranslator(TargetEngine engine) {
+        this(engine, STRING_LITERALS);
+    }
+
+    private OssieShelfSqlTranslator(TargetEngine engine, FilterValueWriter filterValues) {
         this.engine = engine == null ? TargetEngine.OTHER : engine;
+        this.filterValues = filterValues == null ? STRING_LITERALS : filterValues;
+    }
+
+    /**
+     * This translator, writing filter values with {@code writer} ({@link #STRING_LITERALS} by
+     * default). A writer may keep per-translation state, so use a fresh one per translation.
+     */
+    public OssieShelfSqlTranslator withFilterValues(FilterValueWriter writer) {
+        return new OssieShelfSqlTranslator(engine, writer);
+    }
+
+    /** {@code value} as a SQL string literal, single quotes doubled. */
+    public static String stringLiteral(String value) {
+        return "'" + value.replace("'", "''") + "'";
     }
 
     /** Translate against a legacy-shaped model (no document version). */
@@ -257,10 +304,7 @@ public final class OssieShelfSqlTranslator {
             case "GTE":
                 return col + " >= " + literal(f.getValue());
             case "IN":
-                if (f.getValues().isEmpty()) return "1 = 0";
-                List<String> lits = new ArrayList<>();
-                for (String v : f.getValues()) lits.add(literal(v));
-                return col + " IN (" + String.join(", ", lits) + ")";
+                return inList(col, f.getValues());
             case "BETWEEN":
                 if (f.getValues().size() < 2) throw new IllegalArgumentException("BETWEEN filter requires two values");
                 return col + " BETWEEN " + literal(f.getValues().get(0)) + " AND "
@@ -274,10 +318,15 @@ public final class OssieShelfSqlTranslator {
         }
     }
 
+    private String inList(String col, List<String> values) {
+        if (values.isEmpty()) return "1 = 0";
+        return filterValues.writeIn(col, values);
+    }
+
+    /** A filter value as SQL: written by {@link #filterValues}, whatever the column type. */
     private String literal(String v) {
         if (v == null) return "NULL";
-        if (v.matches("-?\\d+(\\.\\d+)?")) return v;
-        return "'" + v.replace("'", "''") + "'";
+        return filterValues.write(v);
     }
 
     private String normalizedDirection(String dir) {

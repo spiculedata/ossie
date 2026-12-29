@@ -71,8 +71,10 @@
         <guava.version>33.4.8-jre</guava.version>
         <h2.version>2.3.232</h2.version>
         <slf4j.version>2.0.16</slf4j.version>
-        <!-- Test-scope JDBC driver for the DuckDB DATE_TRUNC tests. -->
+        <!-- Test-scope JDBC drivers for the DuckDB DATE_TRUNC and filter round-trip tests. -->
         <duckdb.version>1.1.3</duckdb.version>
+        <mysql-connector.version>9.1.0</mysql-connector.version>
+        <postgresql.version>42.7.15</postgresql.version>
     </properties>
 
     <dependencyManagement>
@@ -133,6 +135,24 @@
                 <groupId>org.duckdb</groupId>
                 <artifactId>duckdb_jdbc</artifactId>
                 <version>${duckdb.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.mysql</groupId>
+                <artifactId>mysql-connector-j</artifactId>
+                <version>${mysql-connector.version}</version>
+                <exclusions>
+                    <!-- Only the X DevAPI needs it, and its protobuf 4 replaces the protobuf 3
+                         classes Avatica loads. -->
+                    <exclusion>
+                        <groupId>com.google.protobuf</groupId>
+                        <artifactId>protobuf-java</artifactId>
+                    </exclusion>
+                </exclusions>
+            </dependency>
+            <dependency>
+                <groupId>org.postgresql</groupId>
+                <artifactId>postgresql</artifactId>
+                <version>${postgresql.version}</version>
             </dependency>
         </dependencies>
     </dependencyManagement>

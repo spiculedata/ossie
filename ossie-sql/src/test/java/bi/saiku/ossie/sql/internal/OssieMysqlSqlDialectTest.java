@@ -1,0 +1,104 @@
+/*
+ *   Copyright 2026 Spicule Ltd
+ *   Apache License, Version 2.0.
+ */
+package bi.saiku.ossie.sql.internal;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+
+import java.lang.reflect.Proxy;
+import java.sql.DatabaseMetaData;
+import org.apache.calcite.sql.SqlDialect;
+import org.apache.calcite.sql.SqlLiteral;
+import org.apache.calcite.sql.parser.SqlParserPos;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+class OssieMysqlSqlDialectTest {
+
+    private static final SqlDialect ESCAPING = OssieMysqlSqlDialect.create(mysqlMetaData(), true);
+    private static final SqlDialect NO_BACKSLASH_ESCAPES = OssieMysqlSqlDialect.create(mysqlMetaData(), false);
+
+    @Test
+    void stringLiteralsEscapeBackslashesAndQuotes() {
+        assertEquals("'plain'", ESCAPING.quoteStringLiteral("plain"));
+        assertEquals("'O''Brien'", ESCAPING.quoteStringLiteral("O'Brien"));
+        assertEquals("'a\\\\b'", ESCAPING.quoteStringLiteral("a\\b"));
+        assertEquals("'a\\\\''b'", ESCAPING.quoteStringLiteral("a\\'b"));
+        assertEquals("'ends\\\\'", ESCAPING.quoteStringLiteral("ends\\"));
+        assertEquals("'nul\\0char'", ESCAPING.quoteStringLiteral("nul\u0000char"));
+        assertEquals("'100%_'", ESCAPING.quoteStringLiteral("100%_"));
+    }
+
+    @Test
+    void charLiteralsUnparseThroughTheEscapingQuote() {
+        SqlLiteral literal = SqlLiteral.createCharString("a\\'b", SqlParserPos.ZERO);
+        assertEquals("'a\\\\''b'", literal.toSqlString(ESCAPING).getSql());
+    }
+
+    @Test
+    void withNoBackslashEscapesOnlyQuotesAreDoubled() {
+        assertEquals("'a\\''b'", NO_BACKSLASH_ESCAPES.quoteStringLiteral("a\\'b"));
+        assertEquals("'nul\u0000char'", NO_BACKSLASH_ESCAPES.quoteStringLiteral("nul\u0000char"));
+    }
+
+    @Test
+    void sqlModeDecidesWhetherBackslashesAreEscapes() {
+        assertEquals(true, OssieMysqlSqlDialect.backslashEscapes("STRICT_TRANS_TABLES,ONLY_FULL_GROUP_BY"));
+        assertEquals(true, OssieMysqlSqlDialect.backslashEscapes(""));
+        assertEquals(false, OssieMysqlSqlDialect.backslashEscapes("ANSI_QUOTES,NO_BACKSLASH_ESCAPES"));
+        assertEquals(false, OssieMysqlSqlDialect.backslashEscapes("no_backslash_escapes"));
+    }
+
+    @Test
+    void unknownSqlModeAssumesBackslashEscapes() {
+        assertEquals("'a\\\\b'", OssieMysqlSqlDialect.create(mysqlMetaData()).quoteStringLiteral("a\\b"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "jdbc:mysql://host/db, 0.3.0.dev0",
+        "jdbc:mysql://host/db, 0.2.0.dev0",
+        "jdbc:mysql://host/db, ",
+        "jdbc:mariadb://host/db, 0.3.0.dev0",
+        "jdbc:mariadb://host/db, 0.1.1",
+    })
+    void mysqlAndMariaDbPushDownWithTheEscapingDialect(String url, String version) {
+        SqlDialect dialect = OssieSqlDialects.forJdbcUrl(url, version).create(mysqlMetaData());
+        assertInstanceOf(OssieMysqlSqlDialect.class, dialect);
+        assertEquals("'a\\\\''b'", dialect.quoteStringLiteral("a\\'b"));
+        assertEquals("`T`", dialect.quoteIdentifier("T"));
+    }
+
+    @Test
+    void otherEnginesKeepTheirDialects() {
+        SqlDialect pg = OssieSqlDialects.forJdbcUrl("jdbc:postgresql://h/db", "0.3.0.dev0")
+                .create(mysqlMetaData());
+        assertEquals("'a\\''b'", pg.quoteStringLiteral("a\\'b"));
+        assertEquals("'a\\''b'", OssieSqlDialects.DUCKDB.quoteStringLiteral("a\\'b"));
+        assertEquals("'a\\''b'", OssieSqlDialects.H2.quoteStringLiteral("a\\'b"));
+    }
+
+    /** Metadata of a MySQL server with no live connection behind it. */
+    private static DatabaseMetaData mysqlMetaData() {
+        return (DatabaseMetaData) Proxy.newProxyInstance(
+                OssieMysqlSqlDialectTest.class.getClassLoader(),
+                new Class<?>[] {DatabaseMetaData.class},
+                (proxy, method, args) -> {
+                    Class<?> type = method.getReturnType();
+                    return switch (method.getName()) {
+                        case "getDatabaseProductName" -> "MySQL";
+                        case "getDatabaseProductVersion" -> "8.4.0";
+                        case "getDatabaseMajorVersion" -> 8;
+                        case "getIdentifierQuoteString" -> "`";
+                        case "nullsAreSortedLow" -> true;
+                        default ->
+                            type == boolean.class
+                                    ? Boolean.FALSE
+                                    : type == int.class ? Integer.valueOf(0) : type == String.class ? "" : null;
+                    };
+                });
+    }
+}

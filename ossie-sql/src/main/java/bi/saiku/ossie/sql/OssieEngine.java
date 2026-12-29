@@ -8,6 +8,7 @@ import bi.saiku.ossie.OssieYamlReader;
 import bi.saiku.ossie.model.OssieDocument;
 import bi.saiku.ossie.model.SemanticModel;
 import bi.saiku.ossie.sql.internal.DatasetSources;
+import bi.saiku.ossie.sql.internal.FilterParameters;
 import bi.saiku.ossie.sql.internal.OssieConnections;
 import bi.saiku.ossie.sql.internal.OssieShelfSqlTranslator;
 import bi.saiku.ossie.sql.internal.OssieTypeSystem;
@@ -110,8 +111,14 @@ public final class OssieEngine implements AutoCloseable {
     }
 
     /**
-     * Compile a shelf-state query to SQL without executing it. Useful for previews / auditing —
-     * the returned string is the exact SQL {@link #execute(OssieQuery)} would dispatch to Calcite.
+     * Compile a shelf-state query to SQL without executing it, for previews and auditing. The
+     * returned SQL is readable and runnable: it is what {@link #execute(OssieQuery)} runs, except
+     * that every filter value appears as a string literal (quotes doubled), which Calcite converts
+     * to the type of the column it is compared with.
+     *
+     * <p>{@link #execute(OssieQuery)} does not run this text as is: it passes filter values on
+     * character columns as bind parameters and writes the others as literals of the column's type
+     * (see {@link FilterParameters}).
      */
     public String compile(OssieQuery query) {
         return translator.translate(query, semantic, document.getVersion());
@@ -119,13 +126,17 @@ public final class OssieEngine implements AutoCloseable {
 
     /**
      * Execute a shelf-state query and return typed records. Opens a fresh JDBC connection for
-     * the duration of the call; closes it before returning.
+     * the duration of the call; closes it before returning. Filter values on character columns
+     * are bound as parameters, so they reach the warehouse unchanged; {@link
+     * OssieResult#getGeneratedSql()} carries the {@link #compile(OssieQuery)} preview.
      */
     public OssieResult execute(OssieQuery query) throws SQLException {
         String sql = compile(query);
         long start = System.currentTimeMillis();
         try (Connection conn = openConnection();
-                PreparedStatement stmt = conn.prepareStatement(sql);
+                PreparedStatement stmt = FilterParameters.prepare(conn, values -> translator
+                        .withFilterValues(values)
+                        .translate(query, semantic, document.getVersion()));
                 ResultSet rs = stmt.executeQuery()) {
             return materialise(sql, rs, System.currentTimeMillis() - start, metricKeys(query));
         }
