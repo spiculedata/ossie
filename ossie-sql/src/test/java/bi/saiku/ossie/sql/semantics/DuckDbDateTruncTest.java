@@ -59,6 +59,8 @@ class DuckDbDateTruncTest {
               - {name: ts_plus_month, expression: {sql: "DATE_TRUNC('month', ts + INTERVAL '1' HOUR)"}}
               - {name: ms_plus_month, expression: {sql: "DATE_TRUNC('month', ms + INTERVAL '1' HOUR)"}}
               - {name: ns_minus_day, expression: {sql: "DATE_TRUNC('day', ns - INTERVAL '1' HOUR)"}}
+              - {name: ts_plus_days_hour, expression: {sql: "DATE_TRUNC('hour', ts + INTERVAL '2' DAY)"}}
+              - {name: ts_plus_year_month, expression: {sql: "DATE_TRUNC('month', ts + INTERVAL '1' YEAR)"}}
             """
                     + precisionFields("ms") + precisionFields("ns");
 
@@ -205,6 +207,9 @@ class DuckDbDateTruncTest {
         assertEquals(List.of("2024-08-01 00:00:00.0", "1999-12-01 00:00:00.0", "null"), column("ts_plus_month"));
         assertEquals(List.of("2024-08-01T00:00", "1999-12-01T00:00"), timestamps("ms_plus_month"));
         assertEquals(List.of("2024-08-17T00:00", "1999-12-26T00:00"), timestamps("ns_minus_day"));
+        // An operand ending in an interval literal must not merge with the unit (DAY TO HOUR).
+        assertEquals(List.of("2024-08-19 13:00:00.0", "1999-12-28 23:00:00.0", "null"), column("ts_plus_days_hour"));
+        assertEquals(List.of("2025-08-01 00:00:00.0", "2000-12-01 00:00:00.0", "null"), column("ts_plus_year_month"));
     }
 
     private static List<String> timestamps(String field) throws Exception {

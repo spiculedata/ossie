@@ -170,6 +170,24 @@ class EngineFunctionRewriteTest {
                 column("DATE_TRUNC('day', ts - INTERVAL '1' HOUR)", H2).get(0));
     }
 
+    /** An operand ending in an interval literal must not merge with the unit ({@code DAY TO HOUR}). */
+    @Test
+    void dateTruncOfAnOperandEndingInAnIntervalOnH2() throws Exception {
+        assertEquals(
+                "2024-08-19 13:00:00.0",
+                column("DATE_TRUNC('hour', ts + INTERVAL '2' DAY)", H2).get(0));
+        assertEquals(
+                "2025-08-01 00:00:00.0",
+                column("DATE_TRUNC('month', ts + INTERVAL '1' YEAR)", H2).get(0));
+    }
+
+    @Test
+    void mysqlQuarterOfAnOperandEndingInAnInterval() {
+        String quarter = pushed("DATE_TRUNC('quarter', D1 + INTERVAL '2' DAY)", MYSQL, MY);
+        assertTrue(
+                quarter.contains("DATE_FORMAT((`D1` + INTERVAL '2' DAY), '%Y-01-01') + INTERVAL '3' MONTH"), quarter);
+    }
+
     @Test
     void mysqlQuarterFormComputesTheQuarterStart() throws Exception {
         // The MySQL quarter expansion (a CASE over the year's start) evaluated on H2.

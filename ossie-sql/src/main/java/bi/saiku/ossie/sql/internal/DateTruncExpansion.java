@@ -43,7 +43,9 @@ final class DateTruncExpansion {
     private static final String PARTS = "year, quarter, month, week, day, hour, minute, second";
 
     private static final String MONTH = "EXTRACT(MONTH FROM {0})";
-    private static final String YEAR_START = "FLOOR({0} TO YEAR)";
+    // The operand is parenthesised in every FLOOR template, so an operand ending in an interval
+    // literal (x + INTERVAL '2' DAY) does not re-parse as a compound interval (DAY TO HOUR).
+    private static final String YEAR_START = "FLOOR(({0}) TO YEAR)";
 
     /** MySQL quarter start: the year's start plus the months before the quarter. */
     private static final String MYSQL_QUARTER = "CASE WHEN " + MONTH + " <= 3 THEN " + YEAR_START
@@ -75,7 +77,7 @@ final class DateTruncExpansion {
                     + " MySQL and H2 but the warehouse engine is not recognised from its JDBC URL");
         }
         String template =
-                engine == TargetEngine.MYSQL && part.equals("quarter") ? MYSQL_QUARTER : "FLOOR({0} TO " + unit + ")";
+                engine == TargetEngine.MYSQL && part.equals("quarter") ? MYSQL_QUARTER : "FLOOR(({0}) TO " + unit + ")";
         return Sql2026Shuttle.Templates.build(template, call.operand(1));
     }
 }
