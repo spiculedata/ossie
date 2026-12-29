@@ -6,6 +6,7 @@ package bi.saiku.ossie;
 
 import bi.saiku.ossie.model.OssieDocument;
 import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonDeserializer;
@@ -13,6 +14,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.deser.DeserializationProblemHandler;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.dataformat.yaml.JacksonYAMLParseException;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import java.io.IOException;
 import java.io.InputStream;
@@ -22,6 +24,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import org.yaml.snakeyaml.LoaderOptions;
+import org.yaml.snakeyaml.error.YAMLException;
 
 /**
  * Loads an {@link OssieDocument} from Ossie YAML or JSON.
@@ -42,6 +46,11 @@ import java.util.Set;
  * <p>By default, the {@code version:} field is accepted as-is. Callers that need to reject documents
  * at unknown spec versions can opt in with {@link #setStrictVersion(boolean)} — the reader then
  * throws {@link UnsupportedOssieVersionException} on a mismatch.
+ *
+ * <p><b>Rejected documents.</b> Reading throws {@link IOException} for a repeated YAML key, a
+ * document over {@link #MAX_DOCUMENT_CODE_POINTS}, a relationship whose {@code from_columns} and
+ * {@code to_columns} differ in length, and two datasets of one model whose names differ only in
+ * case: each of these has no single meaning.
  */
 public final class OssieYamlReader {
 
@@ -52,13 +61,33 @@ public final class OssieYamlReader {
      */
     public static final Set<String> SUPPORTED_VERSIONS = OssieVersions.SUPPORTED;
 
+    /**
+     * Largest document the reader accepts, in Unicode code points (32 Mi, about 32 MB of ASCII).
+     * SnakeYAML's own default of 3 Mi rejects large but legitimate models; a limit stays so a
+     * runaway input fails fast instead of exhausting memory.
+     */
+    public static final int MAX_DOCUMENT_CODE_POINTS = 32 * 1024 * 1024;
+
     private final ObjectMapper yaml;
     private boolean strictVersion = false;
 
     public OssieYamlReader() {
-        this.yaml = new ObjectMapper(new YAMLFactory());
+        this.yaml = new ObjectMapper(yamlFactory());
         this.yaml.disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         this.yaml.enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+    }
+
+    /**
+     * YAML parsing as the reader needs it: a repeated key is an error (the last value would
+     * otherwise win silently) and the size limit is {@link #MAX_DOCUMENT_CODE_POINTS}.
+     */
+    private static YAMLFactory yamlFactory() {
+        LoaderOptions options = new LoaderOptions();
+        options.setCodePointLimit(MAX_DOCUMENT_CODE_POINTS);
+        return YAMLFactory.builder()
+                .loaderOptions(options)
+                .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+                .build();
     }
 
     /**
@@ -77,20 +106,46 @@ public final class OssieYamlReader {
 
     public OssieDocument read(Path yamlPath) throws IOException {
         try (InputStream in = Files.newInputStream(yamlPath)) {
-            return bind(yaml.readTree(in));
+            return readTree(() -> yaml.readTree(in));
         }
     }
 
     public OssieDocument read(InputStream stream) throws IOException {
-        return bind(yaml.readTree(stream));
+        return readTree(() -> yaml.readTree(stream));
     }
 
     public OssieDocument read(Reader reader) throws IOException {
-        return bind(yaml.readTree(reader));
+        return readTree(() -> yaml.readTree(reader));
     }
 
     public OssieDocument readString(String yamlText) throws IOException {
-        return bind(yaml.readTree(yamlText));
+        return readTree(() -> yaml.readTree(yamlText));
+    }
+
+    private interface TreeSource {
+        JsonNode read() throws IOException;
+    }
+
+    private OssieDocument readTree(TreeSource source) throws IOException {
+        OssieDocument doc = bind(parse(source));
+        OssieDocumentChecks.check(doc);
+        return doc;
+    }
+
+    /** Parses the YAML, naming the reader's size limit when a document exceeds it. */
+    private static JsonNode parse(TreeSource source) throws IOException {
+        try {
+            return source.read();
+        } catch (JacksonYAMLParseException e) {
+            if (e.getCause() instanceof YAMLException cause
+                    && String.valueOf(cause.getMessage()).contains("exceeds the limit")) {
+                throw new IOException(
+                        "Ossie document is larger than the reader's limit of " + MAX_DOCUMENT_CODE_POINTS
+                                + " code points (OssieYamlReader.MAX_DOCUMENT_CODE_POINTS)",
+                        e);
+            }
+            throw e;
+        }
     }
 
     private OssieDocument bind(JsonNode tree) throws IOException {
