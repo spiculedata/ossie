@@ -33,9 +33,13 @@ import org.apache.calcite.sql.type.SqlTypeName;
  *       type. For a DATE or TIMESTAMP operand, {@link #duckDbPrepare} (the dialect's {@code
  *       prepareUnparse}, where operand types are known) substitutes {@code time_bucket(INTERVAL 'n
  *       unit', d)}, which keeps the operand's type; its default origins (2000-01-03, a Monday, for
- *       day-based widths; 2000-01-01 for months and years) make its buckets the calendar's. Any
- *       other operand, such as a TIMESTAMPTZ, keeps {@code date_trunc}, which returns its type and
- *       truncates in the session time zone ({@code time_bucket} would truncate in UTC).
+ *       day-based widths; 2000-01-01 for months and years) make its buckets the calendar's.
+ *       <p>An operand Calcite only knows as ANY (DuckDB's TIMESTAMPTZ, TIMESTAMP_S, TIMESTAMP_MS
+ *       and TIMESTAMP_NS, which its JDBC driver reports without a standard type) becomes {@code
+ *       (date_trunc('unit', d) + (d - d))}: adding the zero interval {@code d - d} turns a DATE
+ *       result back into a TIMESTAMP, keeps a TIMESTAMPTZ (truncated in the session time zone, where
+ *       {@code time_bucket} would truncate in UTC), and keeps NULL.
+ *       <p>Any other operand keeps the PostgreSQL dialect's {@code date_trunc}.
  * </ul>
  */
 final class DatetimeFloorUnparse {
@@ -88,25 +92,61 @@ final class DatetimeFloorUnparse {
             };
 
     /**
+     * DuckDB's {@code date_trunc} plus a zero interval, {@code (date_trunc('unit', d) + (d - d))}, in
+     * place of a {@code FLOOR(d TO unit)} of an untyped operand; see {@link #duckDbPrepare}. Operands:
+     * the timestamp, and the FLOOR unit.
+     */
+    static final SqlFunction DUCKDB_DATE_TRUNC_KEEPING_TYPE =
+            new SqlFunction(
+                    "DATE_TRUNC",
+                    SqlKind.OTHER_FUNCTION,
+                    ReturnTypes.ARG0,
+                    null,
+                    OperandTypes.ANY_ANY,
+                    SqlFunctionCategory.TIMEDATE) {
+                @Override
+                public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                    TimeUnitRange unit = ((SqlLiteral) call.operand(1)).getValueAs(TimeUnitRange.class);
+                    SqlWriter.Frame sum = writer.startList("(", ")");
+                    SqlWriter.Frame truncation = writer.startFunCall("DATE_TRUNC");
+                    writer.literal("'" + unit.name() + "'");
+                    writer.sep(",", true);
+                    call.operand(0).unparse(writer, 0, 0);
+                    writer.endFunCall(truncation);
+                    writer.sep("+");
+                    SqlWriter.Frame zero = writer.startList("(", ")");
+                    call.operand(0).unparse(writer, 0, 0);
+                    writer.sep("-");
+                    call.operand(0).unparse(writer, 0, 0);
+                    writer.endList(zero);
+                    writer.endList(sum);
+                }
+            };
+
+    /**
      * For the DuckDB dialect's {@code prepareUnparse}: a {@code FLOOR(d TO unit)} of a DATE or
-     * TIMESTAMP (without time zone) becomes {@link #DUCKDB_TIME_BUCKET}; anything else is returned
-     * as is (a FLOOR of another type then unparses as {@code date_trunc}).
+     * TIMESTAMP (without time zone) becomes {@link #DUCKDB_TIME_BUCKET}, and one of an operand
+     * Calcite types as ANY becomes {@link #DUCKDB_DATE_TRUNC_KEEPING_TYPE}; anything else is
+     * returned as is (a FLOOR of another type then unparses as {@code date_trunc}).
      */
     static RexNode duckDbPrepare(RexNode rex) {
         if (!(rex instanceof RexCall call) || call.getKind() != SqlKind.FLOOR) return rex;
         if (call.getOperands().size() != 2) return rex;
-        SqlTypeName operandType = call.getOperands().get(0).getType().getSqlTypeName();
-        if (operandType != SqlTypeName.DATE && operandType != SqlTypeName.TIMESTAMP) return rex;
         if (!(call.getOperands().get(1) instanceof RexLiteral unitLiteral)) return rex;
         Object unit = unitLiteral.getValue();
         if (!(unit instanceof TimeUnitRange range) || !DUCKDB_WIDTHS.containsKey(range)) return rex;
-        return new TimeBucketCall(call);
+        SqlTypeName operandType = call.getOperands().get(0).getType().getSqlTypeName();
+        return switch (operandType) {
+            case DATE, TIMESTAMP -> new DuckDbFloorCall(call, DUCKDB_TIME_BUCKET);
+            case ANY -> new DuckDbFloorCall(call, DUCKDB_DATE_TRUNC_KEEPING_TYPE);
+            default -> rex;
+        };
     }
 
-    /** A call of {@link #DUCKDB_TIME_BUCKET} with the type and operands of a FLOOR call. */
-    private static final class TimeBucketCall extends RexCall {
-        TimeBucketCall(RexCall floor) {
-            super(floor.getType(), DUCKDB_TIME_BUCKET, floor.getOperands());
+    /** A call of {@code function} with the type and operands of a FLOOR call. */
+    private static final class DuckDbFloorCall extends RexCall {
+        DuckDbFloorCall(RexCall floor, SqlFunction function) {
+            super(floor.getType(), function, floor.getOperands());
         }
     }
 

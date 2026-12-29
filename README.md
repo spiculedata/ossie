@@ -430,7 +430,7 @@ expression for the target engine (detected from the JDBC URL) before Calcite pla
 | `ROUND` half away from zero | spec equivalent (`SIGN`/`FLOOR`) | spec equivalent | native | native |
 | `GREATEST`/`LEAST` NULL if any argument is NULL | `CASE` | `CASE` | `CASE` | `CASE` |
 | `DAYOFWEEK` is ISO (Mon 1 .. Sun 7): `DAYOFWEEK(d)`, `EXTRACT`, `DATE_PART` | `EXTRACT(ISODOW)` | shifted `DAYOFWEEK()` | `EXTRACT(ISODOW)` | `EXTRACT(ISODOW)` |
-| `DATE_TRUNC(part, d)`, weeks start on Monday, operand's type kept | `DATE_TRUNC` | `DATE_FORMAT` (ISO `%x%v` weeks; quarter from the year's start) | `time_bucket` (DATE, TIMESTAMP); `date_trunc` in the session zone (TIMESTAMPTZ) | `DATE_TRUNC` (`ISO_WEEK`) |
+| `DATE_TRUNC(part, d)`, weeks start on Monday, operand's type kept | `DATE_TRUNC` | `DATE_FORMAT` (ISO `%x%v` weeks; quarter from the year's start) | `time_bucket` (see below) | `DATE_TRUNC` (`ISO_WEEK`) |
 | `DATEDIFF` counts boundaries crossed | calendar parts / Julian day | same | same | same |
 | ASC NULLS LAST, DESC NULLS FIRST by default (see below) | native | `IS NULL` sort key | explicit `NULLS FIRST` | explicit clause |
 
@@ -440,6 +440,18 @@ the dividend, so its dividend gets six places (Calcite pushes `CAST(x AS DECIMAL
 `month`, `week`, `day`, `hour`, `minute` and `second` as a string literal; any other part is
 rejected. It is rewritten to Calcite's `FLOOR(d TO unit)`, which each pushdown dialect prints as
 the warehouse's truncation.
+
+DuckDB's own `date_trunc` turns the date parts of a TIMESTAMP into a DATE and the clock parts of a
+DATE into a TIMESTAMP, so the DuckDB pushdown picks its form by the operand's type:
+
+| Operand type | Pushed down as | Result |
+| --- | --- | --- |
+| `DATE`, `TIMESTAMP` | `time_bucket(INTERVAL '1 month', d)` (weeks: `'7 days'`, from a Monday) | the operand's type |
+| `TIMESTAMPTZ`, `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` (Calcite sees these as `ANY`, because DuckDB's JDBC driver reports no standard type for them) | `(date_trunc('MONTH', d) + (d - d))` | `TIMESTAMP` for the `TIMESTAMP_*` types; `TIMESTAMPTZ` truncated in the session time zone |
+| any other operand type | `date_trunc('MONTH', d)` | as DuckDB returns it |
+
+Adding the zero interval `d - d` turns a DATE result back into a TIMESTAMP and leaves a TIMESTAMPTZ
+(and NULL) as it is. `time_bucket` would truncate a TIMESTAMPTZ in UTC, not the session zone.
 
 Which expressions are portable, and how far the semantics reach, depends on the document
 `version` (this builds on the name resolution in "How field and metric names are resolved"):

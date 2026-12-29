@@ -6,6 +6,8 @@ package bi.saiku.ossie.sql.semantics;
 
 import static bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine.DUCKDB;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import bi.saiku.ossie.sql.OssieEngine;
 import bi.saiku.ossie.sql.OssieQuery;
@@ -17,6 +19,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -32,6 +35,9 @@ import org.junit.jupiter.api.Test;
  * the pushdown uses {@code time_bucket}, which keeps the type (and starts weeks on Monday).
  */
 class DuckDbDateTruncTest {
+
+    private static final List<String> PARTS =
+            List.of("year", "quarter", "month", "week", "day", "hour", "minute", "second");
 
     private static final String MODEL =
             """
@@ -50,7 +56,8 @@ class DuckDbDateTruncTest {
               - {name: d_week, expression: {sql: "DATE_TRUNC('week', d)"}}
               - {name: d_quarter, expression: {sql: "DATE_TRUNC('quarter', d)"}}
               - {name: d_year, expression: {sql: "DATE_TRUNC('year', d)"}}
-            """;
+            """
+                    + precisionFields("ms") + precisionFields("ns");
 
     private static final String TZ_MODEL =
             """
@@ -76,10 +83,14 @@ class DuckDbDateTruncTest {
         url = "jdbc:duckdb:" + dir.resolve("t.duckdb").toAbsolutePath();
         try (Connection c = DriverManager.getConnection(url);
                 Statement st = c.createStatement()) {
-            st.execute("CREATE TABLE t (id INT, d DATE, ts TIMESTAMP)");
-            // 1: Sunday, timestamp on a Saturday; 2: Sunday before 2000 (time_bucket's origin).
-            st.execute("INSERT INTO t VALUES (1, DATE '2024-06-16', TIMESTAMP '2024-08-17 13:45:30.25'),"
-                    + " (2, DATE '1999-12-26', TIMESTAMP '1999-12-26 23:59:59')");
+            st.execute("CREATE TABLE t (id INT, d DATE, ts TIMESTAMP, ms TIMESTAMP_MS, ns TIMESTAMP_NS)");
+            // 1: Sunday, timestamp on a Saturday; 2: Sunday before 2000 (time_bucket's origin);
+            // 3: NULLs.
+            st.execute("INSERT INTO t VALUES (1, DATE '2024-06-16', TIMESTAMP '2024-08-17 13:45:30.25',"
+                    + " TIMESTAMP '2024-08-17 13:45:30.25', TIMESTAMP '2024-08-17 13:45:30.25'),"
+                    + " (2, DATE '1999-12-26', TIMESTAMP '1999-12-26 23:59:59',"
+                    + " TIMESTAMP '1999-12-26 23:59:59', TIMESTAMP '1999-12-26 23:59:59'),"
+                    + " (3, NULL, NULL, NULL, NULL)");
         }
     }
 
@@ -90,12 +101,36 @@ class DuckDbDateTruncTest {
         }
     }
 
+    /** One DATE_TRUNC field per part of {@code column}, named {@code <column>_<part>}. */
+    private static String precisionFields(String column) {
+        StringBuilder fields = new StringBuilder();
+        for (String part : PARTS) {
+            fields.append("  - {name: ")
+                    .append(column)
+                    .append('_')
+                    .append(part)
+                    .append(", expression: {sql: \"DATE_TRUNC('")
+                    .append(part)
+                    .append("', ")
+                    .append(column)
+                    .append(")\"}}\n");
+        }
+        return fields.toString();
+    }
+
     private static List<String> column(String field) throws Exception {
-        return column(url, field);
+        List<String> out = new ArrayList<>();
+        for (Object value : values(url, MODEL, field)) out.add(String.valueOf(value));
+        return out;
     }
 
     private static List<String> column(String warehouseUrl, String field) throws Exception {
-        String yaml = warehouseUrl.equals(url) ? MODEL : TZ_MODEL;
+        List<String> out = new ArrayList<>();
+        for (Object value : values(warehouseUrl, TZ_MODEL, field)) out.add(String.valueOf(value));
+        return out;
+    }
+
+    private static List<Object> values(String warehouseUrl, String yaml, String field) throws Exception {
         try (OssieEngine engine = OssieEngine.builder()
                 .semanticModelYaml(yaml)
                 .jdbcUrl(warehouseUrl)
@@ -106,9 +141,9 @@ class DuckDbDateTruncTest {
                     .rows("t", field)
                     .sortByField("t", "id", "ASC")
                     .build();
-            List<String> out = new ArrayList<>();
+            List<Object> out = new ArrayList<>();
             for (Map<String, Object> row : engine.execute(q).getRecords()) {
-                out.add(String.valueOf(row.get("t." + field)));
+                out.add(row.get("t." + field));
             }
             return out;
         }
@@ -128,21 +163,55 @@ class DuckDbDateTruncTest {
 
     @Test
     void dateLevelPartsOfATimestampStayTimestamps() throws Exception {
-        assertEquals(List.of("2024-08-01 00:00:00.0", "1999-12-01 00:00:00.0"), column("ts_month"));
-        assertEquals(List.of("2024-08-12 00:00:00.0", "1999-12-20 00:00:00.0"), column("ts_week"));
-        assertEquals(List.of("2024-08-17 13:00:00.0", "1999-12-26 23:00:00.0"), column("ts_hour"));
+        assertEquals(List.of("2024-08-01 00:00:00.0", "1999-12-01 00:00:00.0", "null"), column("ts_month"));
+        assertEquals(List.of("2024-08-12 00:00:00.0", "1999-12-20 00:00:00.0", "null"), column("ts_week"));
+        assertEquals(List.of("2024-08-17 13:00:00.0", "1999-12-26 23:00:00.0", "null"), column("ts_hour"));
+    }
+
+    /**
+     * DuckDB's TIMESTAMP_MS, TIMESTAMP_NS (and TIMESTAMP_S) columns reach Calcite untyped, so they
+     * cannot take time_bucket; every part must still come back as a timestamp, not a date.
+     */
+    @Test
+    void untypedTimestampColumnsStayTimestampsForEveryPart() throws Exception {
+        Map<String, List<String>> expected = Map.of(
+                "year", List.of("2024-01-01T00:00", "1999-01-01T00:00"),
+                "quarter", List.of("2024-07-01T00:00", "1999-10-01T00:00"),
+                "month", List.of("2024-08-01T00:00", "1999-12-01T00:00"),
+                "week", List.of("2024-08-12T00:00", "1999-12-20T00:00"),
+                "day", List.of("2024-08-17T00:00", "1999-12-26T00:00"),
+                "hour", List.of("2024-08-17T13:00", "1999-12-26T23:00"),
+                "minute", List.of("2024-08-17T13:45", "1999-12-26T23:59"),
+                "second", List.of("2024-08-17T13:45:30", "1999-12-26T23:59:59"));
+        for (String column : List.of("ms", "ns")) {
+            for (String part : PARTS) {
+                String field = column + "_" + part;
+                List<Object> got = values(url, MODEL, field);
+                List<String> asTimestamps = new ArrayList<>();
+                for (Object value : got.subList(0, 2)) asTimestamps.add(localDateTime(field, value));
+                assertEquals(expected.get(part), asTimestamps, field);
+                assertNull(got.get(2), field + " of NULL");
+            }
+        }
+    }
+
+    private static String localDateTime(String field, Object value) {
+        if (value instanceof java.sql.Timestamp ts) return ts.toLocalDateTime().toString();
+        if (value instanceof LocalDateTime ldt) return ldt.toString();
+        return fail(field + " is not a timestamp: "
+                + (value == null ? "null" : value.getClass().getName()) + " " + value);
     }
 
     @Test
     void clockPartsOfADateStayDates() throws Exception {
-        assertEquals(List.of("2024-06-16", "1999-12-26"), column("d_hour"));
+        assertEquals(List.of("2024-06-16", "1999-12-26", "null"), column("d_hour"));
     }
 
     @Test
     void calendarPartsOfADate() throws Exception {
-        assertEquals(List.of("2024-06-10", "1999-12-20"), column("d_week"));
-        assertEquals(List.of("2024-04-01", "1999-10-01"), column("d_quarter"));
-        assertEquals(List.of("2024-01-01", "1999-01-01"), column("d_year"));
+        assertEquals(List.of("2024-06-10", "1999-12-20", "null"), column("d_week"));
+        assertEquals(List.of("2024-04-01", "1999-10-01", "null"), column("d_quarter"));
+        assertEquals(List.of("2024-01-01", "1999-01-01", "null"), column("d_year"));
     }
 
     /**
