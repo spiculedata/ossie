@@ -39,6 +39,12 @@ public final class Sql2026Shuttle extends SqlShuttle {
             "second", "SECOND",
             "dayofyear", "DOY");
 
+    /** Exact one that turns an integer dividend into a DECIMAL one. */
+    private static final String EXACT_ONE = "1.0";
+
+    /** Exact one with six decimal places, for MySQL's division scale (see {@link #trueDivision}). */
+    private static final String MYSQL_EXACT_ONE = "1.000000";
+
     private final TargetEngine engine;
 
     public Sql2026Shuttle(TargetEngine engine) {
@@ -57,13 +63,23 @@ public final class Sql2026Shuttle extends SqlShuttle {
             case "GREATEST" -> greatestOrLeast(c, ">=");
             case "LEAST" -> greatestOrLeast(c, "<=");
             case "DATE_PART" -> datePart(c);
+            case "DAYOFWEEK" -> c.operandCount() == 1 ? isoDayOfWeek(c.operand(0)) : c;
+            case "DATE_TRUNC" -> DateTruncExpansion.expand(c, engine);
             case "DATEDIFF" -> dateDiff(c);
             default -> c;
         };
     }
 
-    private static SqlNode trueDivision(SqlCall c) {
-        return Templates.build("({0}) * 1.0 / ({1})", c.operand(0), c.operand(1));
+    /**
+     * {@code x / y} with the dividend multiplied by an exact one. MySQL gives a DECIMAL quotient
+     * only {@code div_precision_increment} (default 4) more decimal places than the dividend, so
+     * there the factor has six places ({@code 1 / 3} is {@code 0.3333333333}, not {@code
+     * 0.33333}); Calcite pushes it down as a cast of the dividend to a scale-6 DECIMAL. Other
+     * engines keep a quotient's scale and use {@code 1.0}.
+     */
+    private SqlNode trueDivision(SqlCall c) {
+        String one = engine == TargetEngine.MYSQL ? MYSQL_EXACT_ONE : EXACT_ONE;
+        return Templates.build("({0}) * " + one + " / ({1})", c.operand(0), c.operand(1));
     }
 
     private SqlNode round(SqlCall c) {
@@ -130,9 +146,10 @@ public final class Sql2026Shuttle extends SqlShuttle {
             case MYSQL -> Templates.build("MOD(EXTRACT(DOW FROM {0}) + 5, 7) + 1", date);
             case POSTGRES, DUCKDB, H2 -> Templates.build("EXTRACT(ISODOW FROM {0})", date);
             case OTHER ->
-                throw new IllegalArgumentException("DAYOFWEEK (EXTRACT or DATE_PART) is the ISO day number"
-                        + " in OSSIE_SQL_2026, and the mapping is engine-specific; it is supported on Postgres, DuckDB,"
-                        + " MySQL and H2 but the warehouse engine is not recognised from its JDBC URL");
+                throw new IllegalArgumentException(
+                        "DAYOFWEEK (the function, EXTRACT or DATE_PART) is the ISO day number"
+                                + " in OSSIE_SQL_2026, and the mapping is engine-specific; it is supported on Postgres, DuckDB,"
+                                + " MySQL and H2 but the warehouse engine is not recognised from its JDBC URL");
         };
     }
 

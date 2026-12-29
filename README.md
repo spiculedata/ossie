@@ -469,12 +469,32 @@ expression for the target engine (detected from the JDBC URL) before Calcite pla
 
 | Rule | Postgres | MySQL | DuckDB | H2 |
 | --- | --- | --- | --- | --- |
-| `/` is true division | dividend × `1.0` | dividend × `1.0` | dividend × `1.0` | dividend × `1.0` |
+| `/` is true division | dividend × `1.0` | dividend × `1.000000` (see below) | dividend × `1.0` | dividend × `1.0` |
 | `ROUND` half away from zero | spec equivalent (`SIGN`/`FLOOR`) | spec equivalent | native | native |
 | `GREATEST`/`LEAST` NULL if any argument is NULL | `CASE` | `CASE` | `CASE` | `CASE` |
-| `DAYOFWEEK` is ISO (Mon 1 .. Sun 7) | `EXTRACT(ISODOW)` | shifted `DAYOFWEEK()` | `EXTRACT(ISODOW)` | `EXTRACT(ISODOW)` |
+| `DAYOFWEEK` is ISO (Mon 1 .. Sun 7): `DAYOFWEEK(d)`, `EXTRACT`, `DATE_PART` | `EXTRACT(ISODOW)` | shifted `DAYOFWEEK()` | `EXTRACT(ISODOW)` | `EXTRACT(ISODOW)` |
+| `DATE_TRUNC(part, d)`, weeks start on Monday, operand's type kept | `DATE_TRUNC` | `DATE_FORMAT` (ISO `%x%v` weeks; quarter from the year's start) | `time_bucket` (see below) | `DATE_TRUNC` (`ISO_WEEK`) |
 | `DATEDIFF` counts boundaries crossed | calendar parts / Julian day | same | same | same |
 | ASC NULLS LAST, DESC NULLS FIRST by default (see below) | native | `IS NULL` sort key | explicit `NULLS FIRST` | explicit clause |
+
+MySQL gives a DECIMAL quotient only `div_precision_increment` (default 4) more decimal places than
+the dividend, so its dividend gets six places (Calcite pushes `CAST(x AS DECIMAL(p, 6)) / y`) and
+`1 / 3` is `0.3333333333` rather than `0.33333`. `DATE_TRUNC` takes the parts `year`, `quarter`,
+`month`, `week`, `day`, `hour`, `minute` and `second` as a string literal; any other part is
+rejected. It is rewritten to Calcite's `FLOOR(d TO unit)`, which each pushdown dialect prints as
+the warehouse's truncation.
+
+DuckDB's own `date_trunc` turns the date parts of a TIMESTAMP into a DATE and the clock parts of a
+DATE into a TIMESTAMP, so the DuckDB pushdown picks its form by the operand's type:
+
+| Operand type | Pushed down as | Result |
+| --- | --- | --- |
+| `DATE`, `TIMESTAMP` | `time_bucket(INTERVAL '1 month', d)` (weeks: `'7 days'`, from a Monday) | the operand's type |
+| any type Calcite sees as `ANY` because DuckDB's JDBC driver reports no standard type for it: `TIMESTAMPTZ`, `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS`, and also non-timestamp types such as `INTERVAL`, `UUID` and `JSON` | `(date_trunc('MONTH', (d)) + ((d) - (d)))` | `TIMESTAMP` for the `TIMESTAMP_*` types; `TIMESTAMPTZ` truncated in the session time zone; for other types whatever DuckDB gives (an error for `UUID` and `JSON`) |
+| any other operand type | `date_trunc('MONTH', d)` | as DuckDB returns it |
+
+Adding the zero interval `d - d` turns a DATE result back into a TIMESTAMP and leaves a TIMESTAMPTZ
+(and NULL) as it is. `time_bucket` would truncate a TIMESTAMPTZ in UTC, not the session zone.
 
 Which expressions are portable, and how far the semantics reach, depends on the document
 `version` (this builds on the name resolution in "How field and metric names are resolved"):
@@ -536,8 +556,8 @@ document to `0.3.0.dev0` for the full semantics.
 
 **Known gaps.**
 
-- Unknown engines (`OTHER`): `DAYOFWEEK` is rejected with an error, because the ISO mapping is
-  engine-specific; NULL placement is whatever Calcite's auto-detected dialect assumes. The
+- Unknown engines (`OTHER`): `DAYOFWEEK` and `DATE_TRUNC('week', ...)` are rejected with an
+  error, because the ISO mapping and the first day of the week are engine-specific; NULL placement is whatever Calcite's auto-detected dialect assumes. The
   38-digit DECIMAL limit assumes the warehouse accepts `DECIMAL(38, s)` (engines capped lower,
   such as DB2 at 31 digits, reject the cast); a dialect class that cannot be rebuilt fails the
   connection rather than pushing down 19-digit casts. A rebuilt dialect that ignores the type
