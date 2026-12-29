@@ -4,12 +4,14 @@
  */
 package bi.saiku.ossie.sql.internal;
 
+import bi.saiku.ossie.OssieVersions;
 import bi.saiku.ossie.model.Dataset;
 import bi.saiku.ossie.model.DialectExpression;
 import bi.saiku.ossie.model.Metric;
 import bi.saiku.ossie.model.Relationship;
 import bi.saiku.ossie.model.SemanticModel;
 import com.google.common.collect.ImmutableMap;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -19,6 +21,8 @@ import org.apache.calcite.schema.Schema;
 import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.schema.Table;
 import org.apache.calcite.schema.impl.AbstractSchema;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Calcite {@link Schema} projection of one Ossie {@link SemanticModel}.
@@ -46,6 +50,8 @@ import org.apache.calcite.schema.impl.AbstractSchema;
  */
 public class OssieSchema extends AbstractSchema {
 
+    private static final Logger log = LoggerFactory.getLogger(OssieSchema.class);
+
     private final SemanticModel model;
     private final JdbcSchema jdbcSchema;
     /** Name of the hidden sub-schema attached to the root that holds our JdbcSchema — needed to
@@ -72,10 +78,22 @@ public class OssieSchema extends AbstractSchema {
     private static final java.util.concurrent.ConcurrentMap<String, OssieSchema> REGISTRY =
             new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** Resolves {@code 0.3.0.dev0} field names; null for legacy documents. */
+    private final FieldNameResolver resolver;
+
     public OssieSchema(SemanticModel model, JdbcSchema jdbcSchema, String jdbcSubSchemaName) {
+        this(model, jdbcSchema, jdbcSubSchemaName, null);
+    }
+
+    /**
+     * @param documentVersion the Ossie document's {@code version}; {@code 0.3.0.dev0} and later
+     *     turn on upstream field-name resolution for relationship keys and metric views
+     */
+    public OssieSchema(SemanticModel model, JdbcSchema jdbcSchema, String jdbcSubSchemaName, String documentVersion) {
         this.model = model;
         this.jdbcSchema = jdbcSchema;
         this.jdbcSubSchemaName = jdbcSubSchemaName;
+        this.resolver = OssieVersions.usesFieldNameResolution(documentVersion) ? new FieldNameResolver(model) : null;
     }
 
     /** Called by {@link OssieSchemaFactory} immediately after construction. Also registers this
@@ -94,6 +112,27 @@ public class OssieSchema extends AbstractSchema {
 
     public SemanticModel model() {
         return model;
+    }
+
+    /**
+     * The warehouse columns one side of a relationship joins on. Legacy documents name columns in
+     * {@code from_columns} / {@code to_columns}; from {@code 0.3.0.dev0} they name fields, each
+     * mapped to the source column its expression reads.
+     *
+     * @throws IllegalArgumentException when a key field is undeclared or a computed expression
+     */
+    List<String> joinKeyColumns(Relationship rel, String datasetName, List<String> keys) {
+        if (resolver == null) return keys;
+        List<String> columns = new ArrayList<>();
+        for (String key : keys) {
+            try {
+                columns.add(resolver.keyColumn(datasetName, key));
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException(
+                        "Ossie relationship '" + rel.getName() + "' cannot be auto-joined: " + e.getMessage(), e);
+            }
+        }
+        return List.copyOf(columns);
     }
 
     @Override
@@ -118,7 +157,7 @@ public class OssieSchema extends AbstractSchema {
         for (Dataset dataset : model.getDatasets()) {
             Table table = null;
             if (jdbcSchema != null) {
-                String sourceTable = lastDot(dataset.getSource() == null ? dataset.getName() : dataset.getSource());
+                String sourceTable = DatasetSources.tableName(dataset);
                 table = firstNonNull(
                         jdbcSchema.getTable(sourceTable),
                         jdbcSchema.getTable(sourceTable.toUpperCase()),
@@ -167,6 +206,14 @@ public class OssieSchema extends AbstractSchema {
         Dataset toDs = findDataset(rel.getTo());
         if (fromDs == null || toDs == null) return null;
         String effectiveSchemaName = selfSchemaName != null ? selfSchemaName : model.getName();
+        String fromSource = DatasetSources.tableName(fromDs);
+        String toSource = DatasetSources.tableName(toDs);
+        if (resolver != null) {
+            String viewSql = resolvedJoinViewSql(rel, fromDs, toDs, effectiveSchemaName);
+            if (viewSql == null) return null;
+            return new OssieRelationshipViewTable(
+                    joinViewName(rel), viewSql, List.of(effectiveSchemaName), jdbcSchema, fromSource, toSource);
+        }
         // Build "a.<col> = b.<col> AND ..." predicate.
         StringBuilder predicate = new StringBuilder();
         for (int i = 0; i < rel.getFromColumns().size(); i++) {
@@ -177,10 +224,38 @@ public class OssieSchema extends AbstractSchema {
         String viewSql = "SELECT * FROM \"" + effectiveSchemaName + "\".\"" + fromDs.getName() + "\" a "
                 + "JOIN \"" + effectiveSchemaName + "\".\"" + toDs.getName() + "\" b "
                 + "ON " + predicate;
-        String fromSource = lastDot(fromDs.getSource() == null ? fromDs.getName() : fromDs.getSource());
-        String toSource = lastDot(toDs.getSource() == null ? toDs.getName() : toDs.getSource());
         return new OssieRelationshipViewTable(
                 joinViewName(rel), viewSql, List.of(effectiveSchemaName), jdbcSchema, fromSource, toSource);
+    }
+
+    /**
+     * Join-view SQL for a {@code 0.3.0.dev0} relationship, joining on the source column each key
+     * field reads (the same mapping {@link OssieAutoJoinRule} uses). Returns null, skipping the
+     * view with a warning, for a self-relationship or an undeclared or computed key field.
+     */
+    private String resolvedJoinViewSql(Relationship rel, Dataset fromDs, Dataset toDs, String schemaName) {
+        if (fromDs.getName().equalsIgnoreCase(toDs.getName())) return null;
+        List<String> fromKeys;
+        List<String> toKeys;
+        try {
+            fromKeys = joinKeyColumns(rel, fromDs.getName(), rel.getFromColumns());
+            toKeys = joinKeyColumns(rel, toDs.getName(), rel.getToColumns());
+        } catch (IllegalArgumentException e) {
+            log.warn("Skipping join view {}: {}", joinViewName(rel), e.getMessage());
+            return null;
+        }
+        List<String> conjuncts = new ArrayList<>();
+        for (int i = 0; i < fromKeys.size(); i++) {
+            conjuncts.add(SqlQuoting.quote(fromDs.getName()) + "." + SqlQuoting.quote(fromKeys.get(i)) + " = "
+                    + SqlQuoting.quote(toDs.getName()) + "." + SqlQuoting.quote(toKeys.get(i)));
+        }
+        return "SELECT * FROM " + qualifiedTable(schemaName, fromDs) + " JOIN " + qualifiedTable(schemaName, toDs)
+                + " ON " + String.join(" AND ", conjuncts);
+    }
+
+    private static String qualifiedTable(String schemaName, Dataset ds) {
+        return SqlQuoting.quote(schemaName) + "." + SqlQuoting.quote(ds.getName()) + " AS "
+                + SqlQuoting.quote(ds.getName());
     }
 
     private Dataset findDataset(String name) {
@@ -196,25 +271,49 @@ public class OssieSchema extends AbstractSchema {
      * model has zero datasets (nowhere to aggregate against).
      */
     private OssieMetricViewTable buildMetricView(Metric metric) {
+        if (resolver != null) return buildResolvedMetricView(metric);
         String ansiSql = pickAnsiSql(metric);
         if (ansiSql == null) return null;
         String homeDataset = pickHomeDataset(ansiSql);
         if (homeDataset == null) return null;
+        return metricView(metric, ansiSql, List.of(homeDataset));
+    }
+
+    /**
+     * Metric view for a {@code 0.3.0.dev0} model metric: its resolved expression over every
+     * dataset it references (joined by {@link OssieAutoJoinRule}). A metric that doesn't resolve
+     * is skipped with a warning rather than failing every connection; querying it through the
+     * engine reports the resolution error.
+     */
+    private OssieMetricViewTable buildResolvedMetricView(Metric metric) {
+        ShelfExpressions.ResolvedSql resolved;
+        try {
+            resolved = resolver.modelMetric(metric);
+        } catch (IllegalArgumentException e) {
+            log.warn("Skipping metric view for Ossie metric '{}': {}", metric.getName(), e.getMessage());
+            return null;
+        }
+        List<String> datasets = resolved.datasets();
+        if (datasets.isEmpty() && !model.getDatasets().isEmpty()) {
+            datasets = List.of(model.getDatasets().get(0).getName());
+        }
+        return datasets.isEmpty() ? null : metricView(metric, resolved.sql(), datasets);
+    }
+
+    private OssieMetricViewTable metricView(Metric metric, String expressionSql, List<String> datasets) {
         String effectiveSchemaName = selfSchemaName != null ? selfSchemaName : model.getName();
         // Quote identifiers so mixed-case names (Pharma Rx, TOTAL_REVENUE) survive Calcite's
         // parser without being lower-cased to unresolvable names.
-        String viewSql = "SELECT " + ansiSql + " AS \"" + metric.getName() + "\" " + "FROM \"" + effectiveSchemaName
-                + "\".\"" + homeDataset + "\"";
-        // Look up the home dataset's underlying table name so the metric view can resolve
-        // column types via the JdbcSchema's rowType. Falls back to the dataset name itself.
-        String homeSource = null;
-        for (Dataset d : model.getDatasets()) {
-            if (d.getName().equals(homeDataset)) {
-                homeSource = lastDot(d.getSource() == null ? d.getName() : d.getSource());
-                break;
-            }
-        }
-        return new OssieMetricViewTable(metric, viewSql, List.of(effectiveSchemaName), jdbcSchema, homeSource);
+        List<String> from = new ArrayList<>();
+        for (String ds : datasets) from.add(SqlQuoting.quote(effectiveSchemaName) + "." + SqlQuoting.quote(ds));
+        String viewSql = "SELECT " + expressionSql + " AS " + SqlQuoting.quote(metric.getName()) + " FROM "
+                + String.join(", ", from);
+        // The home dataset's underlying table lets the metric view resolve column types via the
+        // JdbcSchema's rowType.
+        Dataset home = findDataset(datasets.get(0));
+        String homeSource = home == null ? null : DatasetSources.tableName(home);
+        return new OssieMetricViewTable(
+                metric, viewSql, List.of(effectiveSchemaName), jdbcSchema, homeSource, expressionSql);
     }
 
     /**
@@ -247,11 +346,6 @@ public class OssieSchema extends AbstractSchema {
             }
         }
         return model.getDatasets().isEmpty() ? null : model.getDatasets().get(0).getName();
-    }
-
-    private static String lastDot(String s) {
-        int idx = s.lastIndexOf('.');
-        return idx < 0 ? s : s.substring(idx + 1);
     }
 
     @SafeVarargs

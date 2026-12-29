@@ -4,10 +4,9 @@
  */
 package bi.saiku.ossie.sql.internal;
 
-import bi.saiku.ossie.model.DialectExpression;
-import bi.saiku.ossie.model.Field;
-import bi.saiku.ossie.model.Metric;
+import bi.saiku.ossie.OssieVersions;
 import bi.saiku.ossie.model.SemanticModel;
+import bi.saiku.ossie.sql.OssieJoinPathException;
 import bi.saiku.ossie.sql.OssieQuery;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -15,6 +14,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Compile an {@link OssieQuery} to the SQL string the ossie-sql Calcite adapter executes.
@@ -35,59 +36,63 @@ import java.util.regex.Pattern;
  * <p>Datasets are named unqualified in the FROM clause — the Calcite connection's
  * defaultSchema resolves them. Cross-dataset joins come from the {@link OssieAutoJoinRule} at
  * plan time, driven by the semantic model's relationships block; the emitted SQL only names the
- * datasets.
+ * datasets. For {@code 0.3.0.dev0} documents the FROM list is a {@link JoinGraph} join plan:
+ * intermediate datasets are added, datasets no relationship chain reaches are rejected with
+ * {@link OssieJoinPathException}, and {@code AGG} fan-out is checked across the whole query.
  *
- * <p>Field references walk the DTO tree for their ANSI_SQL expression: {@code field.name} is the
- * agent-facing alias, {@code field.expression.dialects[ANSI_SQL]} is the raw column. This
- * separation lets converters (dbt/MetricFlow → OSI) name fields as friendly aliases mapped to
- * arbitrary warehouse column names. If a field declares no expression the translator falls
- * back to the field name — the shape our reference demo YAMLs use where the name IS the raw
- * column.
+ * <p>How field and metric names become SQL depends on the document version (see {@link
+ * ShelfExpressions}). Legacy documents ({@code 0.1.x} / {@code 0.2.0.dev0}) read a field's {@code
+ * ANSI_SQL} dialect entry as the raw column and a metric's {@code ANSI_SQL} text verbatim. From
+ * {@code 0.3.0.dev0} ({@link OssieVersions#usesFieldNameResolution}) the portable {@code
+ * expression.sql} is resolved with upstream Apache Ossie name resolution by {@link
+ * FieldNameResolver}: rows, columns, filters and sorts use each field's resolved expression (so
+ * computed fields group and filter correctly), and {@code values} accept model metrics by name and
+ * dataset-scoped metrics as {@code dataset.metric}.
  */
 public final class OssieShelfSqlTranslator {
+
+    private static final Logger log = LoggerFactory.getLogger(OssieShelfSqlTranslator.class);
 
     private static final Set<String> KNOWN_AGGS = Set.of("SUM", "AVG", "MIN", "MAX", "COUNT");
     private static final Pattern OUTER_AGG = Pattern.compile("^\\s*(SUM|AVG|MIN|MAX|COUNT)\\s*\\((.*)\\)\\s*$");
 
+    /** Translate against a legacy-shaped model (no document version). */
     public String translate(OssieQuery query, SemanticModel semantic) {
+        return translate(query, semantic, null);
+    }
+
+    /**
+     * Translate a shelf query. {@code documentVersion} is the Ossie document's {@code version};
+     * it selects upstream name resolution for {@code 0.3.0.dev0} and later.
+     */
+    public String translate(OssieQuery query, SemanticModel semantic, String documentVersion) {
         if (semantic == null) throw new IllegalStateException("Ossie semantic model is required");
         if (query.getFactDataset() == null || query.getFactDataset().isBlank()) {
             throw new IllegalArgumentException("OssieQuery.factDataset is required");
         }
+        ShelfExpressions expressions = OssieVersions.usesFieldNameResolution(documentVersion)
+                ? new FieldNameResolver(semantic)
+                : new LegacyShelfExpressions(semantic);
 
-        // --- collect referenced datasets ---
-        Set<String> datasets = new LinkedHashSet<>();
-        datasets.add(query.getFactDataset());
-        for (OssieQuery.FieldRef f : query.getRows()) datasets.add(f.getDataset());
-        for (OssieQuery.FieldRef f : query.getColumns()) datasets.add(f.getDataset());
-        for (OssieQuery.FilterExpr f : query.getFilters()) {
-            if (f.getDataset() != null) datasets.add(f.getDataset());
-        }
-        for (OssieQuery.SortRef s : query.getSorts()) {
-            if (s.getDataset() != null) datasets.add(s.getDataset());
+        Set<String> datasets = referencedDatasets(query, expressions);
+        List<NamedMetric> metrics = new ArrayList<>();
+        for (OssieQuery.MetricRef v : query.getValues()) {
+            ShelfExpressions.ResolvedSql metric = expressions.metric(v.getMetric());
+            datasets.addAll(metric.datasets());
+            metrics.add(new NamedMetric(v, metric));
         }
 
         // --- SELECT + GROUP BY ---
         List<String> selectCols = new ArrayList<>();
         List<String> groupByCols = new ArrayList<>();
-        for (OssieQuery.FieldRef f : query.getRows()) {
-            String qref = qualifiedField(f, semantic);
+        List<OssieQuery.FieldRef> dimensions = new ArrayList<>(query.getRows());
+        dimensions.addAll(query.getColumns());
+        for (OssieQuery.FieldRef f : dimensions) {
+            String qref = qualifiedField(f, expressions);
             selectCols.add(qref + " AS " + quoteAlias(f.getDataset() + "." + f.getField()));
             groupByCols.add(qref);
         }
-        for (OssieQuery.FieldRef f : query.getColumns()) {
-            String qref = qualifiedField(f, semantic);
-            selectCols.add(qref + " AS " + quoteAlias(f.getDataset() + "." + f.getField()));
-            groupByCols.add(qref);
-        }
-        for (OssieQuery.MetricRef v : query.getValues()) {
-            String expr = lookupMetricExpression(semantic, v.getMetric());
-            if (v.getAggregationOverride() != null
-                    && !v.getAggregationOverride().isBlank()) {
-                expr = swapAggregation(expr, v.getAggregationOverride().toUpperCase());
-            }
-            selectCols.add(expr + " AS " + quoteAlias(v.getMetric()));
-        }
+        for (NamedMetric m : metrics) selectCols.add(metricColumn(m));
         if (selectCols.isEmpty()) {
             throw new IllegalArgumentException("OssieQuery has no columns to select — add rows, columns, or values");
         }
@@ -96,12 +101,12 @@ public final class OssieShelfSqlTranslator {
 
         // --- FROM ---
         List<String> fromRefs = new ArrayList<>();
-        for (String ds : datasets) fromRefs.add(quoteRef(ds));
+        for (String ds : fromDatasets(datasets, metrics, expressions)) fromRefs.add(quoteRef(ds));
         sql.append(" FROM ").append(String.join(", ", fromRefs));
 
         // --- WHERE ---
         List<String> whereClauses = new ArrayList<>();
-        for (OssieQuery.FilterExpr f : query.getFilters()) whereClauses.add(filterToSql(f, semantic));
+        for (OssieQuery.FilterExpr f : query.getFilters()) whereClauses.add(filterToSql(f, expressions));
         if (!whereClauses.isEmpty()) sql.append(" WHERE ").append(String.join(" AND ", whereClauses));
 
         // --- GROUP BY (only when the query has values — otherwise it's a rowset) ---
@@ -109,26 +114,91 @@ public final class OssieShelfSqlTranslator {
             sql.append(" GROUP BY ").append(String.join(", ", groupByCols));
         }
 
-        // --- ORDER BY ---
-        if (!query.getSorts().isEmpty()) {
-            List<String> orderCols = new ArrayList<>();
-            for (OssieQuery.SortRef s : query.getSorts()) {
-                String ref;
-                if (s.getMetric() != null && !s.getMetric().isBlank()) {
-                    ref = quoteRef(s.getMetric());
-                } else {
-                    String colExpr = lookupFieldExpression(semantic, s.getDataset(), s.getField());
-                    String col = (colExpr != null && !colExpr.isBlank()) ? quoteRef(colExpr) : quoteRef(s.getField());
-                    ref = quoteRef(s.getDataset()) + "." + col;
-                }
-                orderCols.add(ref + " " + normalizedDirection(s.getDirection()));
-            }
-            sql.append(" ORDER BY ").append(String.join(", ", orderCols));
-        }
+        return sql.append(orderByAndLimit(query, expressions)).toString();
+    }
 
+    private String orderByAndLimit(OssieQuery query, ShelfExpressions expressions) {
+        StringBuilder sql = new StringBuilder();
+        if (!query.getSorts().isEmpty()) sql.append(" ORDER BY ").append(orderBy(query, expressions));
         if (query.getLimit() != null && query.getLimit() > 0)
             sql.append(" LIMIT ").append(query.getLimit());
         return sql.toString();
+    }
+
+    /** A metric's select item, with any aggregation override applied. */
+    private String metricColumn(NamedMetric m) {
+        OssieQuery.MetricRef v = m.ref();
+        String expr = m.resolved().sql();
+        if (v.getAggregationOverride() != null && !v.getAggregationOverride().isBlank()) {
+            expr = swapAggregation(expr, v.getAggregationOverride().toUpperCase());
+        }
+        return expr + " AS " + quoteAlias(v.getMetric());
+    }
+
+    /** A selected metric and its resolution. */
+    private record NamedMetric(OssieQuery.MetricRef ref, ShelfExpressions.ResolvedSql resolved) {}
+
+    /**
+     * The FROM list. For {@code 0.3.0.dev0} documents it is the join plan over every referenced
+     * dataset (intermediate datasets added, unconnected ones rejected with {@link
+     * OssieJoinPathException}) and each metric's {@code AGG} datasets are checked for fan-out
+     * against all of it, shelf-only datasets included. Legacy documents keep their FROM list and
+     * only log a warning when the datasets have no join path, as a cross join will run.
+     */
+    private static List<String> fromDatasets(
+            Set<String> datasets, List<NamedMetric> metrics, ShelfExpressions expressions) {
+        if (!(expressions instanceof FieldNameResolver resolver)) {
+            warnWithoutJoinPath(datasets, expressions);
+            return List.copyOf(datasets);
+        }
+        JoinGraph graph = resolver.joinGraph();
+        List<String> plan = graph.joinPlan("query", datasets);
+        for (NamedMetric m : metrics) {
+            graph.rejectFanOut(
+                    "query metric '" + m.ref().getMetric() + "'", m.resolved().aggDatasets(), plan);
+        }
+        return plan;
+    }
+
+    private static void warnWithoutJoinPath(Set<String> datasets, ShelfExpressions expressions) {
+        if (!(expressions instanceof LegacyShelfExpressions legacy)) return;
+        try {
+            new JoinGraph(legacy.model()).joinPlan("query", datasets);
+        } catch (IllegalArgumentException e) {
+            // Legacy shelf behaviour is unchanged: never reject, only warn.
+            log.warn("{} Legacy document: running the query unchanged, which may repeat rows.", e.getMessage());
+        }
+    }
+
+    /**
+     * Datasets the shelf names (fact first), in the model's spelling so the FROM list never names
+     * one dataset twice; metric-referenced datasets are added later.
+     */
+    private static Set<String> referencedDatasets(OssieQuery query, ShelfExpressions expressions) {
+        List<String> named = new ArrayList<>();
+        named.add(query.getFactDataset());
+        for (OssieQuery.FieldRef f : query.getRows()) named.add(f.getDataset());
+        for (OssieQuery.FieldRef f : query.getColumns()) named.add(f.getDataset());
+        for (OssieQuery.FilterExpr f : query.getFilters()) {
+            if (f.getDataset() != null) named.add(f.getDataset());
+        }
+        for (OssieQuery.SortRef s : query.getSorts()) {
+            if (s.getDataset() != null) named.add(s.getDataset());
+        }
+        Set<String> datasets = new LinkedHashSet<>();
+        for (String name : named) datasets.add(name == null ? null : expressions.datasetName(name));
+        return datasets;
+    }
+
+    private String orderBy(OssieQuery query, ShelfExpressions expressions) {
+        List<String> orderCols = new ArrayList<>();
+        for (OssieQuery.SortRef s : query.getSorts()) {
+            String ref = s.getMetric() != null && !s.getMetric().isBlank()
+                    ? quoteRef(s.getMetric())
+                    : expressions.field(s.getDataset(), s.getField());
+            orderCols.add(ref + " " + normalizedDirection(s.getDirection()));
+        }
+        return String.join(", ", orderCols);
     }
 
     /**
@@ -156,65 +226,17 @@ public final class OssieShelfSqlTranslator {
         return override + "(" + inner + ")";
     }
 
-    private String qualifiedField(OssieQuery.FieldRef f, SemanticModel semantic) {
+    private String qualifiedField(OssieQuery.FieldRef f, ShelfExpressions expressions) {
         if (f.getDataset() == null || f.getField() == null) {
             throw new IllegalArgumentException("FieldRef requires both dataset and field");
         }
-        String columnExpr = lookupFieldExpression(semantic, f.getDataset(), f.getField());
-        String col = (columnExpr != null && !columnExpr.isBlank()) ? quoteRef(columnExpr) : quoteRef(f.getField());
-        return quoteRef(f.getDataset()) + "." + col;
+        return expressions.field(f.getDataset(), f.getField());
     }
 
-    /**
-     * Look up a field's ANSI_SQL expression in the semantic model. Returns null if the dataset or
-     * field isn't declared. Null triggers the fallback-to-field-name behaviour above.
-     */
-    private String lookupFieldExpression(SemanticModel semantic, String datasetName, String fieldName) {
-        if (semantic == null || datasetName == null || fieldName == null) return null;
-        for (bi.saiku.ossie.model.Dataset ds : semantic.getDatasets()) {
-            if (!datasetName.equalsIgnoreCase(ds.getName())) continue;
-            for (Field field : ds.getFields()) {
-                if (fieldName.equalsIgnoreCase(field.getName())) {
-                    return firstAnsiDialect(field.getExpression());
-                }
-            }
-        }
-        return null;
-    }
-
-    private String lookupMetricExpression(SemanticModel semantic, String metricName) {
-        for (Metric m : semantic.getMetrics()) {
-            if (metricName.equals(m.getName())) {
-                String expr = firstAnsiDialect(m.getExpression());
-                if (expr != null && !expr.isBlank()) return expr;
-                throw new IllegalStateException(
-                        "Ossie metric '" + metricName + "' has no ANSI SQL expression declared in the model");
-            }
-        }
-        throw new IllegalArgumentException(
-                "Ossie metric '" + metricName + "' not found in semantic model '" + semantic.getName() + "'");
-    }
-
-    /**
-     * Walk an {@link bi.saiku.ossie.model.Expression} for its ANSI_SQL dialect. First-declared wins
-     * if multiple ANSI entries are present. Returns null when the expression or dialects list is
-     * empty — the caller decides how to fall back.
-     */
-    private String firstAnsiDialect(bi.saiku.ossie.model.Expression expr) {
-        if (expr == null || expr.getDialects() == null) return null;
-        for (DialectExpression de : expr.getDialects()) {
-            if (de == null || de.getDialect() == null) continue;
-            if ("ANSI_SQL".equalsIgnoreCase(de.getDialect())) return de.getExpression();
-        }
-        return null;
-    }
-
-    private String filterToSql(OssieQuery.FilterExpr f, SemanticModel semantic) {
+    private String filterToSql(OssieQuery.FilterExpr f, ShelfExpressions expressions) {
         String col;
         if (f.getDataset() != null && !f.getDataset().isBlank()) {
-            String colExpr = lookupFieldExpression(semantic, f.getDataset(), f.getField());
-            String colName = (colExpr != null && !colExpr.isBlank()) ? colExpr : f.getField();
-            col = quoteRef(f.getDataset()) + "." + quoteRef(colName);
+            col = expressions.field(f.getDataset(), f.getField());
         } else {
             col = quoteRef(f.getField());
         }
@@ -262,8 +284,7 @@ public final class OssieShelfSqlTranslator {
     }
 
     private String quoteRef(String ident) {
-        if (ident == null) throw new IllegalArgumentException("identifier is null");
-        return "\"" + ident.replace("\"", "\"\"") + "\"";
+        return SqlQuoting.quote(ident);
     }
 
     private String quoteAlias(String alias) {

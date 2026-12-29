@@ -131,6 +131,7 @@ public class OssieSchemaFactory implements SchemaFactory {
                             + modelName + "' in " + source + "; available: "
                             + models.stream().map(m -> m.getName()).toList()));
         }
+        DatasetSources.requireSupported(chosen);
         // Attach the JDBC warehouse as a hidden sub-schema of parentSchema. Calcite's JdbcSchema
         // constructor requires a SchemaPlus with a real parent (it walks up via
         // getParentSchema() during query planning); passing null causes NPE the moment the
@@ -159,7 +160,7 @@ public class OssieSchemaFactory implements SchemaFactory {
             jdbc = JdbcSchema.create(parentSchema, hiddenName, ds, dialectFactory, null, null);
             parentSchema.add(hiddenName, jdbc);
         }
-        OssieSchema schema = new OssieSchema(chosen, jdbc, hiddenName);
+        OssieSchema schema = new OssieSchema(chosen, jdbc, hiddenName, doc.getVersion());
         // Metric-view SQL qualifies dataset references as "<name>"."<dataset>" so Calcite's
         // parser resolves them across schemas. The factory's own name arg is the authoritative
         // source — Calcite hasn't installed the sub-schema yet at this point, so we can't read

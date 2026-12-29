@@ -7,6 +7,7 @@ package bi.saiku.ossie.sql;
 import bi.saiku.ossie.OssieYamlReader;
 import bi.saiku.ossie.model.OssieDocument;
 import bi.saiku.ossie.model.SemanticModel;
+import bi.saiku.ossie.sql.internal.DatasetSources;
 import bi.saiku.ossie.sql.internal.OssieShelfSqlTranslator;
 import com.fasterxml.jackson.core.util.DefaultPrettyPrinter;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -27,6 +28,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Execute {@link OssieQuery} shelf-state queries — or raw SQL — against an OSI semantic model
@@ -88,6 +91,7 @@ public final class OssieEngine implements AutoCloseable {
                                     .map(SemanticModel::getName)
                                     .toList());
         }
+        DatasetSources.requireSupported(resolved);
         this.semantic = resolved;
         this.jdbcUrl = Objects.requireNonNull(b.jdbcUrl, "jdbcUrl is required");
         this.jdbcProperties = new Properties();
@@ -108,7 +112,7 @@ public final class OssieEngine implements AutoCloseable {
      * the returned string is the exact SQL {@link #execute(OssieQuery)} would dispatch to Calcite.
      */
     public String compile(OssieQuery query) {
-        return translator.translate(query, semantic);
+        return translator.translate(query, semantic, document.getVersion());
     }
 
     /**
@@ -121,7 +125,7 @@ public final class OssieEngine implements AutoCloseable {
         try (Connection conn = openConnection();
                 PreparedStatement stmt = conn.prepareStatement(sql);
                 ResultSet rs = stmt.executeQuery()) {
-            return materialise(sql, rs, System.currentTimeMillis() - start);
+            return materialise(sql, rs, System.currentTimeMillis() - start, metricKeys(query));
         }
     }
 
@@ -135,7 +139,7 @@ public final class OssieEngine implements AutoCloseable {
         try (Connection conn = openConnection();
                 PreparedStatement stmt = conn.prepareStatement(sql);
                 ResultSet rs = stmt.executeQuery()) {
-            return materialise(sql, rs, System.currentTimeMillis() - start);
+            return materialise(sql, rs, System.currentTimeMillis() - start, Set.of());
         }
     }
 
@@ -221,7 +225,13 @@ public final class OssieEngine implements AutoCloseable {
         return tmp;
     }
 
-    private OssieResult materialise(String sql, ResultSet rs, long runtimeMs) throws SQLException {
+    /** Result keys of a query's values: metrics, even when named {@code dataset.metric}. */
+    private static Set<String> metricKeys(OssieQuery query) {
+        return query.getValues().stream().map(OssieQuery.MetricRef::getMetric).collect(Collectors.toUnmodifiableSet());
+    }
+
+    private OssieResult materialise(String sql, ResultSet rs, long runtimeMs, Set<String> metricKeys)
+            throws SQLException {
         ResultSetMetaData md = rs.getMetaData();
         int n = md.getColumnCount();
         List<OssieResult.Column> columns = new ArrayList<>();
@@ -229,7 +239,7 @@ public final class OssieEngine implements AutoCloseable {
         for (int i = 1; i <= n; i++) {
             String key = md.getColumnLabel(i);
             keys[i - 1] = key;
-            String type = key.contains(".") ? "dimension" : "metric";
+            String type = metricKeys.contains(key) || !key.contains(".") ? "metric" : "dimension";
             columns.add(new OssieResult.Column(key, type, md.getColumnTypeName(i)));
         }
         List<Map<String, Object>> records = new ArrayList<>();

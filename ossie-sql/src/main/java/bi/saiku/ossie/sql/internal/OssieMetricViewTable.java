@@ -57,9 +57,10 @@ public class OssieMetricViewTable extends AbstractTable implements TranslatableT
     private final String metricName;
     private final String viewSql;
     private final List<String> schemaPath;
-    private final Metric metric;
     private final JdbcSchema jdbcSchema;
     private final String homeDatasetSourceTable;
+    /** The aggregate expression the view selects, read for return-type inference. */
+    private final String expressionSql;
 
     public OssieMetricViewTable(
             Metric metric,
@@ -67,12 +68,32 @@ public class OssieMetricViewTable extends AbstractTable implements TranslatableT
             List<String> schemaPath,
             JdbcSchema jdbcSchema,
             String homeDatasetSourceTable) {
+        this(
+                metric,
+                viewSql,
+                schemaPath,
+                jdbcSchema,
+                homeDatasetSourceTable,
+                LegacyShelfExpressions.firstAnsiDialect(metric.getExpression()));
+    }
+
+    /**
+     * @param expressionSql the metric's resolved SQL expression as it appears in {@code viewSql}
+     *     (its {@code ANSI_SQL} text for legacy documents)
+     */
+    public OssieMetricViewTable(
+            Metric metric,
+            String viewSql,
+            List<String> schemaPath,
+            JdbcSchema jdbcSchema,
+            String homeDatasetSourceTable,
+            String expressionSql) {
         this.metricName = metric.getName();
         this.viewSql = viewSql;
         this.schemaPath = schemaPath;
-        this.metric = metric;
         this.jdbcSchema = jdbcSchema;
         this.homeDatasetSourceTable = homeDatasetSourceTable;
+        this.expressionSql = expressionSql == null ? "" : expressionSql;
     }
 
     @Override
@@ -97,14 +118,7 @@ public class OssieMetricViewTable extends AbstractTable implements TranslatableT
      * planner handles ANY without a type-conversion error.
      */
     private RelDataType deriveReturnType(RelDataTypeFactory typeFactory) {
-        String ansi = metric.getExpression() == null
-                ? ""
-                : metric.getExpression().getDialects().stream()
-                        .filter(d -> "ANSI_SQL".equalsIgnoreCase(d.getDialect()))
-                        .map(d -> d.getExpression())
-                        .findFirst()
-                        .orElse("");
-        Matcher m = AGG_PATTERN.matcher(ansi);
+        Matcher m = AGG_PATTERN.matcher(expressionSql);
         if (!m.matches()) return typeFactory.createSqlType(SqlTypeName.ANY);
         String aggregator = m.group(1).toUpperCase(Locale.ROOT);
         String columnName = stripQuotes(m.group(4));

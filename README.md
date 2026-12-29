@@ -308,10 +308,92 @@ try (var engine = OssieEngine.builder()
 Calcite's auto-join rule wires the join between them from the
 `relationships` block in the YAML — you don't write the ON clause.
 
+### How field and metric names are resolved
+
+The engine picks one of two modes from the document's `version`:
+
+- **`0.3.0.dev0` and later — upstream Apache Ossie name resolution.**
+  Expression text is the portable `expression.sql`. Entries under
+  `nonportable_dialects` (including `ANSI_SQL`) are opaque, as upstream
+  specifies, and are never resolved: a field or metric whose expression
+  has no `sql` is an error ("no portable sql; nonportable dialect
+  entries are opaque") when a query uses it, and its metric view or
+  join view is skipped with a warning. A field with no `expression` at
+  all still reads the source column its name names.
+  - A field's `sql` names columns of its dataset's `source`,
+    unqualified, and is emitted with the dataset name as table alias:
+    `LOWER(COUNTRY)` in `customers` becomes `LOWER("customers"."COUNTRY")`.
+    Rows, columns, filters and sorts use that resolved expression, so
+    computed fields group and filter correctly.
+  - A dataset-scoped metric (`datasets[].metrics`) names that
+    dataset's fields unqualified and raw source columns as
+    `source.column`. Select it as `dataset.metric`, e.g.
+    `.values("orders.total_amount")`. `AGG(source.measure)` needs a
+    measure-relation source and is rejected.
+  - A model metric names fields as `dataset.field` (an unqualified
+    name, or a source column, is an error) and may evaluate a
+    dataset-scoped metric with `AGG(dataset.metric)`, which is
+    inlined as that metric's aggregate over the query's joined rows.
+    `AGG` takes no `DISTINCT`, `FILTER`, `WITHIN GROUP` or `OVER`.
+    **Fan-out check:** because `AGG` reads the joined rows rather than
+    the dataset's own rows, `AGG(a.metric)` is rejected when any other
+    dataset in the query is reached from `a` across a relationship
+    step towards its *many* side — directly or along a chain
+    (`a → b → c`), and whether that dataset comes from the metric or
+    only from the shelf (fact dataset, rows, columns, filters, sorts).
+    A dataset metric selected directly (`.values("a.metric")`) is
+    checked the same way. Paths are the shortest within the query's
+    datasets.
+  - **Join paths:** every dataset a query or model metric reads must be
+    connected through the `relationships` block (names match
+    case-insensitively). Where two datasets are related only through a
+    third (`orders → customers → countries`), the intermediate dataset
+    is added to the FROM list automatically. Datasets no chain of
+    relationships connects are rejected with `OssieJoinPathException`
+    (an `IllegalArgumentException`) naming them, instead of running a
+    cross join that multiplies rows; a model metric like that has no
+    metric view (skipped with a warning). When a dataset can be joined
+    in more than one equally good way — two relationships between the
+    same pair, a cycle (`orders → customers`, `orders → addresses`,
+    `addresses → customers`), or a diamond with two equally short
+    paths (`orders → customers → countries` and `orders → stores →
+    countries`) — the query is rejected with `OssieJoinPathException`
+    (`isAmbiguous()`) listing the alternatives, instead of picking one
+    by declaration order. Naming the intermediate dataset in the query
+    (e.g. a `customers` field on the shelf) picks the path.
+  - `primary_key`, `from_columns` and `to_columns` name fields. The
+    auto-join and the `<from>_JOIN_<to>` views join on the source
+    column each key field reads. A key field must be a single source
+    column: with a computed key the auto-join fails with an error
+    naming the field, and the join view is not registered.
+  - Expressions use the portable syntax: double-quoted identifiers,
+    standard `CAST(x AS type)`, no subqueries. Postgres `::` casts and
+    backtick or bracket identifiers are not accepted. Unquoted niladic
+    functions (`CURRENT_DATE`, `CURRENT_TIMESTAMP`, …) stay functions.
+  - On the raw-SQL connection, a metric view or join view that doesn't
+    resolve is skipped with a warning in the `OssieSchema` log, so the
+    query fails with "Object not found"; `engine.compile(...)` on the
+    same metric reports the resolution error itself.
+  - A structured `source: {kind: table, identifier: [...]}` reads the
+    table named by the last identifier part; any other `kind` makes
+    `OssieEngine.build()` throw.
+- **`0.1.x` / `0.2.0.dev0` — legacy.** A field's
+  `expression.dialects.ANSI_SQL` entry is the raw warehouse column (the
+  field name when absent), a metric's `ANSI_SQL` text is emitted
+  verbatim, and relationship columns are warehouse columns. Shelf
+  queries keep their previous behaviour: datasets with no relationship
+  path between them are **not** rejected, so they still run as a cross
+  join (wrong totals), and datasets with several join paths are not
+  rejected either; ossie-sql logs a `WARN` from
+  `OssieShelfSqlTranslator` naming the datasets. Add the missing
+  relationship, or move the document to `0.3.0.dev0` to have such
+  queries rejected. Intermediate datasets are not added for legacy
+  documents.
+
 ### What's supported
 
-- Dimensions on Rows and Columns shelves, mapped to arbitrary column
-  expressions via `field.expression.dialects.ANSI_SQL`
+- Dimensions on Rows and Columns shelves, mapped to field expressions
+  (see above)
 - Metrics with inline SQL expressions (aggregations, ratios,
   arbitrary scalar arithmetic — TPC-DS's `SUM(sales) / COUNT(DISTINCT
   customer)` shape works verbatim)
