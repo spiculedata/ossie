@@ -96,6 +96,33 @@ class FilterParametersTest {
         assertEquals(List.of(1, 1, 3, 3), ids);
     }
 
+    @Test
+    void aStackOverflowWhilePreparingBecomesAnSqlException() {
+        java.sql.SQLException e = org.junit.jupiter.api.Assertions.assertThrows(
+                java.sql.SQLException.class,
+                () -> run(w -> {
+                    throw new StackOverflowError();
+                }));
+        org.junit.jupiter.api.Assertions.assertTrue(e.getMessage().contains("too large"), e.getMessage());
+    }
+
+    @Test
+    void controlCharactersAreEscapedInErrorMessages() {
+        IllegalArgumentException e = org.junit.jupiter.api.Assertions.assertThrows(
+                IllegalArgumentException.class, () -> FilterValueKind.NUMERIC.inline("1\n2\r\u0007"));
+        org.junit.jupiter.api.Assertions.assertTrue(e.getMessage().contains("1\\u000A2\\u000D\\u0007"), e.getMessage());
+        org.junit.jupiter.api.Assertions.assertFalse(e.getMessage().contains("\n"), e.getMessage());
+    }
+
+    @Test
+    void timesAreWrittenWithAtMostMilliseconds() {
+        assertEquals("TIME '10:00:00'", FilterValueKind.TIME.inline("10:00"));
+        assertEquals("TIME '10:00:00.5'", FilterValueKind.TIME.inline("10:00:00.5"));
+        assertEquals("TIME '10:00:00.123'", FilterValueKind.TIME.inline("10:00:00.123"));
+        assertEquals("TIMESTAMP '2024-01-31 10:00:00'", FilterValueKind.TIMESTAMP.inline("2024-01-31T10:00"));
+        assertEquals("TIMESTAMP '2024-01-31 10:00:00.25'", FilterValueKind.TIMESTAMP.inline("2024-01-31 10:00:00.250"));
+    }
+
     private List<Integer> run(Function<FilterValueWriter, String> translate) throws SQLException {
         try (Connection c = engine.openConnection();
                 PreparedStatement ps = FilterParameters.prepare(c, translate);

@@ -30,7 +30,8 @@ enum FilterValueKind {
     OTHER;
 
     private static final Pattern PLAIN_NUMBER = Pattern.compile("-?\\d+(\\.\\d+)?");
-    private static final DateTimeFormatter TIME_OF_DAY = DateTimeFormatter.ofPattern("HH:mm:ss[.SSSSSSSSS]");
+    private static final DateTimeFormatter TIME_OF_DAY = DateTimeFormatter.ofPattern("HH:mm:ss");
+    private static final int NANOS_PER_MILLI = 1_000_000;
 
     private static final Set<Integer> CHARACTER_TYPES = Set.of(
             Types.CHAR,
@@ -74,7 +75,7 @@ enum FilterValueKind {
         return switch (this) {
             case NUMERIC -> number(value);
             case DATE -> "DATE '" + parse(value, "a date (yyyy-MM-dd)", LocalDate::parse) + "'";
-            case TIME -> "TIME '" + TIME_OF_DAY.format(parse(value, "a time (HH:mm:ss)", LocalTime::parse)) + "'";
+            case TIME -> "TIME '" + timeOfDay(value, parse(value, "a time (HH:mm:ss)", LocalTime::parse)) + "'";
             case TIMESTAMP -> "TIMESTAMP '" + timestamp(value) + "'";
             case BOOLEAN -> bool(value);
             case CHARACTER, OTHER -> OssieShelfSqlTranslator.stringLiteral(value);
@@ -100,7 +101,22 @@ enum FilterValueKind {
         LocalDateTime t = value.length() == 10
                 ? parse(value, what, LocalDate::parse).atStartOfDay()
                 : parse(value, what, v -> LocalDateTime.parse(isoDateTime(v)));
-        return t.toLocalDate() + " " + TIME_OF_DAY.format(t.toLocalTime());
+        return t.toLocalDate() + " " + timeOfDay(value, t.toLocalTime());
+    }
+
+    /**
+     * {@code HH:mm:ss}, with up to three fractional digits when there are milliseconds. Calcite
+     * compares times at millisecond precision, so a finer value is rejected rather than rounded.
+     */
+    private static String timeOfDay(String value, LocalTime time) {
+        if (time.getNano() % NANOS_PER_MILLI != 0) {
+            throw notA(value, "a time or timestamp with at most millisecond precision (3 fractional digits)");
+        }
+        String hms = TIME_OF_DAY.format(time);
+        int millis = time.getNano() / NANOS_PER_MILLI;
+        if (millis == 0) return hms;
+        String fraction = String.format(Locale.ROOT, "%03d", millis).replaceAll("0+$", "");
+        return hms + "." + fraction;
     }
 
     private static String isoDateTime(String value) {
@@ -118,6 +134,16 @@ enum FilterValueKind {
 
     private static IllegalArgumentException notA(String value, String what) {
         return new IllegalArgumentException(
-                "Filter value '" + value + "' is not " + what + ", the type of the field it filters");
+                "Filter value '" + printable(value) + "' is not " + what + ", the type of the field it filters");
+    }
+
+    /** {@code value} with control characters written as Java-style unicode escapes, for messages. */
+    static String printable(String value) {
+        StringBuilder out = new StringBuilder(value.length());
+        value.chars().forEach(c -> {
+            if (Character.isISOControl(c)) out.append(String.format(Locale.ROOT, "\\u%04X", c));
+            else out.append((char) c);
+        });
+        return out.toString();
     }
 }

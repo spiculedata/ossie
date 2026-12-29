@@ -9,6 +9,7 @@ import java.sql.Connection;
 import java.sql.ParameterMetaData;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.SQLNonTransientException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -34,7 +35,10 @@ import java.util.regex.Pattern;
  *       dialects escape for each warehouse and which Calcite plans as one IN/range predicate
  *       whatever the list's length. Values that cannot be a literal (characters outside
  *       ISO-8859-1, or U+0000) are bound as {@code col = ?} terms instead, at most {@value
- *       #MAX_BOUND_IN_VALUES} per list, as Calcite's planner recurses once per term.
+ *       #MAX_BOUND_IN_VALUES} per list. The literals then go in IN terms of at most {@value
+ *       #MAX_LITERALS_PER_IN_TERM}, and all terms are joined as a balanced tree of ORs: Calcite
+ *       converts a predicate recursively, so a flat chain of thousands of terms would exhaust the
+ *       stack.
  *   <li>Values compared with other columns are written as literals of the column's type, checked
  *       first ({@link FilterValueKind}): Calcite 1.41 hands the warehouse its internal form of a
  *       non-character parameter (a DATE as an int day number, a String as VARCHAR even against a
@@ -49,6 +53,13 @@ public final class FilterParameters {
     /** Most values an IN list may bind as parameters. */
     static final int MAX_BOUND_IN_VALUES = 500;
 
+    /**
+     * Most literals per IN term when an IN list also has bound values. Calcite plans an IN list of
+     * 20 or more values under an OR as a join with VALUES, which some dialects unparse as a chain
+     * of UNION ALLs as deep as the list is long.
+     */
+    static final int MAX_LITERALS_PER_IN_TERM = 19;
+
     private FilterParameters() {}
 
     /**
@@ -59,6 +70,18 @@ public final class FilterParameters {
      *     it filters, or an IN list has too many values that must be bound
      */
     public static PreparedStatement prepare(Connection connection, Function<FilterValueWriter, String> translate)
+            throws SQLException {
+        try {
+            return prepareOnce(connection, translate);
+        } catch (StackOverflowError e) {
+            throw new SQLNonTransientException(
+                    "Filter too large to plan: reduce the number of filter values, or run the query on a thread with"
+                            + " a larger stack",
+                    e);
+        }
+    }
+
+    private static PreparedStatement prepareOnce(Connection connection, Function<FilterValueWriter, String> translate)
             throws SQLException {
         Markers markers = new Markers();
         String template = translate.apply(markers);
@@ -160,14 +183,23 @@ public final class FilterParameters {
                         + MAX_BOUND_IN_VALUES + " are supported");
             }
             List<String> terms = new ArrayList<>();
-            if (!literals.isEmpty()) {
-                terms.add(column + " IN (" + join(literals, OssieShelfSqlTranslator::stringLiteral) + ")");
+            int chunk = parameters.isEmpty() ? Math.max(literals.size(), 1) : MAX_LITERALS_PER_IN_TERM;
+            for (int i = 0; i < literals.size(); i += chunk) {
+                List<String> part = literals.subList(i, Math.min(i + chunk, literals.size()));
+                terms.add(column + " IN (" + join(part, OssieShelfSqlTranslator::stringLiteral) + ")");
             }
             for (String v : parameters) {
                 bound.add(v);
                 terms.add(column + " = ?");
             }
-            return terms.size() == 1 ? terms.get(0) : "(" + String.join(" OR ", terms) + ")";
+            return anyOf(terms, 0, terms.size());
+        }
+
+        /** {@code terms[from, to)} joined with OR as a balanced tree, so its depth is logarithmic. */
+        private static String anyOf(List<String> terms, int from, int to) {
+            if (to - from == 1) return terms.get(from);
+            int middle = (from + to) >>> 1;
+            return "(" + anyOf(terms, from, middle) + " OR " + anyOf(terms, middle, to) + ")";
         }
 
         private static String join(List<String> values, Function<String, String> sql) {

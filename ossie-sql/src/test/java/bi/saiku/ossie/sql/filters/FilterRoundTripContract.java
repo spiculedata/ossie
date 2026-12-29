@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -58,16 +59,19 @@ public abstract class FilterRoundTripContract {
             "x; y",
             "0123456789");
 
-    /** {@code [id, n, amt, d, flag, ts]} for the typed rows. */
+    /** {@code [id, n, amt, d, flag, ts, t]} for the typed rows. */
     private static final String[][] TYPED_ROWS = {
-        {"1", "1", "10.50", "2024-01-31", "TRUE", "2024-01-31 10:00:00"},
-        {"2", "2", "100.00", "2024-02-29", "FALSE", "2024-02-29 23:59:59"},
-        {"3", "3", "100.50", "2024-03-01", "TRUE", "2024-03-01 00:00:00"},
-        {"4", "4", "-1.00", "2023-12-31", "FALSE", "2023-12-31 12:30:00"},
+        {"1", "1", "10.50", "2024-01-31", "TRUE", "2024-01-31 10:00:00", "10:00:00"},
+        {"2", "2", "100.00", "2024-02-29", "FALSE", "2024-02-29 23:59:59", "23:59:59"},
+        {"3", "3", "100.50", "2024-03-01", "TRUE", "2024-03-01 00:00:00", "00:00:00"},
+        {"4", "4", "-1.00", "2023-12-31", "FALSE", "2023-12-31 12:30:00", "12:30:00"},
     };
 
-    /** Most characters outside ISO-8859-1 an IN filter may bind as parameters. */
+    /** Most values with characters outside ISO-8859-1 an IN filter may bind as parameters. */
     private static final int MAX_BOUND_IN_VALUES = 500;
+
+    /** Stack size for queries with very long IN lists: small, like many server worker threads. */
+    private static final long SMALL_STACK = 512 * 1024;
 
     private static final String NO_MATCH = "no such value";
 
@@ -94,6 +98,7 @@ public abstract class FilterRoundTripContract {
               - {name: d, expression: {sql: "d"}}
               - {name: flag, expression: {sql: "flag"}}
               - {name: ts, expression: {sql: "ts"}}
+              - {name: t, expression: {sql: "t"}}
             """;
 
     private static final String LEGACY_DOC =
@@ -142,6 +147,10 @@ public abstract class FilterRoundTripContract {
                   expression:
                     dialects:
                     - {dialect: ANSI_SQL, expression: ts}
+                - name: t
+                  expression:
+                    dialects:
+                    - {dialect: ANSI_SQL, expression: t}
               metrics:
               - name: row_count
                 expression:
@@ -188,7 +197,7 @@ public abstract class FilterRoundTripContract {
                 st.execute("DROP TABLE IF EXISTS typed_vals");
                 st.execute("CREATE TABLE filter_vals (id INT, v " + textColumnType() + ")");
                 st.execute("CREATE TABLE typed_vals (id INT, n INT, amt DECIMAL(10,2), d DATE, flag BOOLEAN, ts "
-                        + timestampColumnType() + ")");
+                        + timestampColumnType() + ", t TIME)");
             }
             try (PreparedStatement ps = c.prepareStatement("INSERT INTO filter_vals VALUES (?, ?)")) {
                 for (String v : storedValues()) {
@@ -200,7 +209,7 @@ public abstract class FilterRoundTripContract {
             try (Statement st = c.createStatement()) {
                 for (String[] r : TYPED_ROWS) {
                     st.execute("INSERT INTO typed_vals VALUES (" + r[0] + ", " + r[1] + ", " + r[2] + ", DATE '" + r[3]
-                            + "', " + r[4] + ", TIMESTAMP '" + r[5] + "')");
+                            + "', " + r[4] + ", TIMESTAMP '" + r[5] + "', TIME '" + r[6] + "')");
                 }
             }
         }
@@ -302,6 +311,13 @@ public abstract class FilterRoundTripContract {
             assertEquals(
                     List.of(1, 2), typedIds(engine, "ts", "BETWEEN", "2024-01-31T00:00:00", "2024-02-29 23:59:59"));
             assertEquals(List.of(3, 4), typedIds(engine, "ts", "IN", "2024-03-01 00:00", "2023-12-31 12:30:00"));
+            assertEquals(List.of(1), typedIds(engine, "ts", "EQ", "2024-01-31 10:00:00.000"));
+            assertEquals(List.of(1), typedIds(engine, "t", "EQ", "10:00:00"));
+            assertEquals(List.of(1), typedIds(engine, "t", "EQ", "10:00"));
+            assertEquals(List.of(1), typedIds(engine, "t", "EQ", "10:00:00.000"));
+            assertEquals(List.of(1, 3), typedIds(engine, "t", "LT", "12:00:00"));
+            assertEquals(List.of(1, 4), typedIds(engine, "t", "BETWEEN", "09:00:00", "12:30:00"));
+            assertEquals(List.of(2, 3), typedIds(engine, "t", "IN", "23:59:59", "00:00:00"));
         }
     }
 
@@ -325,6 +341,9 @@ public abstract class FilterRoundTripContract {
             {"flag", "yes"},
             {"flag", "t"},
             {"flag", "TRUE' OR '1'='1"},
+            {"t", "25:00:00"},
+            {"t", "10:00:00.0001"},
+            {"ts", "2024-01-31 10:00:00.1234"},
         };
         try (OssieEngine engine = engine(version)) {
             for (String[] c : cases) {
@@ -372,6 +391,62 @@ public abstract class FilterRoundTripContract {
                     () -> ids(engine, filterVals().filter("filter_vals", "v", "IN", tooMany)));
             assertTrue(e.getMessage().contains(String.valueOf(MAX_BOUND_IN_VALUES)), e.getMessage());
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void mixedInListsMatchExactlyOnASmallStack(String version) throws Exception {
+        List<String> some = mixedList(100, 3000);
+        List<String> most = mixedList(MAX_BOUND_IN_VALUES, 3000);
+        List<Integer> expected = List.of(6, 11, 12, 17);
+        try (OssieEngine engine = engine(version)) {
+            assertEquals(
+                    expected, onSmallStack(() -> ids(engine, filterVals().filter("filter_vals", "v", "IN", some))));
+            assertEquals(
+                    expected, onSmallStack(() -> ids(engine, filterVals().filter("filter_vals", "v", "IN", most))));
+        }
+    }
+
+    @Test
+    void inListsWithNullValuesAreRejected() {
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> filterVals()
+                .filter("filter_vals", "v", "IN", java.util.Arrays.asList(null, "plain")));
+        assertTrue(e.getMessage().contains("IS_NULL"), e.getMessage());
+    }
+
+    /** {@code nonLatin1} values outside ISO-8859-1 and {@code latin1} inside it, four of them stored. */
+    private static List<String> mixedList(int nonLatin1, int latin1) {
+        List<String> values = new ArrayList<>();
+        for (int i = 0; i < nonLatin1 - 2; i++) values.add("missing \u4e2d " + i);
+        for (int i = 0; i < latin1 - 2; i++) values.add("missing \\' " + i);
+        values.addAll(List.of("smile \uD83D\uDE00", "\u65e5\u672c\u8a9e", "a\\'b", "007"));
+        return values;
+    }
+
+    private interface Query<T> {
+        T run() throws Exception;
+    }
+
+    /** Runs {@code query} on a thread with {@link #SMALL_STACK} bytes of stack. */
+    private static <T> T onSmallStack(Query<T> query) throws Exception {
+        List<T> result = new ArrayList<>();
+        List<Throwable> failure = new ArrayList<>();
+        Thread thread = new Thread(
+                null,
+                () -> {
+                    try {
+                        result.add(query.run());
+                    } catch (Throwable t) {
+                        failure.add(t);
+                    }
+                },
+                "small-stack-query",
+                SMALL_STACK);
+        thread.start();
+        thread.join();
+        if (!failure.isEmpty() && failure.get(0) instanceof Exception e) throw e;
+        if (!failure.isEmpty()) throw new AssertionError(failure.get(0));
+        return result.get(0);
     }
 
     @ParameterizedTest

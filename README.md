@@ -406,8 +406,17 @@ The engine picks one of two modes from the document's `version`:
   included, round-trips) and writes IN lists on text fields as escaped
   string literals, and other values as literals of the field's type. A
   value that is not valid for its field's type (`'abc'` on a number, an
-  impossible date) is rejected with `IllegalArgumentException`. `compile`
-  shows every value as a string literal.
+  impossible date) is rejected with `IllegalArgumentException`. Numbers
+  are plain digits with an optional `-` and decimals (no `+1`, `1.` or
+  scientific notation); booleans are `true`, `false`, `1` or `0`; dates are
+  `yyyy-MM-dd`; times and timestamps (`HH:mm[:ss[.SSS]]`, date and time
+  separated by a space or `T`) carry at most millisecond precision, the
+  precision Calcite compares at, so a finer value is rejected. An IN list
+  with a null is rejected; use IS_NULL. IN lists may hold up to 500 values
+  with characters outside ISO-8859-1, which are bound. Very long lists need
+  stack: if planning runs out of it, `execute` throws an `SQLException`
+  saying the filter is too large. `compile` shows every value as a string
+  literal.
 - Sorts by metric alias or by dimension
 - Row limits
 - Cross-dataset joins driven by the `relationships` block, injected

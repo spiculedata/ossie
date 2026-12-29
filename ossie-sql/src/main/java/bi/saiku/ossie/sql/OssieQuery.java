@@ -7,6 +7,7 @@ package bi.saiku.ossie.sql;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Immutable shelf-state query against an OSI semantic model. Composed via {@link Builder} — the
@@ -155,6 +156,10 @@ public final class OssieQuery {
             this.field = field;
             this.op = op;
             this.value = value;
+            if (values != null && values.stream().anyMatch(Objects::isNull)) {
+                throw new IllegalArgumentException(
+                        "Filter on " + dataset + "." + field + " has a null value; use IS_NULL to match nulls");
+            }
             this.values = values == null ? Collections.emptyList() : List.copyOf(values);
         }
 
