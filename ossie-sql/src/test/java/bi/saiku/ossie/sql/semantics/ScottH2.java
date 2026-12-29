@@ -24,30 +24,27 @@ import java.util.stream.Collectors;
  * Test fixture: an H2 warehouse loaded with the SCOTT tables of upstream
  * compliance/query/scott/scott.sql (vendored, see upstream-compliance/README.md), with an
  * {@link OssieEngine} over it. Queries run through the engine's Calcite connection, so every
- * expression is pushed down to H2 through the H2 dialect the engine selects. The model declares a
- * portable (OSSIE_SQL_2026) field, so the engine uses its OSSIE_SQL_2026 dialect and type system. Dataset {@code wide}
+ * expression is pushed down to H2 through the H2 dialect the engine selects. The model is a {@code
+ * 0.3.0.dev0} document, so the engine uses its OSSIE_SQL_2026 dialect and type system. Dataset {@code wide}
  * (table {@code WIDE}) is for tests that create that table with {@link #warehouse}.
  */
 final class ScottH2 implements AutoCloseable {
 
     private static final String MODEL =
             """
-            version: 0.2.0.dev0
-            semantic_model:
-            - name: scott
-              datasets:
-              - name: emp
-                source: EMP
-                fields:
-                - name: ename
-                  expression: {dialects: [{dialect: ANSI_SQL, expression: ENAME}]}
-              - name: dept
-                source: DEPT
-                fields:
-                - name: deptno
-                  expression: {dialects: [{dialect: OSSIE_SQL_2026, expression: deptno}]}
-              - name: wide
-                source: WIDE
+            version: 0.3.0.dev0
+            name: scott
+            datasets:
+            - name: emp
+              source: EMP
+              fields:
+              - {name: ename, expression: {sql: ENAME}}
+            - name: dept
+              source: DEPT
+              fields:
+              - {name: deptno, expression: {sql: deptno}}
+            - name: wide
+              source: WIDE
             """;
 
     private final Path dir;

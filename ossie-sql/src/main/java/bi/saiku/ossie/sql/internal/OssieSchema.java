@@ -61,6 +61,9 @@ public class OssieSchema extends AbstractSchema {
     /** Warehouse that portable (OSSIE_SQL_2026) metric expressions are rewritten for. */
     private final TargetEngine engine;
 
+    /** The Ossie document's version; decides which expressions are portable. */
+    private final String documentVersion;
+
     /** Schema name Calcite hands us at registration time (from the connect model). Used to
      *  qualify identifiers in metric-view SQL so the parser resolves them across schemas.
      *  Falls back to the Ossie model name (usually the same). */
@@ -103,7 +106,10 @@ public class OssieSchema extends AbstractSchema {
         this.jdbcSchema = jdbcSchema;
         this.jdbcSubSchemaName = jdbcSubSchemaName;
         this.engine = engine == null ? TargetEngine.OTHER : engine;
-        this.resolver = OssieVersions.usesFieldNameResolution(documentVersion) ? new FieldNameResolver(model) : null;
+        this.documentVersion = documentVersion;
+        this.resolver = OssieVersions.usesFieldNameResolution(documentVersion)
+                ? new FieldNameResolver(model, this.engine)
+                : null;
     }
 
     /** Called by {@link OssieSchemaFactory} immediately after construction. Also registers this
@@ -285,7 +291,7 @@ public class OssieSchema extends AbstractSchema {
      */
     private OssieMetricViewTable buildMetricView(Metric metric) {
         if (resolver != null) return buildResolvedMetricView(metric);
-        PortableExpressions.Choice choice = PortableExpressions.choose(metric.getExpression());
+        PortableExpressions.Choice choice = PortableExpressions.choose(metric.getExpression(), documentVersion);
         if (choice == null) return null;
         String expressionSql;
         try {

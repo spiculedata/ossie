@@ -4,42 +4,57 @@
  */
 package bi.saiku.ossie.sql.internal;
 
-import bi.saiku.ossie.model.Dataset;
+import bi.saiku.ossie.OssieVersions;
 import bi.saiku.ossie.model.DialectExpression;
 import bi.saiku.ossie.model.Expression;
-import bi.saiku.ossie.model.Field;
-import bi.saiku.ossie.model.Metric;
-import bi.saiku.ossie.model.SemanticModel;
 import bi.saiku.ossie.sql.OssieSql2026Rewriter;
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 
 /**
- * The one place that decides which text of a model {@link Expression} reaches Calcite, shared by
- * the shelf translator, metric views and their return-type inference.
+ * Decides, by document version, which text of a model {@link Expression} reaches Calcite and how
+ * far OSSIE_SQL_2026 semantics reach.
  *
- * <p>An {@code OSSIE_SQL_2026} entry of the expression's {@code dialects} list is the portable form
- * and is preferred; it is rewritten by {@link OssieSql2026Rewriter} so the warehouse evaluates it
- * with Ossie semantics. Otherwise a legacy {@code ANSI_SQL} entry is used verbatim, exactly as
- * before. (A top-level {@code sql} will take the portable role once ossie-core supports it.)
+ * <ul>
+ *   <li>{@code 0.3.0.dev0} and later: every expression is portable. Its top-level {@code sql} is
+ *       resolved by {@link FieldNameResolver} and rewritten for the target engine there; {@code
+ *       nonportable_dialects} are never executed. The Ossie pushdown dialects and type system
+ *       ({@link #usesOssieSemantics}) apply to the whole connection.
+ *   <li>{@code 0.2.0.dev0}: an {@code OSSIE_SQL_2026} entry (which ossie-core also copies into
+ *       {@code sql}) is portable and preferred; it is rewritten by {@link OssieSql2026Rewriter}.
+ *       Only the expression text is rewritten: the connection keeps the dialects and type system it
+ *       had before, so default NULL placement and 38-digit DECIMALs are not guaranteed.
+ *   <li>{@code 0.1.x} (and documents without a version): every dialect entry is opaque; the {@code
+ *       ANSI_SQL} entry is used verbatim, exactly as before OSSIE_SQL_2026 support.
+ * </ul>
+ *
+ * <p>This class serves the legacy path ({@link LegacyShelfExpressions}, legacy metric views).
  */
 public final class PortableExpressions {
-
-    /** Dialect token of a portable expression in a 0.1.x / 0.2.0.dev0 {@code dialects} list. */
-    public static final String OSSIE_SQL_2026 = "OSSIE_SQL_2026";
-
-    /** Dialect token of a legacy, engine-native expression. */
-    public static final String ANSI_SQL = "ANSI_SQL";
 
     /** The chosen source text of an expression and whether it is portable Ossie SQL. */
     public record Choice(String text, boolean isPortable) {}
 
     private PortableExpressions() {}
 
-    /** The portable entry if present and non-blank, else the ANSI_SQL entry, else null. */
-    public static Choice choose(Expression expr) {
-        String portable = dialect(expr, OSSIE_SQL_2026);
-        if (portable != null) return new Choice(portable, true);
-        String ansi = dialect(expr, ANSI_SQL);
+    /**
+     * True when documents of {@code documentVersion} get the Ossie pushdown dialects and type
+     * system (connection-wide NULL placement and 38-digit DECIMALs): {@code 0.3.0.dev0} and later.
+     */
+    public static boolean usesOssieSemantics(String documentVersion) {
+        return OssieVersions.usesFieldNameResolution(documentVersion);
+    }
+
+    /**
+     * For a legacy document: the portable text when the version allows one ({@code 0.2.0.dev0}),
+     * else the first non-blank ANSI_SQL entry, else null.
+     */
+    public static Choice choose(Expression expr, String documentVersion) {
+        if (expr == null) return null;
+        if (OssieVersions.V0_2_0_DEV0.equals(documentVersion)) {
+            String portable = portableText(expr);
+            if (portable != null) return new Choice(portable, true);
+        }
+        String ansi = dialect(expr, DialectExpression.ANSI_SQL);
         return ansi == null ? null : new Choice(ansi, false);
     }
 
@@ -49,29 +64,17 @@ public final class PortableExpressions {
         return choice.isPortable() ? OssieSql2026Rewriter.rewrite(choice.text(), engine) : choice.text();
     }
 
-    /** {@link #engineSql(Choice, TargetEngine)} of {@link #choose(Expression)}. */
-    public static String engineSql(Expression expr, TargetEngine engine) {
-        return engineSql(choose(expr), engine);
-    }
-
-    /** True when any field or metric of the model carries a portable expression. */
-    public static boolean declaresPortable(SemanticModel model) {
-        if (model == null) return false;
-        for (Metric m : model.getMetrics()) {
-            if (dialect(m.getExpression(), OSSIE_SQL_2026) != null) return true;
-        }
-        for (Dataset d : model.getDatasets()) {
-            for (Field f : d.getFields()) {
-                if (dialect(f.getExpression(), OSSIE_SQL_2026) != null) return true;
-            }
-        }
-        return false;
+    /** A 0.2.0.dev0 expression's portable text: its {@code sql}, else its OSSIE_SQL_2026 entry. */
+    private static String portableText(Expression expr) {
+        String sql = expr.getSql();
+        if (sql != null && !sql.isBlank()) return sql;
+        return dialect(expr, DialectExpression.OSSIE_SQL_2026);
     }
 
     /** First non-blank entry of {@code dialect} in the expression's dialect list, or null. */
     private static String dialect(Expression expr, String dialect) {
-        if (expr == null || expr.getDialects() == null) return null;
-        for (DialectExpression de : expr.getDialects()) {
+        if (expr.getNonportableDialects() == null) return null;
+        for (DialectExpression de : expr.getNonportableDialects()) {
             if (de == null || de.getDialect() == null) continue;
             if (!dialect.equalsIgnoreCase(de.getDialect())) continue;
             String text = de.getExpression();

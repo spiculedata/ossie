@@ -9,6 +9,7 @@ import bi.saiku.ossie.model.Expression;
 import bi.saiku.ossie.model.Field;
 import bi.saiku.ossie.model.Metric;
 import bi.saiku.ossie.model.SemanticModel;
+import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -17,10 +18,8 @@ import java.util.Set;
 import org.apache.calcite.avatica.util.Casing;
 import org.apache.calcite.avatica.util.Quoting;
 import org.apache.calcite.sql.SqlCall;
-import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlNode;
-import org.apache.calcite.sql.dialect.CalciteSqlDialect;
 import org.apache.calcite.sql.parser.SqlParseException;
 import org.apache.calcite.sql.parser.SqlParser;
 import org.apache.calcite.sql.parser.SqlParserPos;
@@ -47,11 +46,14 @@ import org.apache.calcite.sql.validate.SqlConformanceEnum;
  * keep their precedence ({@code SUM(amount_cents)} with {@code amount_cents = ORDER_TOTAL * 100}
  * stays one operand). The ossie-sql Calcite connection is case-insensitive, so quoting every
  * identifier is safe. Model objects are only read.
+ *
+ * <p>Every {@code 0.3.0.dev0} expression is OSSIE_SQL_2026, so each resolved tree is rewritten for
+ * the target engine ({@link Sql2026Shuttle}: true division, half-away ROUND, NULL-propagating
+ * GREATEST/LEAST, ISO day of week, DATEDIFF boundaries) just before it is unparsed.
  */
 final class FieldNameResolver implements ShelfExpressions {
 
     private static final String SOURCE = "source";
-    private static final SqlDialect DIALECT = CalciteSqlDialect.DEFAULT;
     private static final SqlParser.Config PARSER_CONFIG = SqlParser.config()
             .withQuoting(Quoting.DOUBLE_QUOTE)
             .withUnquotedCasing(Casing.UNCHANGED)
@@ -60,10 +62,18 @@ final class FieldNameResolver implements ShelfExpressions {
 
     private final SemanticModel model;
     private final JoinGraph joinGraph;
+    private final TargetEngine engine;
 
+    /** Resolver for an unknown warehouse; expressions get engine-neutral OSSIE_SQL_2026 rewrites. */
     FieldNameResolver(SemanticModel model) {
+        this(model, TargetEngine.OTHER);
+    }
+
+    /** @param engine warehouse the resolved OSSIE_SQL_2026 expressions are rewritten for */
+    FieldNameResolver(SemanticModel model, TargetEngine engine) {
         this.model = Objects.requireNonNull(model, "model");
         this.joinGraph = new JoinGraph(model);
+        this.engine = engine == null ? TargetEngine.OTHER : engine;
     }
 
     /** The model's relationship graph, for join planning and fan-out checks. */
@@ -278,8 +288,17 @@ final class FieldNameResolver implements ShelfExpressions {
             throw new IllegalArgumentException("Ossie " + label
                     + " has no portable sql; nonportable dialect entries are opaque, so ossie-sql cannot resolve it");
         }
+        return parse(text, label);
+    }
+
+    /**
+     * Parse OSSIE_SQL_2026 text with the resolver's lexical rules (identifier case kept). The bare
+     * {@code DATEDIFF} part word is quoted first, as Calcite's parser rejects keywords there.
+     */
+    static SqlNode parse(String text, String label) {
         try {
-            return SqlParser.create(text, PARSER_CONFIG).parseExpression();
+            return SqlParser.create(Sql2026Text.quoteDateDiffPart(text), PARSER_CONFIG)
+                    .parseExpression();
         } catch (SqlParseException e) {
             throw new IllegalArgumentException(
                     "Ossie " + label + " has an unparseable expression '" + text + "': " + e.getMessage(), e);
@@ -297,8 +316,13 @@ final class FieldNameResolver implements ShelfExpressions {
                 && expression.getNonportableDialects().isEmpty();
     }
 
-    private static String render(SqlNode node) {
-        return node.toSqlString(DIALECT).getSql();
+    private String render(SqlNode node) {
+        return renderPortable(node, engine);
+    }
+
+    /** A resolved OSSIE_SQL_2026 tree rewritten for {@code engine} and unparsed on one line. */
+    static String renderPortable(SqlNode node, TargetEngine engine) {
+        return Sql2026Text.unparse(node.accept(new Sql2026Shuttle(engine)));
     }
 
     private static SqlIdentifier column(Dataset ds, String column) {

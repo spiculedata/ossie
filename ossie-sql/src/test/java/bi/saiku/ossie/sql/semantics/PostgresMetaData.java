@@ -16,13 +16,18 @@ final class PostgresMetaData {
     private PostgresMetaData() {}
 
     static DatabaseMetaData create() {
+        return forProduct("PostgreSQL");
+    }
+
+    /** Metadata reporting a server whose product name is {@code productName}. */
+    static DatabaseMetaData forProduct(String productName) {
         return (DatabaseMetaData) Proxy.newProxyInstance(
                 PostgresMetaData.class.getClassLoader(),
                 new Class<?>[] {DatabaseMetaData.class},
                 (proxy, method, args) -> {
                     Class<?> type = method.getReturnType();
                     return switch (method.getName()) {
-                        case "getDatabaseProductName" -> "PostgreSQL";
+                        case "getDatabaseProductName" -> productName;
                         case "getIdentifierQuoteString" -> "\"";
                         case "nullsAreSortedHigh" -> true;
                         default ->

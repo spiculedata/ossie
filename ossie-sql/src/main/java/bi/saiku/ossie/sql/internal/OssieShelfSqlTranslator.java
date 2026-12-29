@@ -84,8 +84,8 @@ public final class OssieShelfSqlTranslator {
             throw new IllegalArgumentException("OssieQuery.factDataset is required");
         }
         ShelfExpressions expressions = OssieVersions.usesFieldNameResolution(documentVersion)
-                ? new FieldNameResolver(semantic)
-                : new LegacyShelfExpressions(semantic, engine);
+                ? new FieldNameResolver(semantic, engine)
+                : new LegacyShelfExpressions(semantic, engine, documentVersion);
 
         Set<String> datasets = referencedDatasets(query, expressions);
         List<NamedMetric> metrics = new ArrayList<>();

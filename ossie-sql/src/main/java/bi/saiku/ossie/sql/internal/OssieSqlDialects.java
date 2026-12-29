@@ -37,11 +37,15 @@ import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
  * dividend of an OSSIE_SQL_2026 true division of a BIGINT would otherwise overflow on the
  * warehouse. MySQL's stock dialect already allows 65 digits.
  *
- * <p>The spec fixes the default NULL placement for OSSIE_SQL_2026 expressions only, and only
- * portable expressions are rewritten, so these dialects are used only for a model that declares at
- * least one portable expression. A model with only legacy ANSI_SQL expressions keeps the dialects it
- * had before (Calcite's Postgres dialect for DuckDB, Calcite's auto-detection otherwise) and its
- * SQL pushes down unchanged.
+ * <p>An unrecognised warehouse ({@link TargetEngine#OTHER}: Snowflake, Redshift, SQL Server,
+ * Oracle…) keeps the dialect Calcite's auto-detection picks, rebuilt with a type system that allows
+ * 38-digit DECIMALs ({@link #widened}), so the casts of a rewritten {@code ROUND(a / b, 2)} or
+ * {@code bigint / b} are not capped at 19 digits and overflow on the warehouse.
+ *
+ * <p>These dialects are used for {@code 0.3.0.dev0} documents only ({@link
+ * PortableExpressions#usesOssieSemantics}), where every expression is OSSIE_SQL_2026. A legacy
+ * document of any version keeps the dialects it had before (Calcite's Postgres dialect for DuckDB,
+ * Calcite's auto-detection otherwise) and its SQL pushes down unchanged.
  */
 public final class OssieSqlDialects {
 
@@ -62,15 +66,12 @@ public final class OssieSqlDialects {
     private OssieSqlDialects() {}
 
     /**
-     * Dialect factory for a warehouse JDBC URL (engine detected by {@link TargetEngine#fromJdbcUrl}).
-     *
-     * @param isPortableModel true when the model declares portable expressions, so Ossie's default
-     *     NULL placement and wide DECIMAL casts must survive pushdown; false keeps the legacy
-     *     dialects
+     * Dialect factory for a warehouse JDBC URL (engine detected by {@link TargetEngine#fromJdbcUrl})
+     * and the Ossie document version it serves.
      */
-    public static SqlDialectFactory forJdbcUrl(String jdbcUrl, boolean isPortableModel) {
+    public static SqlDialectFactory forJdbcUrl(String jdbcUrl, String documentVersion) {
         TargetEngine engine = TargetEngine.fromJdbcUrl(jdbcUrl);
-        if (!isPortableModel) {
+        if (!PortableExpressions.usesOssieSemantics(documentVersion)) {
             return engine == TargetEngine.DUCKDB
                     ? metaData -> PostgresqlSqlDialect.DEFAULT
                     : SqlDialectFactoryImpl.INSTANCE;
@@ -79,8 +80,33 @@ public final class OssieSqlDialects {
             case DUCKDB -> metaData -> DUCKDB;
             case H2 -> metaData -> H2;
             case POSTGRES -> OssieSqlDialects::postgres;
-            case MYSQL, OTHER -> SqlDialectFactoryImpl.INSTANCE;
+            case MYSQL -> SqlDialectFactoryImpl.INSTANCE;
+            case OTHER -> metaData -> widened(SqlDialectFactoryImpl.INSTANCE.create(metaData), metaData);
         };
+    }
+
+    /**
+     * {@code dialect} rebuilt through its {@code (Context)} constructor with DECIMAL precision of at
+     * least 38 digits, keeping its syntax. A dialect that already allows 38 digits is returned as is.
+     *
+     * @throws IllegalStateException when the dialect class cannot be rebuilt; pushing down with its
+     *     19-digit cap would make OSSIE_SQL_2026 division overflow on the warehouse
+     */
+    static SqlDialect widened(SqlDialect dialect, DatabaseMetaData metaData) {
+        RelDataTypeSystem types = dialect.getTypeSystem();
+        if (types.getMaxNumericPrecision() >= OssieTypeSystem.MAX_DECIMAL_PRECISION) return dialect;
+        SqlDialect.Context context = SqlDialects.createContext(metaData)
+                .withNullCollation(dialect.getNullCollation())
+                .withDataTypeSystem(OssieTypeSystem.wideDecimals(types));
+        try {
+            return dialect.getClass().getConstructor(SqlDialect.Context.class).newInstance(context);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(
+                    "Cannot allow 38-digit DECIMALs in pushdown dialect "
+                            + dialect.getClass().getName()
+                            + "; OSSIE_SQL_2026 division would overflow on this warehouse",
+                    e);
+        }
     }
 
     /** What Calcite's auto-detection builds for Postgres, with 38-digit DECIMAL casts. */

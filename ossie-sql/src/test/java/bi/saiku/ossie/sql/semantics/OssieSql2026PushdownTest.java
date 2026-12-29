@@ -211,27 +211,28 @@ class OssieSql2026PushdownTest {
                 PushdownSql.query("SELECT A FROM T ORDER BY A DESC", OssieSqlDialects.H2));
     }
 
-    // ---- Dialect selection: Ossie NULL placement only for models with portable expressions ----
+    // ---- Dialect selection: Ossie NULL placement only for 0.3.0.dev0 documents ---------------
 
     @Test
-    void nullPlacementDialectsAreUsedOnlyForPortableModels() throws Exception {
+    void nullPlacementDialectsAreUsedOnlyForCurrentDocuments() throws Exception {
         assertSame(
                 OssieSqlDialects.DUCKDB,
-                OssieSqlDialects.forJdbcUrl("jdbc:duckdb:/x", true).create(null));
+                OssieSqlDialects.forJdbcUrl("jdbc:duckdb:/x", "0.3.0.dev0").create(null));
         assertSame(
                 OssieSqlDialects.DUCKDB,
-                OssieSqlDialects.forJdbcUrl("jdbc:quack://h", true).create(null));
+                OssieSqlDialects.forJdbcUrl("jdbc:quack://h", "0.3.0.dev0").create(null));
         assertSame(
                 OssieSqlDialects.H2,
-                OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", true).create(null));
+                OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", "0.3.0.dev0").create(null));
         assertSame(
                 PostgresqlSqlDialect.DEFAULT,
-                OssieSqlDialects.forJdbcUrl("jdbc:duckdb:/x", false).create(null));
-        assertSame(SqlDialectFactoryImpl.INSTANCE, OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", false));
-        assertSame(SqlDialectFactoryImpl.INSTANCE, OssieSqlDialects.forJdbcUrl("jdbc:postgresql://h/db", false));
-        assertSame(SqlDialectFactoryImpl.INSTANCE, OssieSqlDialects.forJdbcUrl("jdbc:mysql://h/db", true));
+                OssieSqlDialects.forJdbcUrl("jdbc:duckdb:/x", "0.2.0.dev0").create(null));
+        assertSame(SqlDialectFactoryImpl.INSTANCE, OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", "0.2.0.dev0"));
+        assertSame(SqlDialectFactoryImpl.INSTANCE, OssieSqlDialects.forJdbcUrl("jdbc:postgresql://h/db", "0.2.0.dev0"));
+        assertSame(SqlDialectFactoryImpl.INSTANCE, OssieSqlDialects.forJdbcUrl("jdbc:mysql://h/db", "0.3.0.dev0"));
         assertTrue(
-                OssieSqlDialects.forJdbcUrl("jdbc:postgresql://h/db", true).create(PostgresMetaData.create())
+                OssieSqlDialects.forJdbcUrl("jdbc:postgresql://h/db", "0.3.0.dev0")
+                                .create(PostgresMetaData.create())
                         instanceof PostgresqlSqlDialect);
     }
 

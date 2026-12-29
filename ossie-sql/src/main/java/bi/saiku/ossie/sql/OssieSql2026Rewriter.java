@@ -10,8 +10,9 @@ import java.util.Locale;
 import org.apache.calcite.sql.SqlNode;
 
 /**
- * Rewrites a portable {@code OSSIE_SQL_2026} expression (today an {@code OSSIE_SQL_2026} entry of
- * an expression's {@code dialects} list; a top-level {@code sql} once ossie-core supports it) into
+ * Rewrites a portable {@code OSSIE_SQL_2026} expression (the top-level {@code sql} of a {@code
+ * 0.3.0.dev0} document, after name resolution, or an {@code OSSIE_SQL_2026} dialect entry of a
+ * {@code 0.2.0.dev0} document; see {@code PortableExpressions}) into
  * SQL that Calcite parses with its standard operator table and that keeps the Ossie meaning once
  * Calcite pushes it down to the target warehouse.
  *
@@ -46,8 +47,8 @@ import org.apache.calcite.sql.SqlNode;
  * <p>Arguments of the expanded forms ({@code ROUND}, {@code GREATEST}, {@code LEAST},
  * {@code DATEDIFF}) are evaluated more than once; that matters only for a non-deterministic
  * argument such as {@code RANDOM()}. Default NULL placement in {@code ORDER BY} is not an
- * expression rewrite: it is honoured by the pushdown dialect (see {@code OssieSqlDialects}) for a
- * model that declares portable expressions.
+ * expression rewrite: it is honoured by the pushdown dialect (see {@code OssieSqlDialects}) for
+ * {@code 0.3.0.dev0} documents.
  *
  * <p>Legacy {@code dialects: [{dialect: ANSI_SQL}]} expressions are not portable Ossie SQL and must
  * not be passed here; callers keep sending them to Calcite verbatim.

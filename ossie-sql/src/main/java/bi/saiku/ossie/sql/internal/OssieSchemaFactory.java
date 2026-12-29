@@ -146,12 +146,11 @@ public class OssieSchemaFactory implements SchemaFactory {
             // text-column filter fails at execution. DuckDB is Postgres-compatible on the wire and
             // Calcite's Postgres dialect omits the charset, so force it for quack/duckdb URLs and
             // leave every other warehouse on the default auto-detection.
-            // OssieSqlDialects keeps that and, for a model with portable (OSSIE_SQL_2026)
-            // expressions, also describes DuckDB's and H2's native NULL ordering so Calcite emits
-            // explicit NULLS FIRST/LAST where Ossie's default placement differs, and allows the
-            // 38-digit DECIMAL casts that true division needs.
-            SqlDialectFactory dialectFactory =
-                    OssieSqlDialects.forJdbcUrl(jdbcUrl, PortableExpressions.declaresPortable(chosen));
+            // OssieSqlDialects keeps that and, for a 0.3.0.dev0 document (all OSSIE_SQL_2026),
+            // also describes DuckDB's and H2's native NULL ordering so Calcite emits explicit
+            // NULLS FIRST/LAST where Ossie's default placement differs, and allows the 38-digit
+            // DECIMAL casts that true division needs.
+            SqlDialectFactory dialectFactory = OssieSqlDialects.forJdbcUrl(jdbcUrl, doc.getVersion());
             // Register the JdbcSchema directly under the root using SchemaPlus.add so Calcite's
             // planner can find it by name when resolving ViewTable SQL that references it. Note
             // the JdbcSchema is registered with parent=null via SchemaPlus.add — Calcite fills

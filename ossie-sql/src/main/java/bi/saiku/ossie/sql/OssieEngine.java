@@ -76,8 +76,8 @@ public final class OssieEngine implements AutoCloseable {
     private final Properties jdbcProperties;
     private final OssieShelfSqlTranslator translator;
     private final Path calciteModelFile;
-    /** True when the model declares OSSIE_SQL_2026 expressions (see PortableExpressions). */
-    private final boolean isPortableModel;
+    /** True for a 0.3.0.dev0 document, whose expressions all get OSSIE_SQL_2026 semantics. */
+    private final boolean usesOssieSemantics;
 
     private OssieEngine(Builder b) {
         this.document = Objects.requireNonNull(b.document, "semanticModel is required");
@@ -97,7 +97,7 @@ public final class OssieEngine implements AutoCloseable {
         }
         DatasetSources.requireSupported(resolved);
         this.semantic = resolved;
-        this.isPortableModel = PortableExpressions.declaresPortable(resolved);
+        this.usesOssieSemantics = PortableExpressions.usesOssieSemantics(document.getVersion());
         this.jdbcUrl = Objects.requireNonNull(b.jdbcUrl, "jdbcUrl is required");
         this.jdbcProperties = new Properties();
         if (b.jdbcUsername != null) this.jdbcProperties.setProperty("user", b.jdbcUsername);
@@ -169,8 +169,8 @@ public final class OssieEngine implements AutoCloseable {
         // regardless of the operator's chosen case in the YAML.
         props.setProperty("caseSensitive", "false");
         // 38-digit DECIMALs, so OSSIE_SQL_2026 true division of wide integers and decimals neither
-        // overflows nor loses scale (see OssieTypeSystem). Legacy-only models keep Calcite's default.
-        if (isPortableModel) props.setProperty("typeSystem", OssieTypeSystem.class.getName() + "#INSTANCE");
+        // overflows nor loses scale (see OssieTypeSystem). Legacy documents keep Calcite's default.
+        if (usesOssieSemantics) props.setProperty("typeSystem", OssieTypeSystem.class.getName() + "#INSTANCE");
         // schemaFactory-provided models get discovered via `model` connection property.
         String calciteUrl = "jdbc:calcite:model=" + calciteModelFile.toAbsolutePath();
         return DriverManager.getConnection(calciteUrl, props);
