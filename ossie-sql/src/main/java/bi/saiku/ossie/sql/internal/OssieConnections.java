@@ -115,7 +115,7 @@ public final class OssieConnections implements AutoCloseable {
         // relative to each connection's root, so a detached root serves every connection.
         SchemaPlus detachedRoot = CalciteSchema.createRootSchema(false).plus();
         ModelTablesJdbcSchema warehouse =
-                ModelTablesJdbcSchema.create(detachedRoot, warehouseName, pool, dialect(), model);
+                ModelTablesJdbcSchema.create(detachedRoot, warehouseName, pool, dialect(), model, documentVersion);
         OssieSchema ossie =
                 new OssieSchema(model, warehouse, warehouseName, documentVersion, TargetEngine.fromJdbcUrl(jdbcUrl));
         ossie.bindSchemaName(model.getName());

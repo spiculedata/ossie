@@ -88,15 +88,16 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: Filter round-trip tests on MySQL and PostgreSQL
+      - name: Filter round-trip and factory-path tests on MySQL and PostgreSQL
         run: >-
           mvn -B -pl ossie-sql -am test
-          -Dtest='MySqlFilterRoundTripTest,PostgresFilterRoundTripTest'
+          -Dtest='MySqlFilterRoundTripTest,PostgresFilterRoundTripTest,MySqlFactoryPathTest,PostgresFactoryPathTest'
           -Dsurefire.failIfNoSpecifiedTests=false
       - name: Check the live tests ran
         run: |
-          for t in MySqlFilterRoundTripTest PostgresFilterRoundTripTest; do
-            report=ossie-sql/target/surefire-reports/bi.saiku.ossie.sql.filters.$t.txt
+          for t in filters.MySqlFilterRoundTripTest filters.PostgresFilterRoundTripTest \
+              factory.MySqlFactoryPathTest factory.PostgresFactoryPathTest; do
+            report=ossie-sql/target/surefire-reports/bi.saiku.ossie.sql.$t.txt
             grep -a 'Tests run:' "$report"
             grep -aq 'Tests run: [1-9]' "$report" || { echo "$t did not run"; exit 1; }
           done

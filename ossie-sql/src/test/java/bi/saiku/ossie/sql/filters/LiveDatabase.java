@@ -13,9 +13,9 @@ import org.junit.jupiter.api.Assumptions;
  * OSSIE_TEST_<ENGINE>_URL|USER|PASSWORD}. Tests that need one are skipped when no URL is set, so
  * the default build needs no server.
  */
-record LiveDatabase(String url, String user, String password) {
+public record LiveDatabase(String url, String user, String password) {
 
-    static LiveDatabase require(String engine) {
+    public static LiveDatabase require(String engine) {
         String url = setting(engine, "url");
         Assumptions.assumeTrue(
                 url != null && !url.isBlank(),

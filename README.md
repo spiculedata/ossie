@@ -352,6 +352,30 @@ holds up to 8 warehouse connections; a query waits at most 30 seconds
 for a free one before failing, and connections idle for 5 minutes are
 closed.
 
+### Your own Calcite connection (`OssieSchemaFactory`)
+
+An application that opens its own `jdbc:calcite:` connection with a
+Calcite model naming `bi.saiku.ossie.sql.internal.OssieSchemaFactory`
+(operands `ossieYaml` or `ossieDocumentInline`, `modelName`, `jdbcUrl`,
+`jdbcUser`, `jdbcPassword`) gets the same schema, pushdown dialects and
+planner rules as `openConnection()`. Calcite fixes a connection's type
+system before it reads the model, so the factory cannot set it: for a
+`0.3.0.dev0` document, open the connection with the properties
+`OssieSchemaFactory.connectionProperties(version)` returns, which is
+`typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE`:
+
+```
+jdbc:calcite:model=/path/to/model.json;caseSensitive=false;typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE
+```
+
+Without it, a query that reads the model on a `0.3.0.dev0` document
+fails with a message naming the property, instead of returning, for
+example, an integer `AVG` truncated or rounded by the warehouse. Legacy
+documents need no extra property and keep Calcite's default type
+system, as before. Unlike the engine, such a connection reads the
+warehouse catalog when it is opened and uses Calcite's own connection
+pool; and filter values are whatever literals your SQL contains.
+
 ### How field and metric names are resolved
 
 The engine picks one of two modes from the document's `version`:
@@ -615,7 +639,9 @@ raw `executeSql` included:
   squares, so on DuckDB they lose precision when the values are large and close together
   (`VAR_POP` of 3000000000 … 3000000003 gives `0`, not `1.25`). A Calcite connection you open yourself over
   `OssieSchemaFactory` (your own `model.json`) gets this, and the 38-digit DECIMALs, only with the
-  connection property `typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE`.
+  connection property `typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE`
+  (`OssieSchemaFactory.connectionProperties`); without it, queries on a `0.3.0.dev0` document
+  fail rather than return different numbers.
 
 **Full OSSIE_SQL_2026 guarantees are for `0.3.0.dev0` documents.** Legacy documents (any version)
 keep the previous dialects and Calcite's default type system, so ANSI_SQL expressions and sorts

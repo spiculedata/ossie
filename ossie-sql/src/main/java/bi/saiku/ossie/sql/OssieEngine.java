@@ -10,9 +10,8 @@ import bi.saiku.ossie.model.SemanticModel;
 import bi.saiku.ossie.sql.internal.DatasetSources;
 import bi.saiku.ossie.sql.internal.FilterParameters;
 import bi.saiku.ossie.sql.internal.OssieConnections;
+import bi.saiku.ossie.sql.internal.OssieSchemaFactory;
 import bi.saiku.ossie.sql.internal.OssieShelfSqlTranslator;
-import bi.saiku.ossie.sql.internal.OssieTypeSystem;
-import bi.saiku.ossie.sql.internal.PortableExpressions;
 import bi.saiku.ossie.sql.internal.RelationshipKeys;
 import java.io.IOException;
 import java.io.Reader;
@@ -76,8 +75,6 @@ public final class OssieEngine implements AutoCloseable {
     private final OssieShelfSqlTranslator translator;
     /** The engine's warehouse connection pool and the schemas its connections share. */
     private final OssieConnections connections;
-    /** True for a 0.3.0.dev0 document, whose expressions all get OSSIE_SQL_2026 semantics. */
-    private final boolean usesOssieSemantics;
 
     private OssieEngine(Builder b) {
         this.document = Objects.requireNonNull(b.document, "semanticModel is required");
@@ -98,7 +95,6 @@ public final class OssieEngine implements AutoCloseable {
         DatasetSources.requireSupported(resolved);
         RelationshipKeys.requirePaired(resolved);
         this.semantic = resolved;
-        this.usesOssieSemantics = PortableExpressions.usesOssieSemantics(document.getVersion());
         this.jdbcUrl = Objects.requireNonNull(b.jdbcUrl, "jdbcUrl is required");
         this.jdbcProperties = new Properties();
         if (b.jdbcUsername != null) this.jdbcProperties.setProperty("user", b.jdbcUsername);
@@ -185,7 +181,8 @@ public final class OssieEngine implements AutoCloseable {
         props.setProperty("caseSensitive", "false");
         // 38-digit DECIMALs, so OSSIE_SQL_2026 true division of wide integers and decimals neither
         // overflows nor loses scale (see OssieTypeSystem). Legacy documents keep Calcite's default.
-        if (usesOssieSemantics) props.setProperty("typeSystem", OssieTypeSystem.class.getName() + "#INSTANCE");
+        // The same properties a connection over OssieSchemaFactory needs.
+        props.putAll(OssieSchemaFactory.connectionProperties(document.getVersion()));
         return connections.connect(props);
     }
 
