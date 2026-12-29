@@ -11,6 +11,7 @@ format allows one (JSON has none).
 | `core-spec/ossie-schema.json` | `core-spec/ossie-schema.json` |
 | `examples/*` | `examples/` — the semantic model documents only (ontology and mapping documents are not vendored) |
 | `compliance/portability/m*/*.ossie.yaml` | `compliance/portability/m*/` — the fixture models only (the Python grader is not vendored) |
+| `ontology/flights.yaml` | `examples/flights.yaml` — an ontology document whose semantic model sits inside `ontology_mappings` (used by `ShapeDetectionTest`, not by `UpstreamFixturesTest`) |
 
 To refresh: copy the same paths from a newer upstream commit, update the
 commit above, and re-run `mvn test`; `UpstreamFixturesTest` reports the

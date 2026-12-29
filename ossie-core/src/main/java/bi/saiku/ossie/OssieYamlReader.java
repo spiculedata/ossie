@@ -39,6 +39,13 @@ import java.util.Set;
  * place for, and every payload that could not be mapped is recorded in {@link
  * OssieDocument#getReadWarnings()} — nothing is dropped silently.
  *
+ * <p><b>Version.</b> A document without {@code version} is read as the version its shape implies
+ * (a {@code semantic_model} wrapper, or an embedded ontology block with no flat model, reads as
+ * legacy): {@code 0.2.0.dev0} for the legacy shape, {@link
+ * OssieVersions#CURRENT} for the current one. The document then reports that version and carries a
+ * {@code VERSION_ASSUMED} warning, so a current-shape document is never evaluated with legacy
+ * semantics.
+ *
  * <p>By default, the {@code version:} field is accepted as-is. Callers that need to reject documents
  * at unknown spec versions can opt in with {@link #setStrictVersion(boolean)} — the reader then
  * throws {@link UnsupportedOssieVersionException} on a mismatch.
@@ -100,7 +107,8 @@ public final class OssieYamlReader {
         if (!tree.isObject()) {
             throw new IOException("an Ossie document must be a mapping at its root, got " + tree.getNodeType());
         }
-        checkVersion(tree.hasNonNull("version") ? tree.get("version").asText() : null);
+        String version = tree.hasNonNull("version") ? tree.get("version").asText() : null;
+        checkVersion(version);
         OssieShapeMigrator.Result migrated = OssieShapeMigrator.toCanonical(tree);
         List<OssieWarning> warnings = new ArrayList<>(migrated.warnings());
         OssieDocument doc;
@@ -109,10 +117,32 @@ public final class OssieYamlReader {
                     .withHandler(new UnknownPropertyCollector(warnings, migrated.flatRoot()))
                     .readValue(parser);
         }
+        boolean legacyShape = OssieShapeMigrator.readsAsLegacy(version, (ObjectNode) tree);
+        if (version == null) {
+            assumeVersion(doc, legacyShape, warnings);
+        }
         doc.setReadWarnings(warnings);
-        String version = tree.hasNonNull("version") ? tree.get("version").asText() : null;
-        doc.setReadInLegacyShape(OssieShapeMigrator.readsAsLegacy(version, (ObjectNode) tree));
+        doc.setReadInLegacyShape(legacyShape);
         return doc;
+    }
+
+    /**
+     * A document without the required {@code version} is read as the version its shape implies
+     * : {@link OssieVersions#CURRENT} for the current
+     * shape, so its expressions are never evaluated with the legacy semantics, and the default legacy
+     * version for the legacy shape. Strict mode rejects such a document before it gets here.
+     */
+    private static void assumeVersion(OssieDocument doc, boolean legacyShape, List<OssieWarning> warnings) {
+        String assumed = OssieShapeMigrator.assumedVersion(legacyShape);
+        doc.setVersion(assumed);
+        warnings.add(
+                0,
+                new OssieWarning(
+                        "VERSION_ASSUMED",
+                        "/version",
+                        "document declares no version, which the specification requires; it has the "
+                                + (legacyShape ? "legacy" : "current") + " shape, so it is read as " + assumed
+                                + ". Add 'version: " + assumed + "' to the document."));
     }
 
     private void checkVersion(String version) {
@@ -141,16 +171,19 @@ public final class OssieYamlReader {
                 Object beanOrClass,
                 String propertyName)
                 throws IOException {
-            String parent = p.getParsingContext().getParent() == null
-                    ? ""
-                    : p.getParsingContext().getParent().pathAsPointer().toString();
-            if (flatRoot && parent.startsWith(FLAT_MODEL_PREFIX)) {
-                parent = parent.substring(FLAT_MODEL_PREFIX.length());
+            // For an object or list value the parser has already entered it; the property belongs
+            // to the enclosing context, whose pointer ends with the property name.
+            com.fasterxml.jackson.core.JsonStreamContext holder =
+                    p.currentToken() != null && p.currentToken().isStructStart()
+                            ? p.getParsingContext().getParent()
+                            : p.getParsingContext();
+            String path =
+                    holder == null ? "/" + propertyName : holder.pathAsPointer().toString();
+            if (flatRoot && path.startsWith(FLAT_MODEL_PREFIX)) {
+                path = path.substring(FLAT_MODEL_PREFIX.length());
             }
             warnings.add(new OssieWarning(
-                    "UNKNOWN_PROPERTY",
-                    parent + "/" + propertyName,
-                    "property is not part of the Ossie model and is not kept"));
+                    "UNKNOWN_PROPERTY", path, "property is not part of the Ossie model and is not kept"));
             p.skipChildren();
             return true;
         }
