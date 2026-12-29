@@ -242,4 +242,14 @@ class ShapeDetectionTest {
         assertEquals(
                 "SUM(t.x)", doc.getModel().getMetrics().get(0).getExpression().getSql());
     }
+
+    @Test
+    void writingAnUpstreamOntologyDocumentAsCurrentNamesTheOntologyBlocks() throws Exception {
+        OssieDocument doc = readResource("/upstream/ontology/flights.yaml");
+        assertEquals(OssieVersions.CURRENT, doc.getVersion());
+
+        OssieWriteException e = assertThrows(OssieWriteException.class, () -> new OssieYamlWriter().writeAsString(doc));
+
+        assertTrue(e.getMessage().contains("ontology_mappings"), e.getMessage());
+    }
 }

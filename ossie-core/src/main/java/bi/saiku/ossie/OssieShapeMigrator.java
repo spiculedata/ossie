@@ -413,17 +413,19 @@ final class OssieShapeMigrator {
     }
 
     private ObjectNode writeCurrent(ObjectNode canonical, String targetVersion) {
-        JsonNode models = canonical.path(SEMANTIC_MODEL);
-        int count = models.isArray() ? models.size() : 0;
-        if (count != 1) {
-            throw new OssieWriteException("a " + targetVersion + " document holds exactly one semantic model, this one"
-                    + " has " + count + "; write one document per model");
-        }
+        // Checked first: a document whose only model sits in ontology_mappings would otherwise be
+        // reported as having no model.
         if (canonical.path(ONTOLOGY).size() > 0
                 || canonical.path(ONTOLOGY_MAPPINGS).size() > 0) {
             throw new OssieWriteException("embedded ontology and ontology_mappings blocks are not part of a "
                     + targetVersion + " core document; upstream moved them to separate ontology and mapping"
                     + " documents, which this library does not write yet");
+        }
+        JsonNode models = canonical.path(SEMANTIC_MODEL);
+        int count = models.isArray() ? models.size() : 0;
+        if (count != 1) {
+            throw new OssieWriteException("a " + targetVersion + " document holds exactly one semantic model, this one"
+                    + " has " + count + "; write one document per model");
         }
         ObjectNode model = (ObjectNode) models.get(0);
         ObjectNode out = NODES.objectNode();
