@@ -69,19 +69,14 @@ public class OssieSchemaFactory implements SchemaFactory {
         // Class.forName reflection driven by the connect model's "factory" operand), which
         // happens BEFORE the planner for the first query is instantiated. So the hook is
         // already installed by the time the first query needs it.
-        org.apache.calcite.runtime.Hook.PLANNER.add((java.util.function.Consumer<Object>) planner -> {
-            if (planner instanceof org.apache.calcite.plan.RelOptPlanner) {
-                ((org.apache.calcite.plan.RelOptPlanner) planner).addRule(OssieAutoJoinRule.INSTANCE);
-            }
-        });
+        OssieAutoJoinRule.installPlannerHook();
     }
 
     public static final String OP_OSSIE_YAML = "ossieYaml";
 
     /**
      * Inline OSI YAML string. Alternative to {@link #OP_OSSIE_YAML} when the document is already
-     * in memory — used by {@link bi.saiku.ossie.sql.OssieEngine} so callers don't have to write a
-     * temp YAML file when they pass an {@link OssieDocument} straight to the engine builder.
+     * in memory, so a Calcite model can carry it without a separate YAML file.
      */
     public static final String OP_OSSIE_YAML_INLINE = "ossieDocumentInline";
 
@@ -139,7 +134,7 @@ public class OssieSchemaFactory implements SchemaFactory {
         String hiddenName = null;
         if (jdbcUrl != null && !jdbcUrl.isBlank()) {
             DataSource ds = JdbcSchema.dataSource(jdbcUrl, null, jdbcUser, jdbcPassword);
-            hiddenName = "__" + name + "_jdbc";
+            hiddenName = OssieConnections.warehouseSchemaName(name);
             // Pick the pushdown SQL dialect. Calcite's default factory can't identify DuckDB
             // (reached here via the Quack wire driver, jdbc:quack:), so it falls back to a dialect
             // that unparses string casts as `CAST(x AS VARCHAR(n) CHARACTER SET "ISO-8859-1")` —
@@ -155,8 +150,10 @@ public class OssieSchemaFactory implements SchemaFactory {
             // Register the JdbcSchema directly under the root using SchemaPlus.add so Calcite's
             // planner can find it by name when resolving ViewTable SQL that references it. Note
             // the JdbcSchema is registered with parent=null via SchemaPlus.add — Calcite fills
-            // in the parent reference when it installs the sub-schema.
-            jdbc = JdbcSchema.create(parentSchema, hiddenName, ds, dialectFactory, null, null);
+            // in the parent reference when it installs the sub-schema. It exposes only the
+            // source tables of the model's datasets.
+            jdbc = ModelTablesJdbcSchema.create(
+                    parentSchema, hiddenName, ds, JdbcSchema.createDialect(dialectFactory, ds), chosen);
             parentSchema.add(hiddenName, jdbc);
         }
         OssieSchema schema =
