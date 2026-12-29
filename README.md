@@ -308,7 +308,8 @@ try (var engine = OssieEngine.builder()
 String sql = engine.compile(query);
 // SELECT "customers"."COUNTRY" AS "customers.customer_country",
 //        SUM("orders"."ORDER_TOTAL") AS "total_revenue"
-// FROM "orders", "customers"
+// FROM "orders"
+// LEFT JOIN "customers" ON "orders"."CUSTOMER_ID" = "customers"."ID"
 // GROUP BY "customers"."COUNTRY"
 // ORDER BY "total_revenue" DESC
 // LIMIT 10
@@ -375,35 +376,82 @@ The engine picks one of two modes from the document's `version`:
     measure-relation source and is rejected.
   - A model metric names fields as `dataset.field` (an unqualified
     name, or a source column, is an error) and may evaluate a
-    dataset-scoped metric with `AGG(dataset.metric)`, which is
-    inlined as that metric's aggregate over the query's joined rows.
+    dataset-scoped metric with `AGG(dataset.metric)`.
     `AGG` takes no `DISTINCT`, `FILTER`, `WITHIN GROUP` or `OVER`.
-    **Fan-out check:** because `AGG` reads the joined rows rather than
-    the dataset's own rows, `AGG(a.metric)` is rejected when any other
-    dataset in the query is reached from `a` across a relationship
-    step towards its *many* side — directly or along a chain
-    (`a → b → c`), and whether that dataset comes from the metric or
-    only from the shelf (fact dataset, rows, columns, filters, sorts).
-    A dataset metric selected directly (`.values("a.metric")`) is
-    checked the same way. Paths are the shortest within the query's
-    datasets.
-  - **Join paths:** every dataset a query or model metric reads must be
-    connected through the `relationships` block (names match
-    case-insensitively). Where two datasets are related only through a
-    third (`orders → customers → countries`), the intermediate dataset
-    is added to the FROM list automatically. Datasets no chain of
-    relationships connects are rejected with `OssieJoinPathException`
-    (an `IllegalArgumentException`) naming them, instead of running a
-    cross join that multiplies rows; a model metric like that has no
-    metric view (skipped with a warning). When a dataset can be joined
-    in more than one equally good way — two relationships between the
-    same pair, a cycle (`orders → customers`, `orders → addresses`,
-    `addresses → customers`), or a diamond with two equally short
-    paths (`orders → customers → countries` and `orders → stores →
-    countries`) — the query is rejected with `OssieJoinPathException`
-    (`isAmbiguous()`) listing the alternatives, instead of picking one
-    by declaration order. Naming the intermediate dataset in the query
-    (e.g. a `customers` field on the shelf) picks the path.
+  - **Shelf queries follow the Apache Ossie wide-table lowering**
+    (`wide_table_semantics.md`, Layer 3). Each selected metric is split
+    into *components*: a dataset metric is one component of its dataset;
+    in a model metric each aggregate call and each `AGG(dataset.metric)`
+    is one, whose *home* is the one dataset its arguments read. Components
+    with the same home form a *branch*: the home dataset `LEFT JOIN`ed
+    along relationship paths to the dimension and filter datasets,
+    filtered, and grouped by the dimensions. So orders without a matching
+    customer land in a NULL group instead of disappearing, and
+    `AGG(orders.total) / COUNT(DISTINCT customers.id)` counts every
+    customer, not only those with orders. Several branches are combined
+    over the union of their dimension values; a branch with no row for a
+    value gives its components their value over no rows (NULL for `SUM`,
+    0 for `COUNT`, 0 for `COALESCE(SUM(x), 0)`, NULL for
+    `SUM(x) / NULLIF(COUNT(*), 0)`).
+  - **Paths** follow relationships in their to-one direction only: from
+    `from` to `to` for `ManyToOne`, the reverse for `OneToMany`, both for
+    `OneToOne`. A dimension or filter on the many side of a metric's
+    home dataset (e.g. `order_lines.product` with `SUM(orders.amount)`)
+    would double count, so it is rejected. Rejections are
+    `OssieQueryException`s (an `IllegalArgumentException`) whose
+    `getCode()` and message prefix give the specification's error code:
+    `E_NO_PATH`, `E_PARTIAL_DIMENSION_REACHABILITY`,
+    `E_UNSUPPORTED_FILTER_PATH`, `E_NO_ANCHOR` and `E_AMBIGUOUS_PATH`
+    (two or more paths to a dataset, even if one is shorter, e.g. two
+    relationships from `orders` to `dates`) are `OssieJoinPathException`s;
+    model metrics with a field outside every aggregate
+    (`E_UNAGGREGATED_FINER_GRAIN_REFERENCE`), an aggregate over several
+    datasets or none, such as `COUNT(*)` (`E_AMBIGUOUS_MEASURE_GRAIN`), or
+    a window function (`E_DEFERRED_WINDOWED_METRIC`) are rejected too.
+    Metrics of unconnected datasets can still be selected together
+    without dimensions.
+  - Errors follow the specification's order (Section 8, first matching
+    row): `E_INVALID_QUERY` (a reference or filter without its dataset or
+    field), `E_EMPTY_AGGREGATION_QUERY` (no dimensions and no metrics),
+    `E_NAME_NOT_FOUND`, `E_METRIC_IN_DIMENSIONS`, `E_FIELD_IN_METRICS`,
+    then the metric rejections above, then the path errors, then
+    `E_UNSUPPORTED_QUERY`.
+  - A query with dimensions and no metrics returns the distinct
+    dimension values from its *anchor*: the dimension dataset that
+    reaches every other dimension dataset (`E_NO_ANCHOR` if none,
+    `E_AMBIGUOUS_PATH` if several).
+  - Beyond the specification, which allows one filter and no sorting:
+    every filter applies in every branch (each filter dataset must be
+    reachable from every metric), sorts (by a dimension or a selected
+    metric) and the limit apply to the combined result, and an
+    aggregation override applies only to a metric that is a single
+    `SUM`/`AVG`/`MIN`/`MAX`/`COUNT` call without `DISTINCT` or `FILTER`
+    (otherwise `E_UNSUPPORTED_QUERY`). `factDataset` is ignored: branches
+    come from the metrics and the anchor from the dimensions.
+  - When the data violates a relationship's declared cardinality (a
+    "many-to-one" key that matches several rows), a branch still counts
+    each home row once per group if its home dataset declares a
+    `primary_key`: it aggregates the distinct home rows of each group.
+    A branch whose joins all match the joined dataset's `primary_key`
+    skips this, as no home row can repeat. Known limit: a home dataset
+    without a `primary_key` (or with a computed one) counts a home row
+    once per matching row.
+  - A declared `primary_key` is trusted to be unique, in the spirit of
+    the specification's "RELY" constraints (Appendix A.1); it is not
+    checked against the data. If it is not unique:
+    - a joined dataset whose `primary_key` has duplicates matches a home
+      row more than once, and since the join is on that key the
+      `DISTINCT` above is skipped, so values can be inflated (e.g.
+      `order_lines` → `orders` → `customers` with a customer duplicated
+      counts that customer's lines twice: 4 instead of 2);
+    - a home dataset with exact duplicate rows under its `primary_key`
+      counts such a row once in each group (the `DISTINCT` collapses
+      it) but twice in a query without dimensions, so the groups do not
+      add up to the total.
+  - Known limit: several branches are combined with `MAX`, which
+    Postgres does not define for `BOOLEAN`, so a boolean-valued
+    component (e.g. `BOOL_AND(x)`) fails on Postgres when combined with
+    another branch; cast it to an integer in the metric instead.
   - `primary_key`, `from_columns` and `to_columns` name fields. The
     auto-join and the `<from>_JOIN_<to>` views join on the source
     column each key field reads. A key field must be a single source
@@ -416,7 +464,11 @@ The engine picks one of two modes from the document's `version`:
   - On the raw-SQL connection, a metric view or join view that doesn't
     resolve is skipped with a warning in the `OssieSchema` log, so the
     query fails with "Object not found"; `engine.compile(...)` on the
-    same metric reports the resolution error itself.
+    same metric reports the resolution error itself. A model metric
+    whose aggregates read several datasets (e.g.
+    `SUM(orders.amount) / COUNT(DISTINCT customers.id)`) has no metric
+    view either, as one `SELECT` over joined datasets would disagree
+    with the shelf query; query it through `OssieQuery`.
   - A structured `source: {kind: table, identifier: [...]}` reads the
     table named by the last identifier part; any other `kind` makes
     `OssieEngine.build()` throw.

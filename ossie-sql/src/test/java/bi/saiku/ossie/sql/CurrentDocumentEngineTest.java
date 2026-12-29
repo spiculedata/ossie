@@ -14,7 +14,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
-import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -268,7 +267,12 @@ class CurrentDocumentEngineTest {
                     query().rows("customers", "country").values("revenue").build());
             assertTrue(sql.contains("\"customers\".\"COUNTRY\""), sql);
             assertTrue(sql.contains("\"orders\".\"ORDER_TOTAL\""), sql);
-            assertTrue(List.of(sql.split("FROM")[1].trim().split(",")).size() == 2, sql);
+            // Wide-table lowering (Section 5.4): the home dataset LEFT JOINs the dimension dataset on
+            // the source columns of the relationship's key fields.
+            assertTrue(
+                    sql.contains(
+                            "FROM \"orders\" LEFT JOIN \"customers\" ON \"orders\".\"CUSTOMER_ID\" = \"customers\".\"ID\""),
+                    sql);
         }
     }
 
@@ -286,12 +290,25 @@ class CurrentDocumentEngineTest {
     }
 
     @Test
-    void aModelMetricOverDatasetsWithNoJoinPathIsRejected() throws Exception {
+    void aModelMetricOverUnconnectedDatasetsNeedsAPathOnlyToItsDimensions() throws Exception {
         try (var engine = engine(NO_RELATIONSHIPS)) {
+            // Without dimensions each component is evaluated over its own home dataset, so no path
+            // is needed (wide_table_semantics.md Sections 5.2, 5.3, Appendix B.4): 794.00 / 4.
+            OssieResult r =
+                    engine.execute(query().values("revenue_per_customer").build());
+            assertEquals(
+                    0,
+                    new BigDecimal("198.5")
+                            .compareTo(decimal(r.getRecords().get(0).get("revenue_per_customer"))),
+                    r.getGeneratedSql());
+            // A dimension the orders component cannot reach is rejected.
             OssieJoinPathException e = assertThrows(
                     OssieJoinPathException.class,
-                    () -> engine.compile(query().values("revenue_per_customer").build()));
+                    () -> engine.compile(query().rows("customers", "country")
+                            .values("revenue_per_customer")
+                            .build()));
             assertTrue(e.getMessage().contains("revenue_per_customer"), e.getMessage());
+            assertEquals("E_NO_PATH", e.getCode(), e.getMessage());
         }
     }
 
