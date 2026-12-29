@@ -329,10 +329,27 @@ The engine picks one of two modes from the document's `version`:
     name, or a source column, is an error) and may evaluate a
     dataset-scoped metric with `AGG(dataset.metric)`, which is
     inlined as that metric's aggregate over the query's joined rows.
+    `AGG` takes no `DISTINCT`, `FILTER`, `WITHIN GROUP` or `OVER`.
+    **Fan-out limitation:** because `AGG` reads the joined rows rather
+    than the dataset's own rows, a model metric that combines
+    `AGG(a.metric)` with a field of a dataset on the *many* side of a
+    direct relationship with `a` is rejected. Indirect paths, and
+    datasets that only appear on the shelf (rows, filters), are not
+    checked — group an `AGG` of a "one"-side dataset by a "many"-side
+    field and the value repeats per joined row.
   - `primary_key`, `from_columns` and `to_columns` name fields. The
-    auto-join joins on the source column each key field reads; a key
-    field with a computed expression can't be auto-joined and is
-    reported as an error.
+    auto-join and the `<from>_JOIN_<to>` views join on the source
+    column each key field reads. A key field must be a single source
+    column: with a computed key the auto-join fails with an error
+    naming the field, and the join view is not registered.
+  - Expressions use the portable syntax: double-quoted identifiers,
+    standard `CAST(x AS type)`, no subqueries. Postgres `::` casts and
+    backtick or bracket identifiers are not accepted. Unquoted niladic
+    functions (`CURRENT_DATE`, `CURRENT_TIMESTAMP`, …) stay functions.
+  - On the raw-SQL connection, a metric view or join view that doesn't
+    resolve is skipped with a warning in the `OssieSchema` log, so the
+    query fails with "Object not found"; `engine.compile(...)` on the
+    same metric reports the resolution error itself.
   - A structured `source: {kind: table, identifier: [...]}` reads the
     table named by the last identifier part; any other `kind` makes
     `OssieEngine.build()` throw.

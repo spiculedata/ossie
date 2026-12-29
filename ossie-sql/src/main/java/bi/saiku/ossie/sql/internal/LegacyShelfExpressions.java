@@ -29,6 +29,11 @@ final class LegacyShelfExpressions implements ShelfExpressions {
     }
 
     @Override
+    public String datasetName(String datasetName) {
+        return datasetName;
+    }
+
+    @Override
     public String field(String datasetName, String fieldName) {
         String columnExpr = lookupFieldExpression(datasetName, fieldName);
         String col = (columnExpr != null && !columnExpr.isBlank()) ? columnExpr : fieldName;

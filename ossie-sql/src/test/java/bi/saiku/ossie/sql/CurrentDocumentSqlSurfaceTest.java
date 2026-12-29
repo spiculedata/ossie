@@ -124,6 +124,33 @@ class CurrentDocumentSqlSurfaceTest {
         }
     }
 
+    @Test
+    void shelfDatasetNamesAreMatchedCaseInsensitively() throws Exception {
+        try (var engine = engine(CurrentDocumentEngineTest.MODEL)) {
+            OssieQuery query = OssieQuery.builder()
+                    .model("Orders")
+                    .factDataset("Orders")
+                    .rows("Customers", "country")
+                    .values("revenue")
+                    .build();
+            OssieResult r = engine.execute(query);
+            assertEquals(3, r.getRowCount(), r.getGeneratedSql());
+            assertTrue(r.getGeneratedSql().contains("FROM \"orders\", \"customers\""), r.getGeneratedSql());
+        }
+    }
+
+    @Test
+    void aComputedRelationshipKeyHasNoJoinView() throws Exception {
+        String yaml = CurrentDocumentEngineTest.MODEL.replace(
+                "{name: customer_ref, expression: {sql: CUSTOMER_ID}}",
+                "{name: customer_ref, expression: {sql: CUSTOMER_ID + 0}}");
+        try (var engine = engine(yaml)) {
+            SQLException e = assertThrows(
+                    SQLException.class, () -> engine.executeSql("SELECT COUNT(*) FROM \"orders_JOIN_customers\""));
+            assertTrue(causeChain(e).contains("orders_JOIN_customers"), causeChain(e));
+        }
+    }
+
     private static String causeChain(Throwable t) {
         StringBuilder sb = new StringBuilder();
         for (Throwable c = t; c != null; c = c.getCause())

@@ -9,6 +9,7 @@ import bi.saiku.ossie.model.DialectExpression;
 import bi.saiku.ossie.model.Expression;
 import bi.saiku.ossie.model.Field;
 import bi.saiku.ossie.model.Metric;
+import bi.saiku.ossie.model.Relationship;
 import bi.saiku.ossie.model.SemanticModel;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -25,7 +26,6 @@ import org.apache.calcite.sql.dialect.CalciteSqlDialect;
 import org.apache.calcite.sql.parser.SqlParseException;
 import org.apache.calcite.sql.parser.SqlParser;
 import org.apache.calcite.sql.parser.SqlParserPos;
-import org.apache.calcite.sql.util.SqlShuttle;
 import org.apache.calcite.sql.validate.SqlConformanceEnum;
 
 /**
@@ -53,7 +53,6 @@ import org.apache.calcite.sql.validate.SqlConformanceEnum;
 final class FieldNameResolver implements ShelfExpressions {
 
     private static final String SOURCE = "source";
-    private static final String AGG = "AGG";
     private static final SqlDialect DIALECT = CalciteSqlDialect.DEFAULT;
     private static final SqlParser.Config PARSER_CONFIG = SqlParser.config()
             .withQuoting(Quoting.DOUBLE_QUOTE)
@@ -65,6 +64,11 @@ final class FieldNameResolver implements ShelfExpressions {
 
     FieldNameResolver(SemanticModel model) {
         this.model = Objects.requireNonNull(model, "model");
+    }
+
+    @Override
+    public String datasetName(String datasetName) {
+        return requireDataset(datasetName).getName();
     }
 
     @Override
@@ -96,6 +100,7 @@ final class FieldNameResolver implements ShelfExpressions {
         String label = "model metric '" + metric.getName() + "'";
         ModelMetricShuttle shuttle = new ModelMetricShuttle(label);
         SqlNode resolved = parseExpression(metric.getExpression(), label).accept(shuttle);
+        rejectFanOut(label, shuttle.aggDatasets, shuttle.datasets);
         return new ResolvedSql(render(resolved), List.copyOf(shuttle.datasets));
     }
 
@@ -128,18 +133,16 @@ final class FieldNameResolver implements ShelfExpressions {
     }
 
     /** Field expressions: every identifier is an unqualified column of the dataset's source. */
-    private static final class SourceColumnShuttle extends SqlShuttle {
+    private static final class SourceColumnShuttle extends ResolvingShuttle {
         private final Dataset dataset;
-        private final String label;
 
         SourceColumnShuttle(Dataset dataset, String label) {
+            super(label);
             this.dataset = dataset;
-            this.label = label;
         }
 
         @Override
-        public SqlNode visit(SqlIdentifier id) {
-            if (id.isStar()) return id;
+        protected SqlNode resolveIdentifier(SqlIdentifier id) {
             if (id.names.size() == 1) return column(dataset, id.names.get(0));
             throw new IllegalArgumentException("Ossie " + label + " refers to '" + id
                     + "'; a field expression names columns of its dataset's source, unqualified");
@@ -154,18 +157,16 @@ final class FieldNameResolver implements ShelfExpressions {
     }
 
     /** Unqualified names are the dataset's fields; {@code source.column} is a raw source column. */
-    private final class DatasetMetricShuttle extends SqlShuttle {
+    private final class DatasetMetricShuttle extends ResolvingShuttle {
         private final Dataset dataset;
-        private final String label;
 
         DatasetMetricShuttle(Dataset dataset, String label) {
+            super(label);
             this.dataset = dataset;
-            this.label = label;
         }
 
         @Override
-        public SqlNode visit(SqlCall call) {
-            if (!isAgg(call)) return super.visit(call);
+        protected SqlNode resolveAgg(SqlCall call) {
             throw new IllegalArgumentException("Ossie " + label + " calls " + call
                     + ": a dataset metric may only call AGG(source.measure), which evaluates a measure of a"
                     + " measure-relation source, but dataset '" + dataset.getName()
@@ -173,8 +174,7 @@ final class FieldNameResolver implements ShelfExpressions {
         }
 
         @Override
-        public SqlNode visit(SqlIdentifier id) {
-            if (id.isStar()) return id;
+        protected SqlNode resolveIdentifier(SqlIdentifier id) {
             if (id.names.size() == 1) return datasetField(id.names.get(0));
             if (id.names.size() == 2 && isSourceQualifier(id.names.get(0))) {
                 return column(dataset, id.names.get(1));
@@ -202,17 +202,16 @@ final class FieldNameResolver implements ShelfExpressions {
     // --- model-scoped metrics -----------------------------------------------------------------
 
     /** Identifiers are {@code dataset.field}; {@code AGG(dataset.metric)} inlines a dataset metric. */
-    private final class ModelMetricShuttle extends SqlShuttle {
-        private final String label;
+    private final class ModelMetricShuttle extends ResolvingShuttle {
         private final Set<String> datasets = new LinkedHashSet<>();
+        private final Set<String> aggDatasets = new LinkedHashSet<>();
 
         ModelMetricShuttle(String label) {
-            this.label = label;
+            super(label);
         }
 
         @Override
-        public SqlNode visit(SqlCall call) {
-            if (!isAgg(call)) return super.visit(call);
+        protected SqlNode resolveAgg(SqlCall call) {
             List<SqlNode> operands = call.getOperandList();
             if (operands.size() == 1
                     && operands.get(0) instanceof SqlIdentifier id
@@ -225,6 +224,7 @@ final class FieldNameResolver implements ShelfExpressions {
                             + id.names.get(1) + "' is not a metric of dataset '" + ds.getName() + "'");
                 }
                 datasets.add(ds.getName());
+                aggDatasets.add(ds.getName());
                 return datasetMetricNode(ds, dm);
             }
             throw new IllegalArgumentException(
@@ -232,8 +232,7 @@ final class FieldNameResolver implements ShelfExpressions {
         }
 
         @Override
-        public SqlNode visit(SqlIdentifier id) {
-            if (id.isStar()) return id;
+        protected SqlNode resolveIdentifier(SqlIdentifier id) {
             if (id.names.size() != 2) {
                 throw new IllegalArgumentException(
                         "Ossie " + label + " refers to '" + id + "'; a model metric must name fields as dataset.field");
@@ -248,6 +247,39 @@ final class FieldNameResolver implements ShelfExpressions {
             datasets.add(ds.getName());
             return fieldNode(ds, fieldName);
         }
+    }
+
+    /**
+     * {@code AGG(a.metric)} is inlined and evaluated over the query's joined rows, not over
+     * {@code a}'s own rows. When the same model metric also reads a dataset on the many side of
+     * a direct relationship with {@code a}, each {@code a} row would be counted once per joined
+     * row, so the metric is rejected. Indirect paths and shelf-only datasets are not checked.
+     */
+    private void rejectFanOut(String label, Set<String> aggDatasets, Set<String> datasets) {
+        for (String agg : aggDatasets) {
+            for (String other : datasets) {
+                if (other.equals(agg)) continue;
+                for (Relationship rel : model.getRelationships()) {
+                    if (!isManySide(rel, agg, other)) continue;
+                    throw new IllegalArgumentException("Ossie " + label + " evaluates AGG over dataset '" + agg
+                            + "' and also reads dataset '" + other + "', which is on the many side of relationship '"
+                            + rel.getName() + "'; ossie-sql evaluates AGG over the joined rows, so '" + agg
+                            + "' would fan out (repeat once per '" + other + "' row)");
+                }
+            }
+        }
+    }
+
+    /** Whether {@code many} is the many side of {@code rel} relative to {@code one}. */
+    private static boolean isManySide(Relationship rel, String one, String many) {
+        String cardinality = rel.getEffectiveCardinality();
+        boolean manyToOne = Relationship.MANY_TO_ONE.equals(cardinality)
+                && many.equalsIgnoreCase(rel.getFrom())
+                && one.equalsIgnoreCase(rel.getTo());
+        boolean oneToMany = Relationship.ONE_TO_MANY.equals(cardinality)
+                && one.equalsIgnoreCase(rel.getFrom())
+                && many.equalsIgnoreCase(rel.getTo());
+        return manyToOne || oneToMany;
     }
 
     // --- parsing and rendering ----------------------------------------------------------------
@@ -285,10 +317,6 @@ final class FieldNameResolver implements ShelfExpressions {
 
     private static SqlIdentifier column(Dataset ds, String column) {
         return new SqlIdentifier(List.of(ds.getName(), column), SqlParserPos.ZERO);
-    }
-
-    private static boolean isAgg(SqlCall call) {
-        return AGG.equalsIgnoreCase(call.getOperator().getName());
     }
 
     // --- lookups ------------------------------------------------------------------------------

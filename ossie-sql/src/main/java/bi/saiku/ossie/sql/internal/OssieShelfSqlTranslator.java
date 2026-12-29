@@ -67,7 +67,7 @@ public final class OssieShelfSqlTranslator {
                 ? new FieldNameResolver(semantic)
                 : new LegacyShelfExpressions(semantic);
 
-        Set<String> datasets = referencedDatasets(query);
+        Set<String> datasets = referencedDatasets(query, expressions);
 
         // --- SELECT + GROUP BY ---
         List<String> selectCols = new ArrayList<>();
@@ -120,18 +120,23 @@ public final class OssieShelfSqlTranslator {
         return sql.toString();
     }
 
-    /** Datasets the shelf names (fact first); metric-referenced datasets are added later. */
-    private static Set<String> referencedDatasets(OssieQuery query) {
-        Set<String> datasets = new LinkedHashSet<>();
-        datasets.add(query.getFactDataset());
-        for (OssieQuery.FieldRef f : query.getRows()) datasets.add(f.getDataset());
-        for (OssieQuery.FieldRef f : query.getColumns()) datasets.add(f.getDataset());
+    /**
+     * Datasets the shelf names (fact first), in the model's spelling so the FROM list never names
+     * one dataset twice; metric-referenced datasets are added later.
+     */
+    private static Set<String> referencedDatasets(OssieQuery query, ShelfExpressions expressions) {
+        List<String> named = new ArrayList<>();
+        named.add(query.getFactDataset());
+        for (OssieQuery.FieldRef f : query.getRows()) named.add(f.getDataset());
+        for (OssieQuery.FieldRef f : query.getColumns()) named.add(f.getDataset());
         for (OssieQuery.FilterExpr f : query.getFilters()) {
-            if (f.getDataset() != null) datasets.add(f.getDataset());
+            if (f.getDataset() != null) named.add(f.getDataset());
         }
         for (OssieQuery.SortRef s : query.getSorts()) {
-            if (s.getDataset() != null) datasets.add(s.getDataset());
+            if (s.getDataset() != null) named.add(s.getDataset());
         }
+        Set<String> datasets = new LinkedHashSet<>();
+        for (String name : named) datasets.add(name == null ? null : expressions.datasetName(name));
         return datasets;
     }
 

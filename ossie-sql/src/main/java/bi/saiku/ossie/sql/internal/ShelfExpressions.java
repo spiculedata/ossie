@@ -20,6 +20,9 @@ import java.util.List;
  */
 interface ShelfExpressions {
 
+    /** The model's spelling of a dataset name the shelf refers to (legacy: unchanged). */
+    String datasetName(String datasetName);
+
     /** SQL for a dataset field, qualified with the dataset name as table alias. */
     String field(String datasetName, String fieldName);
 

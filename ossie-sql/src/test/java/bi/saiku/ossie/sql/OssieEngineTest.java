@@ -288,4 +288,18 @@ class OssieEngineTest {
             assertEquals("metric", r.getColumns().get(1).getType());
         }
     }
+
+    @Test
+    void autoJoinKeepsSameNamedColumnsOnTheirOwnSide() throws Exception {
+        // Both tables have an ID column; the rewritten join must read customers.ID, not orders.ID.
+        try (var engine = openEngine()) {
+            OssieResult r = engine.executeSql("SELECT c.\"ID\" AS cid, COUNT(*) AS n FROM \"orders\" o, \"customers\" c"
+                    + " WHERE c.\"COUNTRY\" = 'US' GROUP BY c.\"ID\" ORDER BY c.\"ID\"");
+            assertEquals(2, r.getRowCount(), r.getRecords().toString());
+            assertEquals(1, ((Number) r.getRecords().get(0).get("CID")).intValue());
+            assertEquals(2, ((Number) r.getRecords().get(0).get("N")).intValue());
+            assertEquals(2, ((Number) r.getRecords().get(1).get("CID")).intValue());
+            assertEquals(2, ((Number) r.getRecords().get(1).get("N")).intValue());
+        }
+    }
 }

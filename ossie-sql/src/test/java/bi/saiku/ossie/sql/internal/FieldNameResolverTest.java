@@ -31,6 +31,10 @@ class FieldNameResolverTest {
                   nonportable_dialects: [{dialect: ANSI_SQL, expression: ORDER_TOTAL}]
               - {name: bare}
               - {name: qualified, expression: {sql: t.ORDER_TOTAL}}
+              - {name: customer_ref, expression: {sql: CUSTOMER_ID}}
+              - {name: as_of, expression: {sql: CURRENT_DATE}}
+              - {name: quoted_col, expression: {sql: '"CURRENT_DATE"'}}
+              - {name: sub, expression: {sql: '(SELECT MAX(ID) FROM FCT_ORDERS)'}}
               metrics:
               - {name: net_total, expression: {sql: SUM(net) * 2}}
               - {name: raw_count, expression: {sql: COUNT(*)}}
@@ -42,7 +46,22 @@ class FieldNameResolverTest {
               metrics:
               - {name: origins, expression: {sql: COUNT(DISTINCT source)}}
               - {name: raw, expression: {sql: MAX(source.ORIGIN)}}
+            - name: customers
+              source: DIM_CUSTOMERS
+              fields:
+              - {name: id, expression: {sql: ID}}
+              metrics:
+              - {name: customer_count, expression: {sql: COUNT(id)}}
+            relationships:
+            - {name: orders_to_customers, from: orders, to: customers, from_columns: [customer_ref],
+               to_columns: [id], cardinality: ManyToOne}
             metrics:
+            - {name: per_customer, expression: {sql: AGG(orders.net_total) / COUNT(DISTINCT customers.id)}}
+            - {name: fan_out, expression: {sql: AGG(customers.customer_count) / COUNT(orders.id)}}
+            - {name: agg_distinct, expression: {sql: AGG(DISTINCT orders.net_total)}}
+            - {name: agg_filter, expression: {sql: 'AGG(orders.net_total) FILTER (WHERE orders.id > 1)'}}
+            - {name: stamped, expression: {sql: MAX(CURRENT_TIMESTAMP) IS NOT NULL OR SUM(orders.amount) > 0}}
+            - {name: in_sub, expression: {sql: 'SUM(orders.amount) + (SELECT 1)'}}
             - {name: twice, expression: {sql: AGG(orders.net_total) + AGG(orders.raw_count)}}
             - {name: agg_field, expression: {sql: AGG(orders.amount)}}
             - {name: agg_expr, expression: {sql: AGG(orders.amount + 1)}}
@@ -126,7 +145,7 @@ class FieldNameResolverTest {
     }
 
     @Test
-    void structuredSourcesResolveToTheirTableAndOthersAreRejected() throws Exception {
+    void structuredSourcesResolveToTheirTableAndOtherKindsAreRejected() throws Exception {
         SemanticModel model = new OssieYamlReader()
                 .readString(MODEL)
                 .getEffectiveSemanticModels()
@@ -134,5 +153,42 @@ class FieldNameResolverTest {
         assertEquals("FCT_ORDERS", DatasetSources.tableName(model.getDatasets().get(0)));
         assertEquals("NOTES", DatasetSources.tableName(model.getDatasets().get(1)));
         DatasetSources.requireSupported(model);
+        SemanticModel withQuery = new OssieYamlReader()
+                .readString(MODEL.replace("source: NOTES", "source: {kind: query, sql: select 1}"))
+                .getEffectiveSemanticModels()
+                .get(0);
+        var e = assertThrows(IllegalArgumentException.class, () -> DatasetSources.requireSupported(withQuery));
+        assertTrue(e.getMessage().contains("query"), e.getMessage());
+    }
+
+    @Test
+    void niladicFunctionsAreNotColumns() throws Exception {
+        assertEquals("CURRENT_DATE", resolver().field("orders", "as_of"));
+        assertEquals("\"orders\".\"CURRENT_DATE\"", resolver().field("orders", "quoted_col"));
+        assertTrue(resolver().metric("stamped").sql().contains("MAX(CURRENT_TIMESTAMP)"));
+    }
+
+    @Test
+    void aggTakesNoQuantifierFilterOrWindow() throws Exception {
+        var e = assertThrows(IllegalArgumentException.class, () -> resolver().metric("agg_distinct"));
+        assertTrue(e.getMessage().contains("DISTINCT"), e.getMessage());
+        e = assertThrows(IllegalArgumentException.class, () -> resolver().metric("agg_filter"));
+        assertTrue(e.getMessage().contains("FILTER"), e.getMessage());
+    }
+
+    @Test
+    void aggOfTheOneSideJoinedToTheManySideIsRejectedAsFanOut() throws Exception {
+        assertTrue(resolver().metric("per_customer").sql().startsWith("SUM("));
+        var e = assertThrows(IllegalArgumentException.class, () -> resolver().metric("fan_out"));
+        assertTrue(e.getMessage().contains("fan"), e.getMessage());
+        assertTrue(e.getMessage().contains("orders"), e.getMessage());
+    }
+
+    @Test
+    void subqueriesAreRejected() throws Exception {
+        var e = assertThrows(IllegalArgumentException.class, () -> resolver().field("orders", "sub"));
+        assertTrue(e.getMessage().contains("subquer"), e.getMessage());
+        e = assertThrows(IllegalArgumentException.class, () -> resolver().metric("in_sub"));
+        assertTrue(e.getMessage().contains("subquer"), e.getMessage());
     }
 }

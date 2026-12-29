@@ -229,22 +229,25 @@ public class OssieSchema extends AbstractSchema {
     }
 
     /**
-     * Join-view SQL for a {@code 0.3.0.dev0} relationship: the datasets are aliased by their own
-     * names so each key field's resolved expression (computed ones included) can be used as is.
-     * Returns null, skipping the view, for a self-relationship or a key that doesn't resolve.
+     * Join-view SQL for a {@code 0.3.0.dev0} relationship, joining on the source column each key
+     * field reads (the same mapping {@link OssieAutoJoinRule} uses). Returns null, skipping the
+     * view with a warning, for a self-relationship or an undeclared or computed key field.
      */
     private String resolvedJoinViewSql(Relationship rel, Dataset fromDs, Dataset toDs, String schemaName) {
         if (fromDs.getName().equalsIgnoreCase(toDs.getName())) return null;
-        List<String> conjuncts = new ArrayList<>();
+        List<String> fromKeys;
+        List<String> toKeys;
         try {
-            for (int i = 0; i < rel.getFromColumns().size(); i++) {
-                conjuncts.add(resolver.field(
-                                fromDs.getName(), rel.getFromColumns().get(i)) + " = "
-                        + resolver.field(toDs.getName(), rel.getToColumns().get(i)));
-            }
+            fromKeys = joinKeyColumns(rel, fromDs.getName(), rel.getFromColumns());
+            toKeys = joinKeyColumns(rel, toDs.getName(), rel.getToColumns());
         } catch (IllegalArgumentException e) {
-            log.warn("Skipping join view for Ossie relationship '{}': {}", rel.getName(), e.getMessage());
+            log.warn("Skipping join view {}: {}", joinViewName(rel), e.getMessage());
             return null;
+        }
+        List<String> conjuncts = new ArrayList<>();
+        for (int i = 0; i < fromKeys.size(); i++) {
+            conjuncts.add(SqlQuoting.quote(fromDs.getName()) + "." + SqlQuoting.quote(fromKeys.get(i)) + " = "
+                    + SqlQuoting.quote(toDs.getName()) + "." + SqlQuoting.quote(toKeys.get(i)));
         }
         return "SELECT * FROM " + qualifiedTable(schemaName, fromDs) + " JOIN " + qualifiedTable(schemaName, toDs)
                 + " ON " + String.join(" AND ", conjuncts);
