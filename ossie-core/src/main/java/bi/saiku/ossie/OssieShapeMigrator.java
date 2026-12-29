@@ -81,11 +81,12 @@ final class OssieShapeMigrator {
     }
 
     /**
-     * A listed version decides the shape; for a version this library does not know (read with
-     * strict checking off) the document's own shape decides, so it is written back the way it came.
+     * A listed version decides the shape; for a missing version or one this library does not know
+     * (read with strict checking off) the document's own shape decides, so a {@code semantic_model}
+     * array is read as legacy and it is written back the way it came.
      */
     static boolean readsAsLegacy(String version, ObjectNode in) {
-        if (version == null || OssieVersions.SUPPORTED.contains(version)) return OssieVersions.isLegacy(version);
+        if (version != null && OssieVersions.SUPPORTED.contains(version)) return OssieVersions.isLegacy(version);
         return in.has(SEMANTIC_MODEL);
     }
 
