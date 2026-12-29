@@ -74,20 +74,69 @@ final class OssieShapeMigrator {
         ObjectNode in = (ObjectNode) input;
         String version = in.hasNonNull("version") ? in.get("version").asText() : null;
         boolean legacyShape = readsAsLegacy(version, in);
-        OssieShapeMigrator m = new OssieShapeMigrator(legacyShape, OssieVersions.V0_2_0_DEV0.equals(version));
+        String effective = version != null ? version : assumedVersion(legacyShape);
+        OssieShapeMigrator m = new OssieShapeMigrator(legacyShape, OssieVersions.V0_2_0_DEV0.equals(effective));
         ObjectNode tree = m.readRoot(in, version);
-        boolean flatRoot = !in.has(SEMANTIC_MODEL) && tree.path(SEMANTIC_MODEL).size() == 1;
+        boolean flatRoot =
+                !in.hasNonNull(SEMANTIC_MODEL) && tree.path(SEMANTIC_MODEL).size() == 1;
         return new Result(tree, List.copyOf(m.warnings), flatRoot);
     }
 
+    /** Root keys that hold model content; the other model keys only describe a model. */
+    private static final List<String> MODEL_CONTENT_KEYS = List.of("datasets", "relationships", "metrics");
+
     /**
-     * A listed version decides the shape; for a missing version or one this library does not know
-     * (read with strict checking off) the document's own shape decides, so a {@code semantic_model}
-     * array is read as legacy and it is written back the way it came.
+     * The version a document without one is read as: the default legacy version {@code 0.2.0.dev0}
+     * (what {@link bi.saiku.ossie.model.OssieDocument} declares by default) for the legacy shape,
+     * {@link OssieVersions#CURRENT} otherwise. The migrator and the document use the same one.
+     */
+    static String assumedVersion(boolean legacyShape) {
+        return legacyShape ? OssieVersions.V0_2_0_DEV0 : OssieVersions.CURRENT;
+    }
+
+    /**
+     * A listed version decides the shape. For a missing version or one this library does not know
+     * (read with strict checking off) the document's own content decides, in this order:
+     *
+     * <ol>
+     *   <li>a {@code semantic_model} wrapper: legacy (#11);
+     *   <li>root {@code datasets} / {@code relationships} / {@code metrics}: current;
+     *   <li>root {@code concepts} (an upstream ontology document): current;
+     *   <li>the {@code version} of a model embedded in {@code ontology_mappings}, when it lists one;
+     *   <li>an embedded {@code ontology} / {@code ontology_mappings} block: legacy;
+     *   <li>otherwise current.
+     * </ol>
+     *
+     * An empty or null legacy block next to a flat model never makes a current-shape document legacy.
      */
     static boolean readsAsLegacy(String version, ObjectNode in) {
         if (version != null && OssieVersions.SUPPORTED.contains(version)) return OssieVersions.isLegacy(version);
-        return in.has(SEMANTIC_MODEL);
+        if (in.hasNonNull(SEMANTIC_MODEL)) return true;
+        if (MODEL_CONTENT_KEYS.stream().anyMatch(in::has) || in.has("concepts")) return false;
+        String embedded = embeddedModelVersion(in);
+        if (embedded != null) return OssieVersions.isLegacy(embedded);
+        return in.hasNonNull(ONTOLOGY_MAPPINGS) || in.hasNonNull(ONTOLOGY);
+    }
+
+    /** The first {@code version} declared by a model inside {@code ontology_mappings}, or null. */
+    private static String embeddedModelVersion(ObjectNode in) {
+        for (JsonNode mapping : in.path(ONTOLOGY_MAPPINGS)) {
+            JsonNode version = mapping.path(SEMANTIC_MODEL).get("version");
+            if (version != null && !version.isNull()) return version.asText();
+        }
+        return null;
+    }
+
+    /**
+     * True when the document holds its models elsewhere (a {@code semantic_model} wrapper or {@code
+     * ontology_mappings}) and the root has no model content (datasets, relationships, metrics). Root
+     * {@code name}, {@code description}, {@code ai_context} or extensions then describe the document,
+     * not another model: 0.1.0 ignored them, and reading them as an empty first model hides the real
+     * one from consumers.
+     */
+    private static boolean isRootWithoutModelContent(ObjectNode flat, ObjectNode in, ArrayNode models) {
+        boolean modelsElsewhere = !models.isEmpty() || in.hasNonNull(ONTOLOGY_MAPPINGS);
+        return modelsElsewhere && !flat.isEmpty() && MODEL_CONTENT_KEYS.stream().noneMatch(flat::has);
     }
 
     private ObjectNode readRoot(ObjectNode in, String version) {
@@ -128,6 +177,10 @@ final class OssieShapeMigrator {
                 NONPORTABLE_EXTENSIONS,
                 CUSTOM_EXTENSIONS)) {
             if (in.has(key)) flat.set(key, in.get(key));
+        }
+        if (isRootWithoutModelContent(flat, in, models)) {
+            // Left at the root, where the binder reports each one as an unknown property.
+            flat.removeAll();
         }
         if (!flat.isEmpty()) {
             if (!models.isEmpty()) {
@@ -360,17 +413,19 @@ final class OssieShapeMigrator {
     }
 
     private ObjectNode writeCurrent(ObjectNode canonical, String targetVersion) {
-        JsonNode models = canonical.path(SEMANTIC_MODEL);
-        int count = models.isArray() ? models.size() : 0;
-        if (count != 1) {
-            throw new OssieWriteException("a " + targetVersion + " document holds exactly one semantic model, this one"
-                    + " has " + count + "; write one document per model");
-        }
+        // Checked first: a document whose only model sits in ontology_mappings would otherwise be
+        // reported as having no model.
         if (canonical.path(ONTOLOGY).size() > 0
                 || canonical.path(ONTOLOGY_MAPPINGS).size() > 0) {
             throw new OssieWriteException("embedded ontology and ontology_mappings blocks are not part of a "
                     + targetVersion + " core document; upstream moved them to separate ontology and mapping"
                     + " documents, which this library does not write yet");
+        }
+        JsonNode models = canonical.path(SEMANTIC_MODEL);
+        int count = models.isArray() ? models.size() : 0;
+        if (count != 1) {
+            throw new OssieWriteException("a " + targetVersion + " document holds exactly one semantic model, this one"
+                    + " has " + count + "; write one document per model");
         }
         ObjectNode model = (ObjectNode) models.get(0);
         ObjectNode out = NODES.objectNode();

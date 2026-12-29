@@ -6,7 +6,6 @@ package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.OssieVersions;
 import bi.saiku.ossie.model.SemanticModel;
-import bi.saiku.ossie.sql.OssieJoinPathException;
 import bi.saiku.ossie.sql.OssieQuery;
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.util.ArrayList;
@@ -35,11 +34,12 @@ import org.slf4j.LoggerFactory;
  * }</pre>
  *
  * <p>Datasets are named unqualified in the FROM clause — the Calcite connection's
- * defaultSchema resolves them. Cross-dataset joins come from the {@link OssieAutoJoinRule} at
- * plan time, driven by the semantic model's relationships block; the emitted SQL only names the
- * datasets. For {@code 0.3.0.dev0} documents the FROM list is a {@link JoinGraph} join plan:
- * intermediate datasets are added, datasets no relationship chain reaches are rejected with
- * {@link OssieJoinPathException}, and {@code AGG} fan-out is checked across the whole query.
+ * defaultSchema resolves them. For legacy documents cross-dataset joins come from the {@link
+ * OssieAutoJoinRule} at plan time, driven by the semantic model's relationships block; the emitted
+ * SQL only names the datasets. {@code 0.3.0.dev0} documents are lowered by {@link
+ * WideTableLowering} instead (the Apache Ossie wide-table semantics): explicit {@code LEFT JOIN}s
+ * along directed relationship paths, one aggregate branch per metric home dataset, and errors
+ * ({@link bi.saiku.ossie.sql.OssieQueryException}) carrying the specification's codes.
  *
  * <p>How field and metric names become SQL depends on the document version (see {@link
  * ShelfExpressions}). Legacy documents ({@code 0.1.x} / {@code 0.2.0.dev0}) read a field's {@code
@@ -130,9 +130,11 @@ public final class OssieShelfSqlTranslator {
         if (query.getFactDataset() == null || query.getFactDataset().isBlank()) {
             throw new IllegalArgumentException("OssieQuery.factDataset is required");
         }
-        ShelfExpressions expressions = OssieVersions.usesFieldNameResolution(documentVersion)
-                ? new FieldNameResolver(semantic, engine)
-                : new LegacyShelfExpressions(semantic, engine, documentVersion);
+        if (OssieVersions.usesFieldNameResolution(documentVersion)) {
+            FieldNameResolver resolver = new FieldNameResolver(semantic, engine);
+            return new WideTableLowering(resolver, f -> filterToSql(f, resolver)).lower(query);
+        }
+        ShelfExpressions expressions = new LegacyShelfExpressions(semantic, engine, documentVersion);
 
         Set<String> datasets = referencedDatasets(query, expressions);
         List<NamedMetric> metrics = new ArrayList<>();
@@ -161,7 +163,7 @@ public final class OssieShelfSqlTranslator {
 
         // --- FROM ---
         List<String> fromRefs = new ArrayList<>();
-        for (String ds : fromDatasets(datasets, metrics, expressions)) fromRefs.add(quoteRef(ds));
+        for (String ds : fromDatasets(datasets, expressions)) fromRefs.add(quoteRef(ds));
         sql.append(" FROM ").append(String.join(", ", fromRefs));
 
         // --- WHERE ---
@@ -199,25 +201,12 @@ public final class OssieShelfSqlTranslator {
     private record NamedMetric(OssieQuery.MetricRef ref, ShelfExpressions.ResolvedSql resolved) {}
 
     /**
-     * The FROM list. For {@code 0.3.0.dev0} documents it is the join plan over every referenced
-     * dataset (intermediate datasets added, unconnected ones rejected with {@link
-     * OssieJoinPathException}) and each metric's {@code AGG} datasets are checked for fan-out
-     * against all of it, shelf-only datasets included. Legacy documents keep their FROM list and
-     * only log a warning when the datasets have no join path, as a cross join will run.
+     * The FROM list of a legacy document: the referenced datasets, unchanged. A warning is logged
+     * when they have no join path, as a cross join will run.
      */
-    private static List<String> fromDatasets(
-            Set<String> datasets, List<NamedMetric> metrics, ShelfExpressions expressions) {
-        if (!(expressions instanceof FieldNameResolver resolver)) {
-            warnWithoutJoinPath(datasets, expressions);
-            return List.copyOf(datasets);
-        }
-        JoinGraph graph = resolver.joinGraph();
-        List<String> plan = graph.joinPlan("query", datasets);
-        for (NamedMetric m : metrics) {
-            graph.rejectFanOut(
-                    "query metric '" + m.ref().getMetric() + "'", m.resolved().aggDatasets(), plan);
-        }
-        return plan;
+    private static List<String> fromDatasets(Set<String> datasets, ShelfExpressions expressions) {
+        warnWithoutJoinPath(datasets, expressions);
+        return List.copyOf(datasets);
     }
 
     private static void warnWithoutJoinPath(Set<String> datasets, ShelfExpressions expressions) {

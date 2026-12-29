@@ -8,6 +8,7 @@ import bi.saiku.ossie.model.Relationship;
 import bi.saiku.ossie.model.SemanticModel;
 import java.util.ArrayList;
 import java.util.List;
+import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.plan.RelOptRule;
 import org.apache.calcite.plan.RelOptRuleCall;
 import org.apache.calcite.plan.RelOptTable;
@@ -48,10 +49,8 @@ import org.slf4j.LoggerFactory;
  *   <li>The join condition is trivially {@code true} (i.e. the user genuinely wrote a Cartesian
  *       join — {@code FROM A, B} with no {@code WHERE} join predicate). We never overwrite an
  *       explicit user-provided condition.
- *   <li>Both sides walk down to a {@link TableScan} whose schema name matches an OssieSchema
- *       registered in {@link OssieSchema#lookupRegistered}. We identify Ossie-backed tables by
- *       schema name rather than {@code RelOptTable#unwrap} because our datasets surface as
- *       {@code JdbcTable}s (for JDBC pushdown), so the unwrap chain lands on JdbcSchema.
+ *   <li>Both sides walk down to a {@link TableScan} of a table that an {@link OssieSchema} owns
+ *       in the planning connection's own catalog (see {@link #unwrapOssieSchema}).
  *   <li>Both scans are from the same {@link OssieSchema} instance.
  *   <li>Exactly one Ossie {@link Relationship} links the two datasets. Multiple candidates raise
  *       {@link AmbiguousJoinException} so silent-wrong-results never happens.
@@ -86,6 +85,24 @@ public class OssieAutoJoinRule extends RelOptRule {
 
     /** Bound on the node walk in {@link #originOf}, guarding against unusual plan shapes. */
     private static final int MAX_TRACE_DEPTH = 64;
+
+    private static final java.util.concurrent.atomic.AtomicBoolean HOOK_INSTALLED =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /**
+     * Add this rule to every Calcite planner created from now on (once per process, however
+     * often it is called). Both ways of attaching an Ossie schema call it: {@link
+     * OssieSchemaFactory} when Calcite loads it, {@link OssieConnections} when an engine is built.
+     */
+    static void installPlannerHook() {
+        if (!HOOK_INSTALLED.compareAndSet(false, true)) return;
+        org.apache.calcite.runtime.Hook.PLANNER.add((java.util.function.Consumer<Object>) planner -> {
+            if (planner instanceof org.apache.calcite.plan.RelOptPlanner relOptPlanner) {
+                relOptPlanner.addRule(INSTANCE);
+                WindowRuleWorkaround.apply(relOptPlanner);
+            }
+        });
+    }
 
     private OssieAutoJoinRule() {
         super(operand(LogicalJoin.class, any()), "OssieAutoJoinRule");
@@ -139,7 +156,7 @@ public class OssieAutoJoinRule extends RelOptRule {
         // Build ON predicate using column indices from the raw TableScan row types.
         List<String> leftKeyCols = keyColumns(left.schema, relationship, left.datasetName);
         List<String> rightKeyCols = keyColumns(left.schema, relationship, right.datasetName);
-        if (leftKeyCols.size() != rightKeyCols.size() || leftKeyCols.isEmpty()) return;
+        requirePairedKeys(relationship, leftKeyCols, rightKeyCols);
 
         int leftFieldCount = leftScanRow.getFieldCount();
         List<RexNode> conjuncts = new ArrayList<>();
@@ -242,7 +259,7 @@ public class OssieAutoJoinRule extends RelOptRule {
             RelDataType nextRow = next.getRowType();
             List<String> linkedCols = keyColumns(schemaHolder[0], relationship, linkedName);
             List<String> nextCols = keyColumns(schemaHolder[0], relationship, nextName);
-            if (linkedCols.isEmpty() || linkedCols.size() != nextCols.size()) return;
+            requirePairedKeys(relationship, linkedCols, nextCols);
             List<RexNode> conjuncts = new ArrayList<>();
             for (int k = 0; k < linkedCols.size(); k++) {
                 Integer li = fieldOrdinal(linkedRow, linkedCols.get(k));
@@ -458,13 +475,19 @@ public class OssieAutoJoinRule extends RelOptRule {
      * Look up the {@link OssieSchema} that owns a {@link RelOptTable}. Our datasets surface as
      * {@link org.apache.calcite.adapter.jdbc.JdbcSchema}-owned JdbcTables (so Calcite's planner
      * can push down JDBC-native SQL), which means {@code table.unwrap(OssieSchema.class)}
-     * returns null. Instead we consult {@link OssieSchema#lookupRegistered} using the qualified
-     * table name's first segment (the schema name Calcite gave us at factory time).
+     * returns null. Instead we ask the table for the {@link CalciteSchema} it was resolved from
+     * in the planning connection's catalog and take the schema registered there, so two engines
+     * or connections whose models share a name never see each other's relationships.
      */
-    private OssieSchema unwrapOssieSchema(RelOptTable table) {
-        List<String> qualifiedName = table.getQualifiedName();
-        if (qualifiedName.size() < 2) return null;
-        return OssieSchema.lookupRegistered(qualifiedName.get(0));
+    private static OssieSchema unwrapOssieSchema(RelOptTable table) {
+        if (table.getQualifiedName().size() < 2) return null;
+        CalciteSchema owner;
+        try {
+            owner = table.unwrap(CalciteSchema.class);
+        } catch (ClassCastException e) {
+            return null; // planned outside a Calcite catalog: not an Ossie table
+        }
+        return owner != null && owner.schema instanceof OssieSchema ossie ? ossie : null;
     }
 
     /**
@@ -502,6 +525,19 @@ public class OssieAutoJoinRule extends RelOptRule {
         boolean isFrom = relationship.getFrom().equalsIgnoreCase(datasetName);
         List<String> keys = isFrom ? relationship.getFromColumns() : relationship.getToColumns();
         return schema.joinKeyColumns(relationship, datasetName, keys);
+    }
+
+    /**
+     * Never leave a relationship's datasets as a cross join because its keys can't be paired: the
+     * schema rejects such a model up front, this re-checks the keys a condition is built from.
+     */
+    private static void requirePairedKeys(Relationship relationship, List<String> oneSide, List<String> otherSide) {
+        if (oneSide.size() == otherSide.size() && !oneSide.isEmpty()) return;
+        RelationshipKeys.requirePaired(
+                relationship,
+                relationship.getFromColumns().size(),
+                relationship.getToColumns().size());
+        RelationshipKeys.requirePaired(relationship, oneSide.size(), otherSide.size());
     }
 
     private Integer fieldOrdinal(RelDataType row, String columnName) {

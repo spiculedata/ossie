@@ -8,12 +8,16 @@ import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.sql.DatabaseMetaData;
 import org.apache.calcite.config.NullCollation;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
+import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialectFactory;
 import org.apache.calcite.sql.SqlDialectFactoryImpl;
 import org.apache.calcite.sql.SqlDialects;
+import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.H2SqlDialect;
 import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
+import org.apache.calcite.sql.type.SqlTypeName;
 
 /**
  * Pushdown dialects that tell Calcite each warehouse's real native NULL ordering, so that Calcite
@@ -58,15 +62,31 @@ public final class OssieSqlDialects {
     private static final RelDataTypeSystem POSTGRES_TYPES =
             OssieTypeSystem.wideDecimals(PostgresqlSqlDialect.POSTGRESQL_TYPE_SYSTEM);
 
-    /** DuckDB: Postgres syntax (no CHARACTER SET on casts), NULLs last in both directions. */
-    public static final SqlDialect DUCKDB = new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT
-            .withNullCollation(NullCollation.LAST)
-            .withDataTypeSystem(POSTGRES_TYPES));
+    /**
+     * DuckDB: Postgres syntax (no CHARACTER SET on casts), NULLs last in both directions; {@code
+     * FLOOR(d TO unit)} of a DATE or TIMESTAMP as {@code time_bucket}, which keeps the operand's type
+     * ({@link DatetimeFloorUnparse}).
+     */
+    public static final SqlDialect DUCKDB =
+            new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT
+                    .withNullCollation(NullCollation.LAST)
+                    .withDataTypeSystem(POSTGRES_TYPES)) {
+                @Override
+                public RexNode prepareUnparse(RexNode rex) {
+                    return DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex));
+                }
+            };
 
-    /** H2 with its default DEFAULT_NULL_ORDERING=LOW. */
-    public static final SqlDialect H2 = new H2SqlDialect(H2SqlDialect.DEFAULT_CONTEXT
-            .withNullCollation(NullCollation.LOW)
-            .withDataTypeSystem(OssieTypeSystem.INSTANCE));
+    /** H2 with its default DEFAULT_NULL_ORDERING=LOW; {@code FLOOR(d TO unit)} as H2's DATE_TRUNC. */
+    public static final SqlDialect H2 =
+            new H2SqlDialect(H2SqlDialect.DEFAULT_CONTEXT
+                    .withNullCollation(NullCollation.LOW)
+                    .withDataTypeSystem(OssieTypeSystem.INSTANCE)) {
+                @Override
+                public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                    if (!DatetimeFloorUnparse.h2(writer, call)) super.unparseCall(writer, call, leftPrec, rightPrec);
+                }
+            };
 
     private OssieSqlDialects() {}
 
@@ -101,7 +121,7 @@ public final class OssieSqlDialects {
      */
     static SqlDialect widened(SqlDialect dialect, DatabaseMetaData metaData) {
         RelDataTypeSystem types = dialect.getTypeSystem();
-        if (types.getMaxNumericPrecision() >= OssieTypeSystem.MAX_DECIMAL_PRECISION) return dialect;
+        if (types.getMaxPrecision(SqlTypeName.DECIMAL) >= OssieTypeSystem.MAX_DECIMAL_PRECISION) return dialect;
         SqlDialect.Context context = SqlDialects.createContext(metaData)
                 .withNullCollation(dialect.getNullCollation())
                 .withDataTypeSystem(OssieTypeSystem.wideDecimals(types));

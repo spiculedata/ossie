@@ -79,7 +79,7 @@ class CurrentDocumentSqlSurfaceTest {
     }
 
     @Test
-    void aComputedRelationshipKeyIsReportedWhenAutoJoining() throws Exception {
+    void aComputedRelationshipKeyIsReportedWhenJoining() throws Exception {
         String yaml = CurrentDocumentEngineTest.MODEL.replace(
                 "{name: customer_ref, expression: {sql: CUSTOMER_ID}}",
                 "{name: customer_ref, expression: {sql: CUSTOMER_ID + 0}}");
@@ -90,7 +90,8 @@ class CurrentDocumentSqlSurfaceTest {
                     .rows("customers", "country")
                     .values("revenue")
                     .build();
-            SQLException e = assertThrows(SQLException.class, () -> engine.execute(query));
+            // The shelf query's explicit join reads the key's source column when it is compiled.
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> engine.compile(query));
             assertTrue(causeChain(e).contains("customer_ref"), causeChain(e));
             assertTrue(causeChain(e).contains("computed"), causeChain(e));
         }
@@ -135,7 +136,7 @@ class CurrentDocumentSqlSurfaceTest {
                     .build();
             OssieResult r = engine.execute(query);
             assertEquals(3, r.getRowCount(), r.getGeneratedSql());
-            assertTrue(r.getGeneratedSql().contains("FROM \"orders\", \"customers\""), r.getGeneratedSql());
+            assertTrue(r.getGeneratedSql().contains("FROM \"orders\" LEFT JOIN \"customers\""), r.getGeneratedSql());
         }
     }
 

@@ -9,17 +9,15 @@ import bi.saiku.ossie.model.OssieDocument;
 import bi.saiku.ossie.model.SemanticModel;
 import bi.saiku.ossie.sql.internal.DatasetSources;
 import bi.saiku.ossie.sql.internal.FilterParameters;
+import bi.saiku.ossie.sql.internal.OssieConnections;
 import bi.saiku.ossie.sql.internal.OssieShelfSqlTranslator;
 import bi.saiku.ossie.sql.internal.OssieTypeSystem;
 import bi.saiku.ossie.sql.internal.PortableExpressions;
-import com.fasterxml.jackson.core.util.DefaultPrettyPrinter;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import bi.saiku.ossie.sql.internal.RelationshipKeys;
 import java.io.IOException;
 import java.io.Reader;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -76,7 +74,8 @@ public final class OssieEngine implements AutoCloseable {
     private final String jdbcUrl;
     private final Properties jdbcProperties;
     private final OssieShelfSqlTranslator translator;
-    private final Path calciteModelFile;
+    /** The engine's warehouse connection pool and the schemas its connections share. */
+    private final OssieConnections connections;
     /** True for a 0.3.0.dev0 document, whose expressions all get OSSIE_SQL_2026 semantics. */
     private final boolean usesOssieSemantics;
 
@@ -97,6 +96,7 @@ public final class OssieEngine implements AutoCloseable {
                                     .toList());
         }
         DatasetSources.requireSupported(resolved);
+        RelationshipKeys.requirePaired(resolved);
         this.semantic = resolved;
         this.usesOssieSemantics = PortableExpressions.usesOssieSemantics(document.getVersion());
         this.jdbcUrl = Objects.requireNonNull(b.jdbcUrl, "jdbcUrl is required");
@@ -106,11 +106,8 @@ public final class OssieEngine implements AutoCloseable {
         if (b.extraJdbcProperties != null) this.jdbcProperties.putAll(b.extraJdbcProperties);
         this.translator = new OssieShelfSqlTranslator(OssieSql2026Rewriter.TargetEngine.fromJdbcUrl(jdbcUrl));
 
-        try {
-            this.calciteModelFile = writeCalciteModelFile();
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to materialise Calcite model JSON: " + e.getMessage(), e);
-        }
+        this.connections =
+                new OssieConnections(resolved, document.getVersion(), jdbcUrl, b.jdbcUsername, b.jdbcPassword);
     }
 
     /**
@@ -165,7 +162,14 @@ public final class OssieEngine implements AutoCloseable {
      * virtual view tables, and relationships get auto-joined at plan time. Suitable for any tool
      * that speaks JDBC.
      *
+     * <p>Beside the model's schema, the hidden sub-schema {@code __<model>_jdbc} holds the
+     * warehouse source tables the model's datasets read — only those. Connections share the
+     * engine's warehouse connection pool and its catalog metadata, which is read once per engine
+     * (build a new engine to see warehouse schema changes).
+     *
      * <p>Caller closes the connection.
+     *
+     * @throws SQLException when the engine is closed or the warehouse can't be reached
      */
     public Connection openConnection() throws SQLException {
         try {
@@ -182,9 +186,7 @@ public final class OssieEngine implements AutoCloseable {
         // 38-digit DECIMALs, so OSSIE_SQL_2026 true division of wide integers and decimals neither
         // overflows nor loses scale (see OssieTypeSystem). Legacy documents keep Calcite's default.
         if (usesOssieSemantics) props.setProperty("typeSystem", OssieTypeSystem.class.getName() + "#INSTANCE");
-        // schemaFactory-provided models get discovered via `model` connection property.
-        String calciteUrl = "jdbc:calcite:model=" + calciteModelFile.toAbsolutePath();
-        return DriverManager.getConnection(calciteUrl, props);
+        return connections.connect(props);
     }
 
     public OssieDocument getDocument() {
@@ -195,53 +197,18 @@ public final class OssieEngine implements AutoCloseable {
         return semantic;
     }
 
+    /**
+     * Release the engine's warehouse connections: closes its connection pool (idle connections
+     * at once, borrowed ones as they are returned). Connections opened earlier fail once they need
+     * the warehouse again; {@link #openConnection()} and the query methods fail afterwards.
+     */
     @Override
     public void close() {
         try {
-            Files.deleteIfExists(calciteModelFile);
-        } catch (IOException ignore) {
-            // Best-effort cleanup; the temp file will get GC'd by the OS eventually.
+            connections.close();
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to close the warehouse connection pool: " + e.getMessage(), e);
         }
-    }
-
-    /**
-     * Write the Calcite {@code model.json} descriptor that points at our SchemaFactory + carries
-     * the warehouse JDBC URL through as an operand. Reused for every connection this engine
-     * hands out.
-     */
-    private Path writeCalciteModelFile() throws IOException {
-        ObjectMapper json = new ObjectMapper();
-        Map<String, Object> root = new LinkedHashMap<>();
-        root.put("version", "1.0");
-        root.put("defaultSchema", semantic.getName());
-
-        Map<String, Object> schema = new LinkedHashMap<>();
-        schema.put("name", semantic.getName());
-        schema.put("type", "custom");
-        schema.put("factory", "bi.saiku.ossie.sql.internal.OssieSchemaFactory");
-
-        Map<String, Object> operand = new LinkedHashMap<>();
-        operand.put("jdbcUrl", jdbcUrl);
-        if (jdbcProperties.getProperty("user") != null) {
-            operand.put("jdbcUser", jdbcProperties.getProperty("user"));
-        }
-        if (jdbcProperties.getProperty("password") != null) {
-            operand.put("jdbcPassword", jdbcProperties.getProperty("password"));
-        }
-        operand.put("modelName", semantic.getName());
-        // Inline the Ossie YAML — the factory reads it back through OssieYamlReader on schema
-        // registration. Keeps the engine usable when the source YAML came from an in-memory string
-        // rather than a filesystem path.
-        operand.put("ossieDocumentInline", new bi.saiku.ossie.OssieYamlWriter().writeAsString(document));
-
-        schema.put("operand", operand);
-        root.put("schemas", List.of(schema));
-
-        Path tmp = Files.createTempFile("ossie-calcite-model-", ".json");
-        try (var out = Files.newBufferedWriter(tmp)) {
-            json.writer(new DefaultPrettyPrinter()).writeValue(out, root);
-        }
-        return tmp;
     }
 
     /** Result keys of a query's values: metrics, even when named {@code dataset.metric}. */

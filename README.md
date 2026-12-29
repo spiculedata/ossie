@@ -173,6 +173,25 @@ everything the reader changed, every property the model has no place
 for, and every payload it could not map is listed in
 `doc.getReadWarnings()`.
 
+A document without `version` (which the specification requires) is
+read as the version its shape implies, reported by `getVersion()` and
+by a `VERSION_ASSUMED` warning. A `semantic_model` wrapper reads as
+`0.2.0.dev0` (the default legacy version, so its `OSSIE_SQL_2026`
+entries are promoted as in any `0.2.0.dev0` document). Root `datasets` /
+`relationships` / `metrics`, or root `concepts` (an upstream ontology
+document), read as `0.3.0.dev0`. Otherwise the `version` of a model
+inside `ontology_mappings` decides, and an `ontology` /
+`ontology_mappings` block with none reads as `0.2.0.dev0`. An empty or
+null legacy block never makes a flat document legacy, so the engine never
+evaluates a current-shape document with legacy semantics. Strict mode
+rejects every version-less document.
+
+Root `name`, `description`, `ai_context` or extensions beside a
+`semantic_model` array or `ontology_mappings`, with no root `datasets` /
+`relationships` / `metrics`, describe the document, not another model:
+they are not read as a model (reported as `UNKNOWN_PROPERTY`), as in
+0.1.0. They are not kept, so writing such a document back drops them.
+
 **Writing.** `OssieYamlWriter.writeAsString(doc)` writes the shape of
 the document's own `version`, so a document read and written again
 keeps its shape (and its legacy `data` strings byte-for-byte). A
@@ -201,6 +220,19 @@ off) is written back in the shape it was read in.
 
 `OssieYamlReader.SUPPORTED_VERSIONS` names the versions the reader
 knows; `setStrictVersion(true)` rejects others.
+
+**Rejected documents.** Reading throws `IOException` for a document
+that has no single meaning: a repeated YAML key (the error gives line
+and column), a relationship whose `from_columns` and `to_columns` differ
+in length, or two datasets of one model whose names differ only in case
+(consumers match dataset names case-insensitively). Documents up to
+`OssieYamlReader.MAX_DOCUMENT_CODE_POINTS` (32 Mi code points, about
+32 MB) are read; larger ones are rejected with an error naming that
+limit. A relationship must list at least one column in both
+`from_columns` and `to_columns`. The YAML parser counts only content
+toward that limit, not comments, and Jackson's 20M-character string
+limit does not apply to YAML input, so treat the limit as protection
+against oversized models, not as a cap on raw input size.
 
 - **JDK** — 21+.
 - **dbt Core** — reads `target/osi_document.json` from dbt 1.12 and up
@@ -276,7 +308,8 @@ try (var engine = OssieEngine.builder()
 String sql = engine.compile(query);
 // SELECT "customers"."COUNTRY" AS "customers.customer_country",
 //        SUM("orders"."ORDER_TOTAL") AS "total_revenue"
-// FROM "orders", "customers"
+// FROM "orders"
+// LEFT JOIN "customers" ON "orders"."CUSTOMER_ID" = "customers"."ID"
 // GROUP BY "customers"."COUNTRY"
 // ORDER BY "total_revenue" DESC
 // LIMIT 10
@@ -308,6 +341,17 @@ try (var engine = OssieEngine.builder()
 Calcite's auto-join rule wires the join between them from the
 `relationships` block in the YAML — you don't write the ON clause.
 
+Besides the datasets, each connection carries a hidden schema
+`__<model>_jdbc` with the warehouse source tables the model's datasets
+read — only those; other tables of the warehouse are not reachable
+through the engine. All connections of an engine share its warehouse
+connection pool and the warehouse catalog (tables and their columns),
+which the engine reads once: build a new engine to pick up warehouse
+schema changes, and close the engine to release its pool. The pool
+holds up to 8 warehouse connections; a query waits at most 30 seconds
+for a free one before failing, and connections idle for 5 minutes are
+closed.
+
 ### How field and metric names are resolved
 
 The engine picks one of two modes from the document's `version`:
@@ -332,35 +376,82 @@ The engine picks one of two modes from the document's `version`:
     measure-relation source and is rejected.
   - A model metric names fields as `dataset.field` (an unqualified
     name, or a source column, is an error) and may evaluate a
-    dataset-scoped metric with `AGG(dataset.metric)`, which is
-    inlined as that metric's aggregate over the query's joined rows.
+    dataset-scoped metric with `AGG(dataset.metric)`.
     `AGG` takes no `DISTINCT`, `FILTER`, `WITHIN GROUP` or `OVER`.
-    **Fan-out check:** because `AGG` reads the joined rows rather than
-    the dataset's own rows, `AGG(a.metric)` is rejected when any other
-    dataset in the query is reached from `a` across a relationship
-    step towards its *many* side — directly or along a chain
-    (`a → b → c`), and whether that dataset comes from the metric or
-    only from the shelf (fact dataset, rows, columns, filters, sorts).
-    A dataset metric selected directly (`.values("a.metric")`) is
-    checked the same way. Paths are the shortest within the query's
-    datasets.
-  - **Join paths:** every dataset a query or model metric reads must be
-    connected through the `relationships` block (names match
-    case-insensitively). Where two datasets are related only through a
-    third (`orders → customers → countries`), the intermediate dataset
-    is added to the FROM list automatically. Datasets no chain of
-    relationships connects are rejected with `OssieJoinPathException`
-    (an `IllegalArgumentException`) naming them, instead of running a
-    cross join that multiplies rows; a model metric like that has no
-    metric view (skipped with a warning). When a dataset can be joined
-    in more than one equally good way — two relationships between the
-    same pair, a cycle (`orders → customers`, `orders → addresses`,
-    `addresses → customers`), or a diamond with two equally short
-    paths (`orders → customers → countries` and `orders → stores →
-    countries`) — the query is rejected with `OssieJoinPathException`
-    (`isAmbiguous()`) listing the alternatives, instead of picking one
-    by declaration order. Naming the intermediate dataset in the query
-    (e.g. a `customers` field on the shelf) picks the path.
+  - **Shelf queries follow the Apache Ossie wide-table lowering**
+    (`wide_table_semantics.md`, Layer 3). Each selected metric is split
+    into *components*: a dataset metric is one component of its dataset;
+    in a model metric each aggregate call and each `AGG(dataset.metric)`
+    is one, whose *home* is the one dataset its arguments read. Components
+    with the same home form a *branch*: the home dataset `LEFT JOIN`ed
+    along relationship paths to the dimension and filter datasets,
+    filtered, and grouped by the dimensions. So orders without a matching
+    customer land in a NULL group instead of disappearing, and
+    `AGG(orders.total) / COUNT(DISTINCT customers.id)` counts every
+    customer, not only those with orders. Several branches are combined
+    over the union of their dimension values; a branch with no row for a
+    value gives its components their value over no rows (NULL for `SUM`,
+    0 for `COUNT`, 0 for `COALESCE(SUM(x), 0)`, NULL for
+    `SUM(x) / NULLIF(COUNT(*), 0)`).
+  - **Paths** follow relationships in their to-one direction only: from
+    `from` to `to` for `ManyToOne`, the reverse for `OneToMany`, both for
+    `OneToOne`. A dimension or filter on the many side of a metric's
+    home dataset (e.g. `order_lines.product` with `SUM(orders.amount)`)
+    would double count, so it is rejected. Rejections are
+    `OssieQueryException`s (an `IllegalArgumentException`) whose
+    `getCode()` and message prefix give the specification's error code:
+    `E_NO_PATH`, `E_PARTIAL_DIMENSION_REACHABILITY`,
+    `E_UNSUPPORTED_FILTER_PATH`, `E_NO_ANCHOR` and `E_AMBIGUOUS_PATH`
+    (two or more paths to a dataset, even if one is shorter, e.g. two
+    relationships from `orders` to `dates`) are `OssieJoinPathException`s;
+    model metrics with a field outside every aggregate
+    (`E_UNAGGREGATED_FINER_GRAIN_REFERENCE`), an aggregate over several
+    datasets or none, such as `COUNT(*)` (`E_AMBIGUOUS_MEASURE_GRAIN`), or
+    a window function (`E_DEFERRED_WINDOWED_METRIC`) are rejected too.
+    Metrics of unconnected datasets can still be selected together
+    without dimensions.
+  - Errors follow the specification's order (Section 8, first matching
+    row): `E_INVALID_QUERY` (a reference or filter without its dataset or
+    field), `E_EMPTY_AGGREGATION_QUERY` (no dimensions and no metrics),
+    `E_NAME_NOT_FOUND`, `E_METRIC_IN_DIMENSIONS`, `E_FIELD_IN_METRICS`,
+    then the metric rejections above, then the path errors, then
+    `E_UNSUPPORTED_QUERY`.
+  - A query with dimensions and no metrics returns the distinct
+    dimension values from its *anchor*: the dimension dataset that
+    reaches every other dimension dataset (`E_NO_ANCHOR` if none,
+    `E_AMBIGUOUS_PATH` if several).
+  - Beyond the specification, which allows one filter and no sorting:
+    every filter applies in every branch (each filter dataset must be
+    reachable from every metric), sorts (by a dimension or a selected
+    metric) and the limit apply to the combined result, and an
+    aggregation override applies only to a metric that is a single
+    `SUM`/`AVG`/`MIN`/`MAX`/`COUNT` call without `DISTINCT` or `FILTER`
+    (otherwise `E_UNSUPPORTED_QUERY`). `factDataset` is ignored: branches
+    come from the metrics and the anchor from the dimensions.
+  - When the data violates a relationship's declared cardinality (a
+    "many-to-one" key that matches several rows), a branch still counts
+    each home row once per group if its home dataset declares a
+    `primary_key`: it aggregates the distinct home rows of each group.
+    A branch whose joins all match the joined dataset's `primary_key`
+    skips this, as no home row can repeat. Known limit: a home dataset
+    without a `primary_key` (or with a computed one) counts a home row
+    once per matching row.
+  - A declared `primary_key` is trusted to be unique, in the spirit of
+    the specification's "RELY" constraints (Appendix A.1); it is not
+    checked against the data. If it is not unique:
+    - a joined dataset whose `primary_key` has duplicates matches a home
+      row more than once, and since the join is on that key the
+      `DISTINCT` above is skipped, so values can be inflated (e.g.
+      `order_lines` → `orders` → `customers` with a customer duplicated
+      counts that customer's lines twice: 4 instead of 2);
+    - a home dataset with exact duplicate rows under its `primary_key`
+      counts such a row once in each group (the `DISTINCT` collapses
+      it) but twice in a query without dimensions, so the groups do not
+      add up to the total.
+  - Known limit: several branches are combined with `MAX`, which
+    Postgres does not define for `BOOLEAN`, so a boolean-valued
+    component (e.g. `BOOL_AND(x)`) fails on Postgres when combined with
+    another branch; cast it to an integer in the metric instead.
   - `primary_key`, `from_columns` and `to_columns` name fields. The
     auto-join and the `<from>_JOIN_<to>` views join on the source
     column each key field reads. A key field must be a single source
@@ -373,7 +464,11 @@ The engine picks one of two modes from the document's `version`:
   - On the raw-SQL connection, a metric view or join view that doesn't
     resolve is skipped with a warning in the `OssieSchema` log, so the
     query fails with "Object not found"; `engine.compile(...)` on the
-    same metric reports the resolution error itself.
+    same metric reports the resolution error itself. A model metric
+    whose aggregates read several datasets (e.g.
+    `SUM(orders.amount) / COUNT(DISTINCT customers.id)`) has no metric
+    view either, as one `SELECT` over joined datasets would disagree
+    with the shelf query; query it through `OssieQuery`.
   - A structured `source: {kind: table, identifier: [...]}` reads the
     table named by the last identifier part; any other `kind` makes
     `OssieEngine.build()` throw.
@@ -446,12 +541,32 @@ expression for the target engine (detected from the JDBC URL) before Calcite pla
 
 | Rule | Postgres | MySQL | DuckDB | H2 |
 | --- | --- | --- | --- | --- |
-| `/` is true division | dividend × `1.0` | dividend × `1.0` | dividend × `1.0` | dividend × `1.0` |
+| `/` is true division | dividend × `1.0` | dividend × `1.000000` (see below) | dividend × `1.0` | dividend × `1.0` |
 | `ROUND` half away from zero | spec equivalent (`SIGN`/`FLOOR`) | spec equivalent | native | native |
 | `GREATEST`/`LEAST` NULL if any argument is NULL | `CASE` | `CASE` | `CASE` | `CASE` |
-| `DAYOFWEEK` is ISO (Mon 1 .. Sun 7) | `EXTRACT(ISODOW)` | shifted `DAYOFWEEK()` | `EXTRACT(ISODOW)` | `EXTRACT(ISODOW)` |
+| `DAYOFWEEK` is ISO (Mon 1 .. Sun 7): `DAYOFWEEK(d)`, `EXTRACT`, `DATE_PART` | `EXTRACT(ISODOW)` | shifted `DAYOFWEEK()` | `EXTRACT(ISODOW)` | `EXTRACT(ISODOW)` |
+| `DATE_TRUNC(part, d)`, weeks start on Monday, operand's type kept | `DATE_TRUNC` | `DATE_FORMAT` (ISO `%x%v` weeks; quarter from the year's start) | `time_bucket` (see below) | `DATE_TRUNC` (`ISO_WEEK`) |
 | `DATEDIFF` counts boundaries crossed | calendar parts / Julian day | same | same | same |
 | ASC NULLS LAST, DESC NULLS FIRST by default (see below) | native | `IS NULL` sort key | explicit `NULLS FIRST` | explicit clause |
+
+MySQL gives a DECIMAL quotient only `div_precision_increment` (default 4) more decimal places than
+the dividend, so its dividend gets six places (Calcite pushes `CAST(x AS DECIMAL(p, 6)) / y`) and
+`1 / 3` is `0.3333333333` rather than `0.33333`. `DATE_TRUNC` takes the parts `year`, `quarter`,
+`month`, `week`, `day`, `hour`, `minute` and `second` as a string literal; any other part is
+rejected. It is rewritten to Calcite's `FLOOR(d TO unit)`, which each pushdown dialect prints as
+the warehouse's truncation.
+
+DuckDB's own `date_trunc` turns the date parts of a TIMESTAMP into a DATE and the clock parts of a
+DATE into a TIMESTAMP, so the DuckDB pushdown picks its form by the operand's type:
+
+| Operand type | Pushed down as | Result |
+| --- | --- | --- |
+| `DATE`, `TIMESTAMP` | `time_bucket(INTERVAL '1 month', d)` (weeks: `'7 days'`, from a Monday) | the operand's type |
+| any type Calcite sees as `ANY` because DuckDB's JDBC driver reports no standard type for it: `TIMESTAMPTZ`, `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS`, and also non-timestamp types such as `INTERVAL`, `UUID` and `JSON` | `(date_trunc('MONTH', (d)) + ((d) - (d)))` | `TIMESTAMP` for the `TIMESTAMP_*` types; `TIMESTAMPTZ` truncated in the session time zone; for other types whatever DuckDB gives (an error for `UUID` and `JSON`) |
+| any other operand type | `date_trunc('MONTH', d)` | as DuckDB returns it |
+
+Adding the zero interval `d - d` turns a DATE result back into a TIMESTAMP and leaves a TIMESTAMPTZ
+(and NULL) as it is. `time_bucket` would truncate a TIMESTAMPTZ in UTC, not the session zone.
 
 Which expressions are portable, and how far the semantics reach, depends on the document
 `version` (this builds on the name resolution in "How field and metric names are resolved"):
@@ -483,10 +598,29 @@ raw `executeSql` included:
   engines (Snowflake, Redshift, SQL Server, Oracle…) Calcite's auto-detected dialect rebuilt with a
   38-digit DECIMAL limit, keeping its syntax. True division of a BIGINT or wide DECIMAL, and the
   expanded `ROUND(a / b, 2)`, therefore push down no `DECIMAL(19, …)` cast that would overflow.
+- *`AVG` keeps its fraction* (`OssieTypeSystem`): the mean of an integer or DECIMAL argument is a
+  `DECIMAL(38, max(s, 6))`, so `AVG` of the integers 1, 2 and 5 is `2.666667`, not `2`. Calcite's
+  default types the mean as its argument and casts the warehouse's result back to it. The added
+  places never take integer digits from the argument: for a `DECIMAL(p, s)` that Calcite types
+  with `p` digits (for example through a `CAST`), `DECIMAL(38, 0)` keeps scale 0 and
+  `DECIMAL(36, 0)` gets 2, because Calcite casts the sum to the mean's type before dividing.
+  Warehouse columns wider than 19 digits currently reach Calcite as `DECIMAL(19, s)`, a
+  pre-existing limit of the JDBC schema's column metadata, so a mean of such a column has 32
+  integer digits (19 before this change).
+  `AVG` of a floating-point argument stays floating-point. `STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`
+  and `VAR_SAMP`, which Calcite computes from the same mean, keep their fractions too
+  (`STDDEV_POP` of 1, 2, 2, 2 is `0.433013`). DuckDB divides the DECIMAL sum by the count in
+  `DOUBLE`, so there a mean of large BIGINTs or wide DECIMALs is good to about 16 significant
+  digits. The same applies to variance and standard deviation, which Calcite computes as sums of
+  squares, so on DuckDB they lose precision when the values are large and close together
+  (`VAR_POP` of 3000000000 … 3000000003 gives `0`, not `1.25`). A Calcite connection you open yourself over
+  `OssieSchemaFactory` (your own `model.json`) gets this, and the 38-digit DECIMALs, only with the
+  connection property `typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE`.
 
 **Full OSSIE_SQL_2026 guarantees are for `0.3.0.dev0` documents.** Legacy documents (any version)
 keep the previous dialects and Calcite's default type system, so ANSI_SQL expressions and sorts
-push down exactly as before. In a `0.2.0.dev0` document a portable-only expression gets the text
+push down exactly as before; that includes `AVG` of an integer or DECIMAL column, which Calcite
+returns in the column's type (an integer mean is truncated). In a `0.2.0.dev0` document a portable-only expression gets the text
 rewrites under that legacy type system: its sorts use the warehouse's native NULL placement, and
 DECIMAL casts Calcite pushes down stay capped at 19 digits, so true division of values from about
 10^18, and the expanded `ROUND` of a quotient from about 10^10, can overflow (known gap). Move the
@@ -494,8 +628,8 @@ document to `0.3.0.dev0` for the full semantics.
 
 **Known gaps.**
 
-- Unknown engines (`OTHER`): `DAYOFWEEK` is rejected with an error, because the ISO mapping is
-  engine-specific; NULL placement is whatever Calcite's auto-detected dialect assumes. The
+- Unknown engines (`OTHER`): `DAYOFWEEK` and `DATE_TRUNC('week', ...)` are rejected with an
+  error, because the ISO mapping and the first day of the week are engine-specific; NULL placement is whatever Calcite's auto-detected dialect assumes. The
   38-digit DECIMAL limit assumes the warehouse accepts `DECIMAL(38, s)` (engines capped lower,
   such as DB2 at 31 digits, reject the cast); a dialect class that cannot be rebuilt fails the
   connection rather than pushing down 19-digit casts. A rebuilt dialect that ignores the type

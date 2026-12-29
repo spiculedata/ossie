@@ -81,7 +81,8 @@ class OssieSql2026PushdownTest {
     @Test
     void integerDivisionBecomesDecimalDivisionOnEveryEngine() {
         assertEquals("SELECT CAST(\"A\" AS DECIMAL(12, 1)) / \"B\" AS \"R\" FROM \"T\"", pushed("A / B", POSTGRES, PG));
-        assertEquals("SELECT CAST(`A` AS DECIMAL(12, 1)) / `B` AS `R` FROM `T`", pushed("A / B", MYSQL, MY));
+        // MySQL: a scale-6 dividend, for its div_precision_increment (EngineFunctionRewriteTest).
+        assertEquals("SELECT CAST(`A` AS DECIMAL(17, 6)) / `B` AS `R` FROM `T`", pushed("A / B", MYSQL, MY));
         assertEquals("SELECT CAST(\"A\" AS DECIMAL(12, 1)) / \"B\" AS \"R\" FROM \"T\"", pushed("A / B", DUCKDB, DUCK));
     }
 

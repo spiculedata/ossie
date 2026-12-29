@@ -55,12 +55,11 @@ class StrictVersionTest {
 
     @Test
     void strictModeRejectsMissingVersion() {
-        // A document with no `version:` at all gets the DTO default in permissive mode
-        // (0.2.0.dev0) — which happens to be in the supported set, so this scenario would false-
-        // negative in the "reject" test. To exercise the null-version branch, force a null.
+        // The check reads the document's own version line, not the DTO default (0.2.0.dev0).
         OssieYamlReader reader = new OssieYamlReader().setStrictVersion(true);
+        String versionless = MINIMAL_TEMPLATE.formatted("x").replace("version: x\n", "");
         UnsupportedOssieVersionException ex =
-                new UnsupportedOssieVersionException(null, OssieYamlReader.SUPPORTED_VERSIONS);
+                assertThrows(UnsupportedOssieVersionException.class, () -> reader.readString(versionless));
         assertEquals(null, ex.getObservedVersion());
         assertTrue(ex.getMessage().contains("no version declared"));
     }

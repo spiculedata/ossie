@@ -122,10 +122,14 @@ class ShapeRegressionTest {
         String yaml = legacyMetric("0.2.0.dev0", ANSI_THEN_OSSIE).replace("version: 0.2.0.dev0\n", "");
         OssieDocument doc = new OssieYamlReader().readString(yaml);
 
-        assertEquals(List.of(), codes(doc.getReadWarnings()), "no LEGACY_KEY warnings for a legacy-shaped file");
-        assertEquals(null, doc.getModel().getMetrics().get(0).getExpression().getSql(), "nothing promoted");
-        // A version-less document is given the default version on write (unchanged behaviour); the
-        // model itself comes back untouched.
+        // No LEGACY_KEY warnings for a legacy-shaped file. It is read as the default legacy version,
+        // 0.2.0.dev0 (the version it reports and is written with), so its OSSIE_SQL_2026 entry is
+        // the portable form, as in any 0.2.0.dev0 document.
+        assertEquals(List.of("VERSION_ASSUMED", "OSSIE_SQL_ENTRY_PROMOTED"), codes(doc.getReadWarnings()));
+        assertEquals(OssieVersions.V0_2_0_DEV0, doc.getVersion());
+        assertEquals(
+                "SUM(t.x)", doc.getModel().getMetrics().get(0).getExpression().getSql());
+        // Written with the assumed version; the model itself comes back untouched.
         JsonNode written = YAML.readTree(new OssieYamlWriter().writeAsString(doc));
         assertEquals(YAML.readTree(yaml).get("semantic_model"), written.get("semantic_model"));
     }
