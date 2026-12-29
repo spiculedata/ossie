@@ -188,7 +188,8 @@ public class OssieSchemaFactory implements SchemaFactory {
                     ds,
                     JdbcSchema.createDialect(dialectFactory, ds),
                     chosen,
-                    doc.getVersion());
+                    doc.getVersion(),
+                    TargetEngine.fromJdbcUrl(jdbcUrl));
             parentSchema.add(hiddenName, jdbc);
         }
         OssieSchema schema =

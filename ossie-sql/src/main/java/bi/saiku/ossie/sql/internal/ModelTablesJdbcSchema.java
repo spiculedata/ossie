@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.model.SemanticModel;
+import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -33,6 +34,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
 
     private final Set<String> modelTables;
     private final boolean requiresOssieTypeSystem;
+    private final boolean charAsVarchar;
     private final Lookup<Table> tables = new ModelTablesLookup();
 
     private ModelTablesJdbcSchema(
@@ -40,10 +42,12 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             SqlDialect dialect,
             JdbcConvention convention,
             Set<String> modelTables,
-            boolean requiresOssieTypeSystem) {
+            boolean requiresOssieTypeSystem,
+            boolean charAsVarchar) {
         super(dataSource, dialect, convention, null, null);
         this.modelTables = modelTables;
         this.requiresOssieTypeSystem = requiresOssieTypeSystem;
+        this.charAsVarchar = charAsVarchar;
     }
 
     /**
@@ -54,6 +58,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
      *
      * @param documentVersion the Ossie document's {@code version}; a {@code 0.3.0.dev0} document's
      *     tables are read only on connections with {@link OssieTypeSystem}
+     * @param engine the warehouse, which decides how {@code CHAR} columns are exposed ({@link
+     *     WarehouseTable#exposesCharAsVarchar})
      */
     public static ModelTablesJdbcSchema create(
             SchemaPlus parentSchema,
@@ -61,7 +67,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             DataSource dataSource,
             SqlDialect dialect,
             SemanticModel model,
-            String documentVersion) {
+            String documentVersion,
+            TargetEngine engine) {
         Expression expression = Schemas.subSchemaExpression(parentSchema, name, JdbcSchema.class);
         JdbcConvention convention = JdbcConvention.of(dialect, expression, name);
         return new ModelTablesJdbcSchema(
@@ -69,7 +76,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
                 dialect,
                 convention,
                 sourceTables(model),
-                PortableExpressions.usesOssieSemantics(documentVersion));
+                PortableExpressions.usesOssieSemantics(documentVersion),
+                WarehouseTable.exposesCharAsVarchar(engine));
     }
 
     /** The lower-cased source table names of the model's datasets. */
@@ -100,7 +108,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             if (!isModelTable(name)) return null;
             Table table = ModelTablesJdbcSchema.super.tables().get(name);
             return table instanceof TranslatableTable jdbcTable
-                    ? new WarehouseTable(jdbcTable, requiresOssieTypeSystem)
+                    ? new WarehouseTable(jdbcTable, requiresOssieTypeSystem, charAsVarchar)
                     : table;
         }
 

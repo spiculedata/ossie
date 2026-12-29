@@ -561,6 +561,18 @@ dialect with string literals escaped as MySQL reads them (backslashes
 included), for documents of every version; when the server's `sql_mode`
 includes `NO_BACKSLASH_ESCAPES`, only quotes are doubled.
 
+On MySQL / MariaDB, fixed-width `CHAR(n)` columns reach Calcite as
+`VARCHAR(n)`, for documents of every version, through the engine and
+through your own `OssieSchemaFactory` connection alike. Calcite would
+otherwise compare a `CHAR(n)` column with string literals padded to `n`
+characters, which MySQL's default (no-pad) collations never match: filters
+such as `c IN ('EAST', 'WEST')` returned no rows. Literals now reach MySQL
+as written and it applies its own `CHAR` rules, as in SQL run on it
+directly; `CHAR` values come back without trailing spaces, as MySQL
+returns them. Known gap: on Postgres, an IN list of 20 or more values on a
+`CHAR(n)` column matches no rows (Calcite plans it as a join with padded
+`VALUES`, which Postgres compares as text).
+
 ---
 
 ## OSSIE_SQL_2026 semantics
