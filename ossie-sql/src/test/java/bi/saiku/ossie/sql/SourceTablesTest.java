@@ -113,24 +113,49 @@ class SourceTablesTest {
         return all.toString();
     }
 
-    private static void assertMissingSourceReported(String yaml) throws Exception {
+    private static void assertMissingSourceReported(String yaml, String declaredSource) throws Exception {
         try (OssieEngine e = engine(yaml, jdbcUrl)) {
             SQLException error = assertThrows(SQLException.class, () -> e.execute(REVENUE));
             String message = causes(error);
             assertTrue(
-                    message.contains("Ossie dataset 'orders'") && message.contains("'ordrs_typo'"),
+                    message.contains("Ossie dataset 'orders'") && message.contains("'" + declaredSource + "'"),
                     "error should name the dataset and its source table: " + message);
         }
     }
 
     @Test
     void missingSourceTableIsAnErrorNamingDatasetAndTable() throws Exception {
-        assertMissingSourceReported(CURRENT.replace("source: orders", "source: ordrs_typo"));
+        assertMissingSourceReported(CURRENT.replace("source: orders", "source: ordrs_typo"), "ordrs_typo");
     }
 
     @Test
     void missingSourceTableOfLegacyDocumentIsAnErrorNamingDatasetAndTable() throws Exception {
-        assertMissingSourceReported(LEGACY.replace("source: public.orders", "source: public.ordrs_typo"));
+        assertMissingSourceReported(
+                LEGACY.replace("source: public.orders", "source: public.ordrs_typo"), "public.ordrs_typo");
+    }
+
+    @Test
+    void missingQualifiedSourceIsReportedAsWrittenNotingTheIgnoredQualifier() throws Exception {
+        try (OssieEngine e = engine(LEGACY.replace("source: public.orders", "source: s2.ordrs_typo"), jdbcUrl)) {
+            String message = causes(assertThrows(SQLException.class, () -> e.execute(REVENUE)));
+            assertTrue(message.contains("'s2.ordrs_typo'"), message);
+            assertTrue(message.contains("schema qualifier") && message.contains("ignored"), message);
+        }
+    }
+
+    @Test
+    void columnMetadataStaysAvailableWhenASourceIsMissing() throws Exception {
+        try (OssieEngine e = engine(CURRENT.replace("source: orders", "source: ordrs_typo"), jdbcUrl);
+                Connection c = e.openConnection()) {
+            List<String> columns = new java.util.ArrayList<>();
+            try (java.sql.ResultSet rs = c.getMetaData().getColumns(null, "Shop", "orders", "%")) {
+                while (rs.next()) columns.add(rs.getString("COLUMN_NAME"));
+            }
+            assertEquals(List.of("id", "customer_id", "amount"), columns);
+            String message =
+                    causes(assertThrows(SQLException.class, () -> e.executeSql("SELECT COUNT(*) FROM \"orders\"")));
+            assertTrue(message.contains("Ossie dataset 'orders'") && message.contains("'ordrs_typo'"), message);
+        }
     }
 
     @Test

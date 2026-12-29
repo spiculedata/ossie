@@ -220,7 +220,7 @@ public class OssieSchema extends AbstractSchema {
         if (sourceTables == null) return new OssieDatasetTable(dataset, null);
         String sourceTable = DatasetSources.tableName(dataset);
         Table table = sourceTables.find(sourceTable);
-        return table != null ? table : new MissingSourceTable(dataset.getName(), sourceTable);
+        return table != null ? table : new MissingSourceTable(dataset, sourceTable);
     }
 
     /** The warehouse table named {@code sourceTable}; null when it's missing or no JDBC is wired. */
