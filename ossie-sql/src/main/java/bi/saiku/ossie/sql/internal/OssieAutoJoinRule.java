@@ -86,6 +86,24 @@ public class OssieAutoJoinRule extends RelOptRule {
     /** Bound on the node walk in {@link #originOf}, guarding against unusual plan shapes. */
     private static final int MAX_TRACE_DEPTH = 64;
 
+    private static final java.util.concurrent.atomic.AtomicBoolean HOOK_INSTALLED =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /**
+     * Add this rule to every Calcite planner created from now on (once per process, however
+     * often it is called). Both ways of attaching an Ossie schema call it: {@link
+     * OssieSchemaFactory} when Calcite loads it, {@link OssieConnections} when an engine is built.
+     */
+    static void installPlannerHook() {
+        if (!HOOK_INSTALLED.compareAndSet(false, true)) return;
+        org.apache.calcite.runtime.Hook.PLANNER.add((java.util.function.Consumer<Object>) planner -> {
+            if (planner instanceof org.apache.calcite.plan.RelOptPlanner relOptPlanner) {
+                relOptPlanner.addRule(INSTANCE);
+                WindowRuleWorkaround.apply(relOptPlanner);
+            }
+        });
+    }
+
     private OssieAutoJoinRule() {
         super(operand(LogicalJoin.class, any()), "OssieAutoJoinRule");
     }

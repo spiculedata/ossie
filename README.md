@@ -340,6 +340,17 @@ try (var engine = OssieEngine.builder()
 Calcite's auto-join rule wires the join between them from the
 `relationships` block in the YAML — you don't write the ON clause.
 
+Besides the datasets, each connection carries a hidden schema
+`__<model>_jdbc` with the warehouse source tables the model's datasets
+read — only those; other tables of the warehouse are not reachable
+through the engine. All connections of an engine share its warehouse
+connection pool and the warehouse catalog (tables and their columns),
+which the engine reads once: build a new engine to pick up warehouse
+schema changes, and close the engine to release its pool. The pool
+holds up to 8 warehouse connections; a query waits at most 30 seconds
+for a free one before failing, and connections idle for 5 minutes are
+closed.
+
 ### How field and metric names are resolved
 
 The engine picks one of two modes from the document's `version`:
