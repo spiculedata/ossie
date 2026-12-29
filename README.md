@@ -426,12 +426,20 @@ expression for the target engine (detected from the JDBC URL) before Calcite pla
 
 | Rule | Postgres | MySQL | DuckDB | H2 |
 | --- | --- | --- | --- | --- |
-| `/` is true division | dividend × `1.0` | dividend × `1.0` | dividend × `1.0` | dividend × `1.0` |
+| `/` is true division | dividend × `1.0` | dividend × `1.000000` (see below) | dividend × `1.0` | dividend × `1.0` |
 | `ROUND` half away from zero | spec equivalent (`SIGN`/`FLOOR`) | spec equivalent | native | native |
 | `GREATEST`/`LEAST` NULL if any argument is NULL | `CASE` | `CASE` | `CASE` | `CASE` |
-| `DAYOFWEEK` is ISO (Mon 1 .. Sun 7) | `EXTRACT(ISODOW)` | shifted `DAYOFWEEK()` | `EXTRACT(ISODOW)` | `EXTRACT(ISODOW)` |
+| `DAYOFWEEK` is ISO (Mon 1 .. Sun 7): `DAYOFWEEK(d)`, `EXTRACT`, `DATE_PART` | `EXTRACT(ISODOW)` | shifted `DAYOFWEEK()` | `EXTRACT(ISODOW)` | `EXTRACT(ISODOW)` |
+| `DATE_TRUNC(part, d)`, weeks start on Monday | `DATE_TRUNC` | `DATE_FORMAT` (ISO `%x%v` weeks; quarter from the year's start) | `DATE_TRUNC` | `DATE_TRUNC` (`ISO_WEEK`) |
 | `DATEDIFF` counts boundaries crossed | calendar parts / Julian day | same | same | same |
 | ASC NULLS LAST, DESC NULLS FIRST by default (see below) | native | `IS NULL` sort key | explicit `NULLS FIRST` | explicit clause |
+
+MySQL gives a DECIMAL quotient only `div_precision_increment` (default 4) more decimal places than
+the dividend, so its dividend gets six places (Calcite pushes `CAST(x AS DECIMAL(p, 6)) / y`) and
+`1 / 3` is `0.3333333333` rather than `0.33333`. `DATE_TRUNC` takes the parts `year`, `quarter`,
+`month`, `week`, `day`, `hour`, `minute` and `second` as a string literal; any other part is
+rejected. It is rewritten to Calcite's `FLOOR(d TO unit)`, which each pushdown dialect prints as
+the warehouse's truncation.
 
 Which expressions are portable, and how far the semantics reach, depends on the document
 `version` (this builds on the name resolution in "How field and metric names are resolved"):
@@ -474,8 +482,8 @@ document to `0.3.0.dev0` for the full semantics.
 
 **Known gaps.**
 
-- Unknown engines (`OTHER`): `DAYOFWEEK` is rejected with an error, because the ISO mapping is
-  engine-specific; NULL placement is whatever Calcite's auto-detected dialect assumes. The
+- Unknown engines (`OTHER`): `DAYOFWEEK` and `DATE_TRUNC('week', ...)` are rejected with an
+  error, because the ISO mapping and the first day of the week are engine-specific; NULL placement is whatever Calcite's auto-detected dialect assumes. The
   38-digit DECIMAL limit assumes the warehouse accepts `DECIMAL(38, s)` (engines capped lower,
   such as DB2 at 31 digits, reject the cast); a dialect class that cannot be rebuilt fails the
   connection rather than pushing down 19-digit casts. A rebuilt dialect that ignores the type

@@ -8,10 +8,12 @@ import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.sql.DatabaseMetaData;
 import org.apache.calcite.config.NullCollation;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
+import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialectFactory;
 import org.apache.calcite.sql.SqlDialectFactoryImpl;
 import org.apache.calcite.sql.SqlDialects;
+import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.H2SqlDialect;
 import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
 
@@ -58,10 +60,16 @@ public final class OssieSqlDialects {
             .withNullCollation(NullCollation.LAST)
             .withDataTypeSystem(POSTGRES_TYPES));
 
-    /** H2 with its default DEFAULT_NULL_ORDERING=LOW. */
-    public static final SqlDialect H2 = new H2SqlDialect(H2SqlDialect.DEFAULT_CONTEXT
-            .withNullCollation(NullCollation.LOW)
-            .withDataTypeSystem(OssieTypeSystem.INSTANCE));
+    /** H2 with its default DEFAULT_NULL_ORDERING=LOW; {@code FLOOR(d TO unit)} as H2's DATE_TRUNC. */
+    public static final SqlDialect H2 =
+            new H2SqlDialect(H2SqlDialect.DEFAULT_CONTEXT
+                    .withNullCollation(NullCollation.LOW)
+                    .withDataTypeSystem(OssieTypeSystem.INSTANCE)) {
+                @Override
+                public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                    if (!H2DateTrunc.unparse(writer, call)) super.unparseCall(writer, call, leftPrec, rightPrec);
+                }
+            };
 
     private OssieSqlDialects() {}
 

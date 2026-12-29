@@ -24,7 +24,9 @@ import org.apache.calcite.sql.SqlNode;
  *       integer division into DECIMAL division, keeps DECIMAL division in DECIMAL and leaves DOUBLE
  *       as DOUBLE. The quotient's scale is whatever the warehouse's DECIMAL division gives (and,
  *       for values Calcite computes itself, Calcite's DECIMAL rules), so it is not exact for
- *       non-terminating quotients such as {@code 1 / 3}. An {@code OssieEngine} connection allows
+ *       non-terminating quotients such as {@code 1 / 3}. On MySQL, whose DECIMAL quotient has only
+ *       {@code div_precision_increment} (default 4) more places than the dividend, the factor is
+ *       {@code 1.000000}, so quotients keep at least ten places. An {@code OssieEngine} connection allows
  *       38-digit DECIMALs ({@code OssieTypeSystem}) so the widened dividend of a BIGINT or wide
  *       DECIMAL does not overflow.
  *   <li>{@code ROUND(x[, d])} breaks ties half away from zero. On Postgres (whose
@@ -34,11 +36,16 @@ import org.apache.calcite.sql.SqlNode;
  *       END) / f}. DuckDB and H2 already round half away from zero and keep {@code ROUND}.
  *   <li>{@code GREATEST}/{@code LEAST} return NULL if any argument is NULL (SQL:2023 T054), as a
  *       {@code CASE} on every engine.
- *   <li>{@code EXTRACT(DAYOFWEEK FROM d)} and {@code DATE_PART('dayofweek', d)} are the ISO day
+ *   <li>{@code DAYOFWEEK(d)}, {@code EXTRACT(DAYOFWEEK FROM d)} and {@code DATE_PART('dayofweek', d)} are the ISO day
  *       number (Monday 1 .. Sunday 7): {@code EXTRACT(ISODOW ...)}, or on MySQL a shift of its
  *       Sunday-first {@code DAYOFWEEK}. On {@link TargetEngine#OTHER} it is rejected, because no
  *       form is portable across unknown engines. Other {@code DATE_PART} parts become
  *       {@code EXTRACT}.
+ *   <li>{@code DATE_TRUNC(part, d)} becomes Calcite's {@code FLOOR(d TO unit)}, which each pushdown
+ *       dialect prints as the warehouse's truncation, with weeks starting on Monday; MySQL's
+ *       quarter is built from the year's start, and {@code week} is rejected on {@link
+ *       TargetEngine#OTHER}. Parts other than year, quarter, month, week, day, hour, minute and
+ *       second are rejected.
  *   <li>{@code DATEDIFF(part, start, end)} counts {@code part} boundaries crossed, computed from
  *       calendar components (years, quarters, months) or a Julian day number (weeks, days and
  *       smaller parts), so no engine-specific date difference function is needed.
