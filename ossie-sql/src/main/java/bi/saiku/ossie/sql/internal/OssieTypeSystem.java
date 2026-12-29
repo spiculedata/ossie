@@ -5,9 +5,12 @@
 package bi.saiku.ossie.sql.internal;
 
 import org.apache.calcite.rel.type.DelegatingTypeSystem;
+import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
 import org.apache.calcite.rel.type.RelDataTypeSystemImpl;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 
 /**
  * Calcite type system of an {@code OssieEngine} connection: Calcite's defaults, except that DECIMAL
@@ -30,7 +33,26 @@ public final class OssieTypeSystem extends RelDataTypeSystemImpl {
     /** Largest DECIMAL precision. */
     static final int MAX_DECIMAL_PRECISION = 38;
 
+    /** Fewest decimal places of the mean of an exact numeric ({@link #deriveAvgAggType}). */
+    static final int MIN_AVG_SCALE = 6;
+
     private OssieTypeSystem() {}
+
+    /**
+     * {@code AVG} of an exact numeric (integer or DECIMAL) argument is a DECIMAL with the widest
+     * precision and at least {@value #MIN_AVG_SCALE} decimal places, so the mean keeps its
+     * fractional part: {@code AVG} of the integers 1, 2 and 5 is {@code 2.666667}, not {@code 2}.
+     * Calcite's default is the argument type, which truncates the warehouse's mean. The rule is SQL
+     * Server's ({@code DECIMAL(38, max(s, 6))}); the SQL standard leaves the scale to the
+     * implementation. Approximate (REAL, FLOAT, DOUBLE) and other arguments keep Calcite's default.
+     */
+    @Override
+    public RelDataType deriveAvgAggType(RelDataTypeFactory typeFactory, RelDataType argumentType) {
+        if (!SqlTypeUtil.isExactNumeric(argumentType)) return super.deriveAvgAggType(typeFactory, argumentType);
+        int scale = Math.max(argumentType.getScale(), MIN_AVG_SCALE);
+        RelDataType mean = typeFactory.createSqlType(SqlTypeName.DECIMAL, getMaxPrecision(SqlTypeName.DECIMAL), scale);
+        return typeFactory.createTypeWithNullability(mean, argumentType.isNullable());
+    }
 
     /** {@code base} with DECIMAL precision raised to at least 38 digits; everything else as base. */
     static RelDataTypeSystem wideDecimals(RelDataTypeSystem base) {
