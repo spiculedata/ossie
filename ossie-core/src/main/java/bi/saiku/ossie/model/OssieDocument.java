@@ -13,29 +13,46 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Top-level Ossie document — one or more semantic models plus the spec version they conform to.
+ * Top-level Ossie document: the spec version plus its semantic model(s).
  *
- * <p>The {@code osi-schema.json} at {@code apache/ossie} requires {@code version} and {@code
- * semantic_model} at the root. We pin the version to the current Ossie draft; consumers can pick
- * up the value from the emitted YAML to route to the right parser.
+ * <p>The in-memory shape is the same whatever was read. A {@code 0.3.0.dev0} document holds
+ * exactly one model at its root; it is exposed as the single entry of {@link #getSemanticModel()}
+ * (and as {@link #getModel()}). Legacy documents ({@code 0.1.0}, {@code 0.1.1}, {@code
+ * 0.2.0.dev0}) may hold several models and the embedded ontology blocks. {@link
+ * bi.saiku.ossie.OssieYamlWriter} writes the shape that matches {@link #getVersion()}, so a
+ * document read and written again keeps its shape.
+ *
+ * <p>Whatever the reader changed while mapping a legacy shape is listed in {@link
+ * #getReadWarnings()}.
  */
 @JsonInclude(JsonInclude.Include.NON_EMPTY)
 @JsonPropertyOrder({"version", "ontology", "semantic_model"})
 public class OssieDocument {
     /**
-     * Ossie spec version this document conforms to. Bump when the exporter starts emitting
-     * against a newer spec — the value here MUST match one the consumer knows about, so the
-     * exporter's constant is deliberately conservative.
+     * Version a newly constructed document declares, and so the shape {@link
+     * bi.saiku.ossie.OssieYamlWriter} writes for it by default. Still the legacy {@code 0.2.0.dev0}
+     * so existing producers keep emitting what their consumers read; set {@link
+     * bi.saiku.ossie.OssieVersions#CURRENT} on a document to write the {@code 0.3.0.dev0} shape.
+     *
+     * @deprecated upstream abandoned {@code 0.2.0.dev0}; see {@link bi.saiku.ossie.OssieVersions}.
+     *     The default will move to {@code 0.3.0.dev0} in a later minor release.
      */
+    @Deprecated
     public static final String OSSIE_SPEC_VERSION = "0.2.0.dev0";
+
+    /** Changes the reader made, or data it could not map, while reading this document. */
+    @JsonIgnore
+    private List<bi.saiku.ossie.OssieWarning> readWarnings = new ArrayList<>();
+
+    private Boolean readInLegacyShape;
 
     private String version = OSSIE_SPEC_VERSION;
 
     /**
-     * Ossie's core schema declares {@code semantic_model} as required, so we override the
-     * class-level {@code NON_EMPTY} — even a converter run that skipped every cube (e.g. a
-     * Mondrian schema containing only MG-shape or virtual cubes we don't yet recognise) must
-     * emit {@code semantic_model: []} rather than dropping the field.
+     * The legacy schema declares {@code semantic_model} as required, so we override the
+     * class-level {@code NON_EMPTY} — even a converter run that skipped every cube must emit
+     * {@code semantic_model: []} in a legacy document rather than dropping the field. (For a
+     * {@code 0.3.0.dev0} write the writer unwraps the single model to the root.)
      */
     @JsonProperty("semantic_model")
     @JsonInclude(JsonInclude.Include.ALWAYS)
@@ -79,6 +96,55 @@ public class OssieDocument {
 
     public void setSemanticModel(List<SemanticModel> v) {
         this.semanticModel = v == null ? new ArrayList<>() : v;
+    }
+
+    /**
+     * The document's single model: the root model of a {@code 0.3.0.dev0} document, or the only
+     * entry of a legacy {@code semantic_model} array. Null when there is none.
+     *
+     * @throws IllegalStateException when a legacy document holds more than one model
+     */
+    @JsonIgnore
+    public SemanticModel getModel() {
+        if (semanticModel.isEmpty()) return null;
+        if (semanticModel.size() > 1) {
+            throw new IllegalStateException("document holds " + semanticModel.size()
+                    + " semantic models; use getSemanticModel() or split it into one document per model");
+        }
+        return semanticModel.get(0);
+    }
+
+    /** Replace the document's models with {@code model}. */
+    @JsonIgnore
+    public void setModel(SemanticModel model) {
+        this.semanticModel = new ArrayList<>();
+        if (model != null) this.semanticModel.add(model);
+    }
+
+    /**
+     * The shape the document was read in: true for the legacy {@code semantic_model} wrapper,
+     * false for a single model at the root, null when it was built in code. The writer uses it
+     * only for a version this library does not list, so such a document keeps its shape.
+     */
+    @JsonIgnore
+    public Boolean getReadInLegacyShape() {
+        return readInLegacyShape;
+    }
+
+    @JsonIgnore
+    public void setReadInLegacyShape(Boolean v) {
+        this.readInLegacyShape = v;
+    }
+
+    /** What the reader changed, dropped or could not map while reading this document. */
+    @JsonIgnore
+    public List<bi.saiku.ossie.OssieWarning> getReadWarnings() {
+        return readWarnings;
+    }
+
+    @JsonIgnore
+    public void setReadWarnings(List<bi.saiku.ossie.OssieWarning> v) {
+        this.readWarnings = v == null ? new ArrayList<>() : v;
     }
 
     public List<OntologyMapping> getOntologyMappings() {
