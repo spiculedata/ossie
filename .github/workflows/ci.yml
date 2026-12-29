@@ -27,3 +27,60 @@ jobs:
           cache: maven
       - name: Build + verify (spotless-check + tests)
         run: mvn -B verify
+
+  live-databases:
+    # Filter round-trip tests against real MySQL and PostgreSQL servers. These tests are skipped in
+    # the default build, which needs no server.
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ossie
+          MYSQL_DATABASE: ossie
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -possie"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ossie
+          POSTGRES_DB: ossie
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      OSSIE_TEST_MYSQL_URL: jdbc:mysql://127.0.0.1:3306/ossie?allowPublicKeyRetrieval=true&useSSL=false
+      OSSIE_TEST_MYSQL_USER: root
+      OSSIE_TEST_MYSQL_PASSWORD: ossie
+      OSSIE_TEST_POSTGRES_URL: jdbc:postgresql://127.0.0.1:5432/ossie
+      OSSIE_TEST_POSTGRES_USER: postgres
+      OSSIE_TEST_POSTGRES_PASSWORD: ossie
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Filter round-trip tests on MySQL and PostgreSQL
+        run: >-
+          mvn -B -pl ossie-sql -am test
+          -Dtest='MySqlFilterRoundTripTest,PostgresFilterRoundTripTest'
+          -Dsurefire.failIfNoSpecifiedTests=false
+      - name: Check the live tests ran
+        run: |
+          for t in MySqlFilterRoundTripTest PostgresFilterRoundTripTest; do
+            report=ossie-sql/target/surefire-reports/bi.saiku.ossie.sql.filters.$t.txt
+            grep -a 'Tests run:' "$report"
+            grep -aq 'Tests run: [1-9]' "$report" || { echo "$t did not run"; exit 1; }
+          done

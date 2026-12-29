@@ -1,0 +1,103 @@
+/*
+ *   Copyright 2026 Spicule Ltd
+ *   Apache License, Version 2.0.
+ */
+package bi.saiku.ossie.sql.internal;
+
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.Locale;
+import org.apache.calcite.sql.SqlDialect;
+import org.apache.calcite.sql.SqlDialects;
+import org.apache.calcite.sql.dialect.MysqlSqlDialect;
+import org.checkerframework.checker.nullness.qual.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Calcite's MySQL dialect with string literals written the way MySQL reads them.
+ *
+ * <p>Calcite's dialect only doubles single quotes. Unless the server runs with the {@code
+ * NO_BACKSLASH_ESCAPES} sql_mode, MySQL and MariaDB also read a backslash inside a string literal
+ * as an escape character, so a value containing a backslash would reach the warehouse changed.
+ * This dialect therefore also writes a backslash as {@code \\} and U+0000 as {@code \0}.
+ *
+ * <p>The sql_mode is read once, when Calcite builds the dialect for a schema ({@link
+ * #create(DatabaseMetaData)}). When it includes {@code NO_BACKSLASH_ESCAPES}, only quotes are
+ * doubled. When it cannot be read, backslash escaping (MySQL's default) is assumed. Connections are
+ * expected to share the server's sql_mode; a session that changes it afterwards is not detected.
+ */
+public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
+
+    private static final Logger log = LoggerFactory.getLogger(OssieMysqlSqlDialect.class);
+
+    private static final String NO_BACKSLASH_ESCAPES = "NO_BACKSLASH_ESCAPES";
+
+    private final boolean backslashEscapes;
+
+    private OssieMysqlSqlDialect(SqlDialect.Context context, boolean backslashEscapes) {
+        super(context);
+        this.backslashEscapes = backslashEscapes;
+    }
+
+    /** The dialect for a MySQL or MariaDB server, reading its sql_mode through {@code metaData}. */
+    public static OssieMysqlSqlDialect create(DatabaseMetaData metaData) {
+        return create(metaData, backslashEscapes(metaData));
+    }
+
+    /**
+     * The dialect for a MySQL or MariaDB server.
+     *
+     * @param backslashEscapes whether the server reads backslashes in string literals as escapes
+     *     (true unless its sql_mode includes {@code NO_BACKSLASH_ESCAPES})
+     */
+    static OssieMysqlSqlDialect create(DatabaseMetaData metaData, boolean backslashEscapes) {
+        SqlDialect.Context context =
+                SqlDialects.createContext(metaData).withDataTypeSystem(MysqlSqlDialect.MYSQL_TYPE_SYSTEM);
+        return new OssieMysqlSqlDialect(context, backslashEscapes);
+    }
+
+    /** Whether a server with this sql_mode reads backslashes in string literals as escapes. */
+    static boolean backslashEscapes(String sqlMode) {
+        return sqlMode == null || !sqlMode.toUpperCase(Locale.ROOT).contains(NO_BACKSLASH_ESCAPES);
+    }
+
+    private static boolean backslashEscapes(DatabaseMetaData metaData) {
+        try {
+            Connection connection = metaData.getConnection();
+            if (connection == null) return true;
+            try (Statement st = connection.createStatement();
+                    ResultSet rs = st.executeQuery("SELECT @@SESSION.sql_mode")) {
+                return !rs.next() || backslashEscapes(rs.getString(1));
+            }
+        } catch (SQLException e) {
+            log.warn(
+                    "Could not read the MySQL sql_mode ({}); assuming backslashes in string literals are escapes",
+                    e.getMessage());
+            return true;
+        }
+    }
+
+    @Override
+    public void quoteStringLiteral(StringBuilder buf, @Nullable String charsetName, String val) {
+        if (charsetName != null) buf.append('_').append(charsetName);
+        buf.append('\'');
+        for (int i = 0; i < val.length(); i++) appendEscaped(buf, val.charAt(i));
+        buf.append('\'');
+    }
+
+    private void appendEscaped(StringBuilder buf, char c) {
+        if (c == '\'') {
+            buf.append("''");
+        } else if (backslashEscapes && c == '\\') {
+            buf.append("\\\\");
+        } else if (backslashEscapes && c == '\u0000') {
+            buf.append("\\0");
+        } else {
+            buf.append(c);
+        }
+    }
+}

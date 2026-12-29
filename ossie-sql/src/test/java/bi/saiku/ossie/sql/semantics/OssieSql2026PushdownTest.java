@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import bi.saiku.ossie.sql.OssieSql2026Rewriter;
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import bi.saiku.ossie.sql.internal.OssieMysqlSqlDialect;
 import bi.saiku.ossie.sql.internal.OssieSqlDialects;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialectFactoryImpl;
@@ -229,7 +230,10 @@ class OssieSql2026PushdownTest {
                 OssieSqlDialects.forJdbcUrl("jdbc:duckdb:/x", "0.2.0.dev0").create(null));
         assertSame(SqlDialectFactoryImpl.INSTANCE, OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", "0.2.0.dev0"));
         assertSame(SqlDialectFactoryImpl.INSTANCE, OssieSqlDialects.forJdbcUrl("jdbc:postgresql://h/db", "0.2.0.dev0"));
-        assertSame(SqlDialectFactoryImpl.INSTANCE, OssieSqlDialects.forJdbcUrl("jdbc:mysql://h/db", "0.3.0.dev0"));
+        assertTrue(
+                OssieSqlDialects.forJdbcUrl("jdbc:mysql://h/db", "0.3.0.dev0")
+                                .create(PostgresMetaData.forProduct("MySQL"))
+                        instanceof OssieMysqlSqlDialect);
         assertTrue(
                 OssieSqlDialects.forJdbcUrl("jdbc:postgresql://h/db", "0.3.0.dev0")
                                 .create(PostgresMetaData.create())

@@ -32,6 +32,10 @@ import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
  *   <li>Postgres and MySQL: Calcite's stock dialects already describe them correctly.
  * </ul>
  *
+ * <p>MySQL and MariaDB ({@code jdbc:mysql:}, {@code jdbc:mariadb:}) use {@link
+ * OssieMysqlSqlDialect} for documents of every version: Calcite's MySQL dialect with string
+ * literals escaped the way MySQL reads them (backslashes included), with MySQL's type system.
+ *
  * <p>The dialects built here also allow 38-digit DECIMAL casts ({@link OssieTypeSystem}): Calcite
  * caps every DECIMAL cast it unparses at the dialect's limit, 19 digits by default, so the widened
  * dividend of an OSSIE_SQL_2026 true division of a BIGINT would otherwise overflow on the
@@ -42,10 +46,11 @@ import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
  * 38-digit DECIMALs ({@link #widened}), so the casts of a rewritten {@code ROUND(a / b, 2)} or
  * {@code bigint / b} are not capped at 19 digits and overflow on the warehouse.
  *
- * <p>These dialects are used for {@code 0.3.0.dev0} documents only ({@link
+ * <p>The other dialects are used for {@code 0.3.0.dev0} documents only ({@link
  * PortableExpressions#usesOssieSemantics}), where every expression is OSSIE_SQL_2026. A legacy
  * document of any version keeps the dialects it had before (Calcite's Postgres dialect for DuckDB,
- * Calcite's auto-detection otherwise) and its SQL pushes down unchanged.
+ * Calcite's auto-detection otherwise) and its SQL pushes down unchanged, MySQL's string literals
+ * apart.
  */
 public final class OssieSqlDialects {
 
@@ -72,15 +77,17 @@ public final class OssieSqlDialects {
     public static SqlDialectFactory forJdbcUrl(String jdbcUrl, String documentVersion) {
         TargetEngine engine = TargetEngine.fromJdbcUrl(jdbcUrl);
         if (!PortableExpressions.usesOssieSemantics(documentVersion)) {
-            return engine == TargetEngine.DUCKDB
-                    ? metaData -> PostgresqlSqlDialect.DEFAULT
-                    : SqlDialectFactoryImpl.INSTANCE;
+            return switch (engine) {
+                case DUCKDB -> metaData -> PostgresqlSqlDialect.DEFAULT;
+                case MYSQL -> OssieMysqlSqlDialect::create;
+                default -> SqlDialectFactoryImpl.INSTANCE;
+            };
         }
         return switch (engine) {
             case DUCKDB -> metaData -> DUCKDB;
             case H2 -> metaData -> H2;
             case POSTGRES -> OssieSqlDialects::postgres;
-            case MYSQL -> SqlDialectFactoryImpl.INSTANCE;
+            case MYSQL -> OssieMysqlSqlDialect::create;
             case OTHER -> metaData -> widened(SqlDialectFactoryImpl.INSTANCE.create(metaData), metaData);
         };
     }

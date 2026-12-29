@@ -399,7 +399,12 @@ The engine picks one of two modes from the document's `version`:
   customer)` shape works verbatim)
 - Aggregation override at query time (`.values("net_revenue", "AVG")`)
 - Filters: EQ, NEQ, LT, LTE, GT, GTE, IN, BETWEEN, IS_NULL,
-  IS_NOT_NULL
+  IS_NOT_NULL. A filter value compares with the type of its field: on a
+  text field `'007'` matches only `'007'`, on numeric and date fields it
+  is converted to that type. `execute` passes values on text fields to the
+  warehouse as bind parameters (any character, quotes and backslashes
+  included, round-trips) and writes the others as literals of the field's
+  type; `compile` shows every value as a string literal.
 - Sorts by metric alias or by dimension
 - Row limits
 - Cross-dataset joins driven by the `relationships` block, injected
@@ -414,7 +419,10 @@ Anything with a JDBC driver + a Calcite dialect: Postgres, MySQL /
 MariaDB, Oracle, MSSQL, DuckDB, H2, HSQLDB, Snowflake, BigQuery,
 ClickHouse. Dialect resolution flows through Calcite's
 `SqlDialectFactoryImpl`; unknown warehouses fall back to the
-ANSI-SQL dialect with a warning.
+ANSI-SQL dialect with a warning. MySQL and MariaDB use Calcite's MySQL
+dialect with string literals escaped as MySQL reads them (backslashes
+included), for documents of every version; when the server's `sql_mode`
+includes `NO_BACKSLASH_ESCAPES`, only quotes are doubled.
 
 ---
 
@@ -459,7 +467,7 @@ raw `executeSql` included:
   pushdown dialect (`OssieSqlDialects`) describes the warehouse's real NULL ordering, so pushed-down
   sorts keep Calcite's (and Ossie's) default: `ASC NULLS LAST`, `DESC NULLS FIRST`.
 - *38-digit DECIMALs* (`OssieTypeSystem`), on the Calcite connection and in every pushdown dialect:
-  the Postgres, DuckDB and H2 dialects above, MySQL's stock dialect (65 digits), and for unknown
+  the Postgres, DuckDB and H2 dialects above, the MySQL dialect (65 digits), and for unknown
   engines (Snowflake, Redshift, SQL Server, Oracle…) Calcite's auto-detected dialect rebuilt with a
   38-digit DECIMAL limit, keeping its syntax. True division of a BIGINT or wide DECIMAL, and the
   expanded `ROUND(a / b, 2)`, therefore push down no `DECIMAL(19, …)` cast that would overflow.
