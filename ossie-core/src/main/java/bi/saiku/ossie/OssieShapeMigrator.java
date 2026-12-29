@@ -74,42 +74,69 @@ final class OssieShapeMigrator {
         ObjectNode in = (ObjectNode) input;
         String version = in.hasNonNull("version") ? in.get("version").asText() : null;
         boolean legacyShape = readsAsLegacy(version, in);
-        OssieShapeMigrator m = new OssieShapeMigrator(legacyShape, OssieVersions.V0_2_0_DEV0.equals(version));
+        String effective = version != null ? version : assumedVersion(legacyShape);
+        OssieShapeMigrator m = new OssieShapeMigrator(legacyShape, OssieVersions.V0_2_0_DEV0.equals(effective));
         ObjectNode tree = m.readRoot(in, version);
-        boolean flatRoot = !in.has(SEMANTIC_MODEL) && tree.path(SEMANTIC_MODEL).size() == 1;
+        boolean flatRoot =
+                !in.hasNonNull(SEMANTIC_MODEL) && tree.path(SEMANTIC_MODEL).size() == 1;
         return new Result(tree, List.copyOf(m.warnings), flatRoot);
     }
 
-    /** Root keys that only the legacy shape defines: a model wrapper and the embedded ontology blocks. */
-    private static final List<String> LEGACY_ROOT_KEYS = List.of(SEMANTIC_MODEL, ONTOLOGY_MAPPINGS, ONTOLOGY);
-
-    /** Root keys that describe the document rather than hold model content. */
-    private static final List<String> ROOT_METADATA_KEYS = List.of("name", "description");
+    /** Root keys that hold model content; the other model keys only describe a model. */
+    private static final List<String> MODEL_CONTENT_KEYS = List.of("datasets", "relationships", "metrics");
 
     /**
-     * A listed version decides the shape; for a missing version or one this library does not know
-     * (read with strict checking off) the document's own shape decides, so a {@code semantic_model}
-     * array or an embedded ontology block is read as legacy and it is written back the way it came.
+     * The version a document without one is read as: the default legacy version {@code 0.2.0.dev0}
+     * (what {@link bi.saiku.ossie.model.OssieDocument} declares by default) for the legacy shape,
+     * {@link OssieVersions#CURRENT} otherwise. The migrator and the document use the same one.
      */
-    static boolean readsAsLegacy(String version, ObjectNode in) {
-        if (version != null && OssieVersions.SUPPORTED.contains(version)) return OssieVersions.isLegacy(version);
-        return LEGACY_ROOT_KEYS.stream().anyMatch(in::has);
+    static String assumedVersion(boolean legacyShape) {
+        return legacyShape ? OssieVersions.V0_2_0_DEV0 : OssieVersions.CURRENT;
     }
 
     /**
-     * True when the root-level model properties are only {@code name} / {@code description} and the
-     * document holds its models elsewhere (a {@code semantic_model} wrapper or {@code
-     * ontology_mappings}). Those keys then describe the document, not another model: 0.1.0 ignored
-     * them, and reading them as an empty first model hides the real one from consumers.
+     * A listed version decides the shape. For a missing version or one this library does not know
+     * (read with strict checking off) the document's own content decides, in this order:
+     *
+     * <ol>
+     *   <li>a {@code semantic_model} wrapper: legacy (#11);
+     *   <li>root {@code datasets} / {@code relationships} / {@code metrics}: current;
+     *   <li>root {@code concepts} (an upstream ontology document): current;
+     *   <li>the {@code version} of a model embedded in {@code ontology_mappings}, when it lists one;
+     *   <li>an embedded {@code ontology} / {@code ontology_mappings} block: legacy;
+     *   <li>otherwise current.
+     * </ol>
+     *
+     * An empty or null legacy block next to a flat model never makes a current-shape document legacy.
      */
-    private static boolean isRootMetadataOnly(ObjectNode flat, ObjectNode in, ArrayNode models) {
-        boolean modelsElsewhere = !models.isEmpty() || in.has(ONTOLOGY_MAPPINGS);
-        if (!modelsElsewhere || flat.isEmpty()) return false;
-        Iterator<String> keys = flat.fieldNames();
-        while (keys.hasNext()) {
-            if (!ROOT_METADATA_KEYS.contains(keys.next())) return false;
+    static boolean readsAsLegacy(String version, ObjectNode in) {
+        if (version != null && OssieVersions.SUPPORTED.contains(version)) return OssieVersions.isLegacy(version);
+        if (in.hasNonNull(SEMANTIC_MODEL)) return true;
+        if (MODEL_CONTENT_KEYS.stream().anyMatch(in::has) || in.has("concepts")) return false;
+        String embedded = embeddedModelVersion(in);
+        if (embedded != null) return OssieVersions.isLegacy(embedded);
+        return in.hasNonNull(ONTOLOGY_MAPPINGS) || in.hasNonNull(ONTOLOGY);
+    }
+
+    /** The first {@code version} declared by a model inside {@code ontology_mappings}, or null. */
+    private static String embeddedModelVersion(ObjectNode in) {
+        for (JsonNode mapping : in.path(ONTOLOGY_MAPPINGS)) {
+            JsonNode version = mapping.path(SEMANTIC_MODEL).get("version");
+            if (version != null && !version.isNull()) return version.asText();
         }
-        return true;
+        return null;
+    }
+
+    /**
+     * True when the document holds its models elsewhere (a {@code semantic_model} wrapper or {@code
+     * ontology_mappings}) and the root has no model content (datasets, relationships, metrics). Root
+     * {@code name}, {@code description}, {@code ai_context} or extensions then describe the document,
+     * not another model: 0.1.0 ignored them, and reading them as an empty first model hides the real
+     * one from consumers.
+     */
+    private static boolean isRootWithoutModelContent(ObjectNode flat, ObjectNode in, ArrayNode models) {
+        boolean modelsElsewhere = !models.isEmpty() || in.hasNonNull(ONTOLOGY_MAPPINGS);
+        return modelsElsewhere && !flat.isEmpty() && MODEL_CONTENT_KEYS.stream().noneMatch(flat::has);
     }
 
     private ObjectNode readRoot(ObjectNode in, String version) {
@@ -151,7 +178,7 @@ final class OssieShapeMigrator {
                 CUSTOM_EXTENSIONS)) {
             if (in.has(key)) flat.set(key, in.get(key));
         }
-        if (isRootMetadataOnly(flat, in, models)) {
+        if (isRootWithoutModelContent(flat, in, models)) {
             // Left at the root, where the binder reports each one as an unknown property.
             flat.removeAll();
         }

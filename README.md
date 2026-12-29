@@ -174,15 +174,23 @@ for, and every payload it could not map is listed in
 `doc.getReadWarnings()`.
 
 A document without `version` (which the specification requires) is
-read in the shape it has. A `semantic_model` array or an embedded
-`ontology` / `ontology_mappings` block is read as legacy (`getVersion()`
-reports the default `0.2.0.dev0`). A flat root is read as `0.3.0.dev0`
-with a `VERSION_ASSUMED` warning, and `getVersion()` reports
-`0.3.0.dev0`, so the engine never evaluates a current-shape document
-with legacy semantics. Strict mode rejects both. Root-level `name` /
-`description` beside a `semantic_model` array or `ontology_mappings`
-describe the document, not another model: they are not read as a model
-(reported as `UNKNOWN_PROPERTY`), as in 0.1.0.
+read as the version its shape implies, reported by `getVersion()` and
+by a `VERSION_ASSUMED` warning. A `semantic_model` wrapper reads as
+`0.2.0.dev0` (the default legacy version, so its `OSSIE_SQL_2026`
+entries are promoted as in any `0.2.0.dev0` document). Root `datasets` /
+`relationships` / `metrics`, or root `concepts` (an upstream ontology
+document), read as `0.3.0.dev0`. Otherwise the `version` of a model
+inside `ontology_mappings` decides, and an `ontology` /
+`ontology_mappings` block with none reads as `0.2.0.dev0`. An empty or
+null legacy block never makes a flat document legacy, so the engine never
+evaluates a current-shape document with legacy semantics. Strict mode
+rejects every version-less document.
+
+Root `name`, `description`, `ai_context` or extensions beside a
+`semantic_model` array or `ontology_mappings`, with no root `datasets` /
+`relationships` / `metrics`, describe the document, not another model:
+they are not read as a model (reported as `UNKNOWN_PROPERTY`), as in
+0.1.0. They are not kept, so writing such a document back drops them.
 
 **Writing.** `OssieYamlWriter.writeAsString(doc)` writes the shape of
 the document's own `version`, so a document read and written again

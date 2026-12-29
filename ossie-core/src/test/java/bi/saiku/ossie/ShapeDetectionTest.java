@@ -139,8 +139,107 @@ class ShapeDetectionTest {
         OssieDocument doc = new OssieYamlReader().readString(yaml);
 
         assertEquals(Boolean.TRUE, doc.getReadInLegacyShape());
-        assertFalse(codes(doc).contains("VERSION_ASSUMED"));
+        assertEquals(OssieVersions.V0_2_0_DEV0, doc.getVersion());
+        assertTrue(codes(doc).contains("VERSION_ASSUMED"));
         assertFalse(codes(doc).contains("LEGACY_KEY"), "dialects is not a legacy key in a legacy document");
         assertEquals(1, doc.getEffectiveSemanticModels().size());
+    }
+
+    @Test
+    void aVersionlessFlatDocumentWithAnEmptyLegacyBlockIsStillCurrent() throws Exception {
+        for (String extra : List.of("ontology_mappings: []\n", "ontology: []\n", "semantic_model: ~\n")) {
+            OssieDocument doc = new OssieYamlReader().readString(FLAT_BODY + extra);
+
+            assertEquals(OssieVersions.CURRENT, doc.getVersion(), extra);
+            assertEquals(Boolean.FALSE, doc.getReadInLegacyShape(), extra);
+            assertTrue(codes(doc).contains("VERSION_ASSUMED"), extra);
+        }
+    }
+
+    /** Upstream's 0.3 ontology documents: root concepts, versioned models inside ontology_mappings. */
+    private static final String UPSTREAM_ONTOLOGY_DOC =
+            """
+            name: Flights
+            concepts:
+            - {name: Airport, type: Entity}
+            ontology_mappings:
+            - name: map
+              semantic_model:
+                version: 0.3.0.dev0
+                name: Flights semantic model
+                datasets:
+                - name: airport
+                  source: airport
+                  fields:
+                  - {name: code, expression: {sql: code}}
+            """;
+
+    @Test
+    void aVersionlessUpstreamOntologyDocumentIsNotLegacy() throws Exception {
+        for (String yaml : List.of(
+                UPSTREAM_ONTOLOGY_DOC,
+                UPSTREAM_ONTOLOGY_DOC.replace("concepts:\n- {name: Airport, type: Entity}\n", ""))) {
+            OssieDocument doc = new OssieYamlReader().readString(yaml);
+
+            assertEquals(Boolean.FALSE, doc.getReadInLegacyShape(), yaml);
+            assertEquals(OssieVersions.CURRENT, doc.getVersion(), yaml);
+            assertTrue(codes(doc).contains("VERSION_ASSUMED"), yaml);
+            assertEquals(
+                    "code",
+                    doc.getEffectiveSemanticModels()
+                            .get(0)
+                            .getDatasets()
+                            .get(0)
+                            .getFields()
+                            .get(0)
+                            .getExpression()
+                            .getSql());
+        }
+    }
+
+    @Test
+    void rootAiContextBesideALegacyWrapperDoesNotAddAModel() throws Exception {
+        String yaml =
+                """
+                version: 0.1.0
+                name: doc
+                description: d
+                ai_context: {instructions: hi}
+                custom_extensions: [{vendor_name: X, data: '{}'}]
+                semantic_model:
+                - name: m
+                  datasets:
+                  - {name: t, source: t}
+                """;
+        OssieDocument doc = new OssieYamlReader().readString(yaml);
+
+        assertEquals(1, doc.getSemanticModel().size());
+        assertEquals("m", doc.getModel().getName());
+        assertTrue(doc.getReadWarnings().stream()
+                .anyMatch(w -> w.code().equals("UNKNOWN_PROPERTY") && w.path().equals("/ai_context")));
+    }
+
+    @Test
+    void aVersionlessLegacyDocumentIsReadAsTheDefaultLegacyVersionWithAWarning() throws Exception {
+        String yaml =
+                """
+                semantic_model:
+                - name: m
+                  datasets:
+                  - {name: t, source: t}
+                  metrics:
+                  - name: a
+                    expression:
+                      dialects: [{dialect: OSSIE_SQL_2026, expression: SUM(t.x)}]
+                """;
+        OssieDocument doc = new OssieYamlReader().readString(yaml);
+
+        // One assumed version for the document and for how it is read.
+        assertEquals(OssieVersions.V0_2_0_DEV0, doc.getVersion());
+        assertEquals(Boolean.TRUE, doc.getReadInLegacyShape());
+        assertTrue(codes(doc).contains("VERSION_ASSUMED"));
+        assertTrue(doc.getReadWarnings().get(0).message().contains(OssieVersions.V0_2_0_DEV0));
+        assertEquals(
+                "SUM(t.x)", doc.getModel().getMetrics().get(0).getExpression().getSql());
     }
 }
