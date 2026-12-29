@@ -466,8 +466,12 @@ raw `executeSql` included:
 - *`AVG` keeps its fraction* (`OssieTypeSystem`): the mean of an integer or DECIMAL argument is a
   `DECIMAL(38, max(s, 6))`, so `AVG` of the integers 1, 2 and 5 is `2.666667`, not `2`. Calcite's
   default types the mean as its argument and casts the warehouse's result back to it. The added
-  places never take integer digits from the argument (`DECIMAL(38, 0)` keeps scale 0,
-  `DECIMAL(36, 0)` gets 2), because Calcite casts the sum to the mean's type before dividing.
+  places never take integer digits from the argument: for a `DECIMAL(p, s)` that Calcite types
+  with `p` digits (for example through a `CAST`), `DECIMAL(38, 0)` keeps scale 0 and
+  `DECIMAL(36, 0)` gets 2, because Calcite casts the sum to the mean's type before dividing.
+  Warehouse columns wider than 19 digits currently reach Calcite as `DECIMAL(19, s)`, a
+  pre-existing limit of the JDBC schema's column metadata, so a mean of such a column has 32
+  integer digits (19 before this change).
   `AVG` of a floating-point argument stays floating-point. `STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`
   and `VAR_SAMP`, which Calcite computes from the same mean, keep their fractions too
   (`STDDEV_POP` of 1, 2, 2, 2 is `0.433013`). DuckDB divides the DECIMAL sum by the count in
