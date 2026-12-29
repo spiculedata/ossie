@@ -6,7 +6,6 @@ package bi.saiku.ossie.sql.internal;
 
 import org.apache.calcite.rel.type.DelegatingTypeSystem;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
-import org.apache.calcite.rel.type.RelDataTypeSystemImpl;
 import org.apache.calcite.sql.type.SqlTypeName;
 
 /**
@@ -21,40 +20,57 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * query on the connection; it only ever widens a DECIMAL type that Calcite derives. A pushdown
  * dialect caps the DECIMAL casts it emits at its own type system's limit, so {@link
  * OssieSqlDialects} gives the dialects it builds the same limit ({@link #wideDecimals}).
+ *
+ * <p>Works on Calcite 1.41 and 1.42. Calcite 1.42 made {@code
+ * RelDataTypeSystemImpl.getMaxNumericPrecision()} final (it now returns {@code
+ * getMaxPrecision(DECIMAL)}), so this class wraps a type system instead of extending {@code
+ * RelDataTypeSystemImpl}. Both 1.41 and 1.42 still read {@code getMaxNumericPrecision()} when they
+ * derive DECIMAL types (the {@code deriveDecimal*Type} defaults, {@code SqlTypeFactoryImpl}'s
+ * least-restrictive type, {@code SqlTypeUtil.getMaxPrecisionScaleDecimal}), and on both {@link
+ * DelegatingTypeSystem} forwards it to the wrapped type system, which answers 19. So it is redefined
+ * here as {@code getMaxPrecision(DECIMAL)}: the 1.42 definition, not final in {@code
+ * DelegatingTypeSystem} on either version. Keep this override even once 1.41 is no longer supported.
  */
-public final class OssieTypeSystem extends RelDataTypeSystemImpl {
+public final class OssieTypeSystem extends DelegatingTypeSystem {
 
     /** Instance named by the {@code typeSystem} connection property ({@code <class>#INSTANCE}). */
-    public static final RelDataTypeSystem INSTANCE = new OssieTypeSystem();
+    public static final RelDataTypeSystem INSTANCE = new OssieTypeSystem(RelDataTypeSystem.DEFAULT, true);
 
     /** Largest DECIMAL precision. */
     static final int MAX_DECIMAL_PRECISION = 38;
 
-    private OssieTypeSystem() {}
+    /** Whether a DECIMAL without a precision gets the widened maximum (as Calcite's default does). */
+    private final boolean wideDefaultPrecision;
 
-    /** {@code base} with DECIMAL precision raised to at least 38 digits; everything else as base. */
+    private OssieTypeSystem(RelDataTypeSystem base, boolean wideDefaultPrecision) {
+        super(base);
+        this.wideDefaultPrecision = wideDefaultPrecision;
+    }
+
+    /**
+     * {@code base} with DECIMAL precision raised to at least 38 digits; everything else, including
+     * the default precision of a DECIMAL, as base.
+     */
     static RelDataTypeSystem wideDecimals(RelDataTypeSystem base) {
-        return new DelegatingTypeSystem(base) {
-            @Override
-            public int getMaxPrecision(SqlTypeName typeName) {
-                int max = base.getMaxPrecision(typeName);
-                return typeName == SqlTypeName.DECIMAL ? Math.max(MAX_DECIMAL_PRECISION, max) : max;
-            }
-
-            @Override
-            public int getMaxNumericPrecision() {
-                return Math.max(MAX_DECIMAL_PRECISION, base.getMaxNumericPrecision());
-            }
-        };
+        return new OssieTypeSystem(base, false);
     }
 
     @Override
     public int getMaxPrecision(SqlTypeName typeName) {
-        return typeName == SqlTypeName.DECIMAL ? MAX_DECIMAL_PRECISION : super.getMaxPrecision(typeName);
+        int max = super.getMaxPrecision(typeName);
+        return typeName == SqlTypeName.DECIMAL ? Math.max(MAX_DECIMAL_PRECISION, max) : max;
     }
 
     @Override
+    public int getDefaultPrecision(SqlTypeName typeName) {
+        return wideDefaultPrecision && typeName == SqlTypeName.DECIMAL
+                ? getMaxPrecision(SqlTypeName.DECIMAL)
+                : super.getDefaultPrecision(typeName);
+    }
+
+    @SuppressWarnings("deprecation") // read by Calcite 1.41 and 1.42 DECIMAL type derivation
+    @Override
     public int getMaxNumericPrecision() {
-        return MAX_DECIMAL_PRECISION;
+        return getMaxPrecision(SqlTypeName.DECIMAL);
     }
 }

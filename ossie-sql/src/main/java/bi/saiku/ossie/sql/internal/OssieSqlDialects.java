@@ -14,6 +14,7 @@ import org.apache.calcite.sql.SqlDialectFactoryImpl;
 import org.apache.calcite.sql.SqlDialects;
 import org.apache.calcite.sql.dialect.H2SqlDialect;
 import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
+import org.apache.calcite.sql.type.SqlTypeName;
 
 /**
  * Pushdown dialects that tell Calcite each warehouse's real native NULL ordering, so that Calcite
@@ -94,7 +95,7 @@ public final class OssieSqlDialects {
      */
     static SqlDialect widened(SqlDialect dialect, DatabaseMetaData metaData) {
         RelDataTypeSystem types = dialect.getTypeSystem();
-        if (types.getMaxNumericPrecision() >= OssieTypeSystem.MAX_DECIMAL_PRECISION) return dialect;
+        if (types.getMaxPrecision(SqlTypeName.DECIMAL) >= OssieTypeSystem.MAX_DECIMAL_PRECISION) return dialect;
         SqlDialect.Context context = SqlDialects.createContext(metaData)
                 .withNullCollation(dialect.getNullCollation())
                 .withDataTypeSystem(OssieTypeSystem.wideDecimals(types));

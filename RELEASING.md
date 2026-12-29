@@ -1,71 +1,84 @@
-# Releasing ossie-core
+# Releasing ossie
 
-## Snapshots (main branch)
+The repository is a Maven multi-module build. One version, set in three poms, covers all of it:
 
-Every push to `main` triggers `.github/workflows/publish-snapshot.yml`
-which publishes `bi.saiku.ossie:ossie-core:<version>-SNAPSHOT` to
-[GitHub Packages under this repo](https://github.com/spiculedata/ossie/packages).
+| Artifact | What it is |
+|---|---|
+| `bi.saiku.ossie:ossie-parent` | Parent pom (`pom.xml`): dependency versions, plugins, `release` profile |
+| `bi.saiku.ossie:ossie-core` | Document model, YAML/JSON reader and writer, migrator (Jackson only) |
+| `bi.saiku.ossie:ossie-sql` | Calcite adapter and query engine (depends on `ossie-core`) |
 
-Consumers need a `<server id="github-ossie">` entry in their
-`~/.m2/settings.xml` with a GitHub PAT (scope `read:packages`) to
-resolve snapshots. See `github-*` entries in
-[spiculedata/saiku's root pom](https://github.com/spiculedata/saiku/blob/development/pom.xml)
-for the pattern.
+Build requirements: JDK 21 (`maven.compiler.release` 21) and Maven. `mvn verify` runs the tests and
+`spotless:check`; run `mvn spotless:apply` to fix formatting.
 
-## Releases (Maven Central)
+## Calcite compatibility
 
-Release publication runs through
-`.github/workflows/release.yml` on GitHub Release published. The
-workflow uses `-P release` (in `pom.xml`) which:
+`ossie-sql` builds against the Calcite and Avatica versions in the parent pom
+(`calcite.version` 1.42.0, `avatica.version` 1.28.0). CI also runs the whole suite against
+Calcite 1.41.0 / Avatica 1.27.0, so applications that pin either version are covered. To check
+another version locally:
 
-- Signs artifacts with GPG (needs `GPG_PRIVATE_KEY` +
-  `GPG_PASSPHRASE` secrets)
-- Deploys via the Sonatype Central Publishing plugin to
-  [central.sonatype.com](https://central.sonatype.com/)
-  (`central` server id, `CENTRAL_USERNAME` + `CENTRAL_TOKEN` secrets)
+    mvn -B verify -Dcalcite.version=1.41.0 -Davatica.version=1.27.0
 
-### One-time Sonatype setup
+When raising the Calcite version, keep the CI job for the previous release
+(`.github/workflows/ci.yml`, job `previous-calcite`) pointing at the version consumers still use.
 
-Before the first release will succeed, the `bi.saiku.ossie` groupId
-must be verified on Central Portal:
+## Workflows
 
-1. Log in to https://central.sonatype.com/ with the org account
-2. Namespace → add `bi.saiku.ossie`
-3. Verify DNS ownership of `saiku.bi` by adding a TXT record on
-   `saiku.bi.` matching the value Central shows (typical value:
-   the Central verification key)
-4. After DNS propagation (usually < 5 min), click Verify. Central
-   marks the namespace ready.
+| Workflow | Trigger | What it does |
+|---|---|---|
+| `.github/workflows/ci.yml` | push to `main`, pull requests to `main` | `mvn -B verify` on Ubuntu and macOS (pom's Calcite), plus `mvn -B verify` on Ubuntu with Calcite 1.41.0 |
+| `.github/workflows/publish-snapshot.yml` | push to `main`, manual | `mvn -B -DskipTests deploy` of all modules to GitHub Packages |
+| `.github/workflows/release.yml` | GitHub Release published, manual | `mvn -B -P release deploy`: tests, GPG signing, upload to Maven Central |
 
-### One-time secrets
+## GitHub Packages (snapshots, and releases so far)
 
-Add to the repo's Actions secrets (Settings → Secrets → Actions):
+Every push to `main` deploys the version currently in the poms to
+[GitHub Packages for this repository](https://github.com/spiculedata/ossie/packages)
+(`distributionManagement` server id `github`, authenticated with the workflow's `GITHUB_TOKEN`).
+On `main` that is normally `<next>-SNAPSHOT`. A push whose poms carry a release version deploys
+that release instead; this is how `0.1.0` was published (`ossie-parent`, `ossie-core` and
+`ossie-sql`).
 
-- `CENTRAL_USERNAME` — user token username from
-  central.sonatype.com → Setup → Generate User Token
-- `CENTRAL_TOKEN` — the paired token password
-- `GPG_PRIVATE_KEY` — the `-----BEGIN PGP PRIVATE KEY BLOCK-----`
-  export of the release-signing key. Generate with `gpg --gen-key`
-  then export via `gpg --export-secret-keys -a KEY_ID`
-- `GPG_PASSPHRASE` — the passphrase for that private key
+GitHub Packages does not accept a second upload of the same release version, so move `main` back to
+the next SNAPSHOT straight after a release commit.
 
-Publish the public half of the key to a keyserver so consumers can
-verify signatures:
+Consumers resolve from GitHub Packages with a `<server>` entry in `~/.m2/settings.xml` holding a
+GitHub token with `read:packages`, and a matching `<repository>` for
+`https://maven.pkg.github.com/spiculedata/ossie` in their pom.
 
-    gpg --keyserver keys.openpgp.org --send-keys KEY_ID
+## Maven Central
 
-### Cutting a release
+`release.yml` runs on a published GitHub Release (or by hand) and runs
+`mvn -B -P release -DskipTests=false deploy`. The `release` profile in `pom.xml`:
 
-1. Bump `<version>0.1.0-SNAPSHOT</version>` → `<version>0.1.0</version>`
-   in `pom.xml`
-2. Commit + tag `v0.1.0` + push
-3. Create a GitHub Release from that tag (triggers the workflow)
-4. When the workflow finishes, verify at
-   [central.sonatype.com](https://central.sonatype.com/artifact/bi.saiku.ossie/ossie-core)
-5. Bump `pom.xml` back to the next SNAPSHOT (`0.2.0-SNAPSHOT` etc.),
-   commit, push
+- signs the artifacts with `maven-gpg-plugin`;
+- uploads them with `central-publishing-maven-plugin` (server id `central`) with
+  `autoPublish` set to `false`: the deployment waits in the
+  [Central Portal](https://central.sonatype.com/) until someone clicks Publish.
 
-`autoPublish` is deliberately `false` in the release profile — that
-gives you a chance to inspect the staged bundle in Central Portal and
-click Publish manually. Flip to `true` in `pom.xml` once you're
-confident nothing needs a last look.
+The workflow reads these repository Actions secrets: `CENTRAL_USERNAME` and `CENTRAL_TOKEN`
+(a Central Portal user token), `GPG_PRIVATE_KEY` (ASCII-armoured private key) and `GPG_PASSPHRASE`.
+Central also needs the `bi.saiku.ossie` namespace verified on the Central Portal and the public
+half of the signing key on a public keyserver.
+
+The workflow has not run yet. Treat the first Central release as a trial: check the staged
+deployment in the Central Portal before publishing it: all three artifacts with signatures, and
+sources and javadoc jars for `ossie-core` and `ossie-sql` (`ossie-parent` is a pom only).
+
+## Cutting a release
+
+Example for `0.2.0`; existing tags have no `v` prefix (`0.1.0`).
+
+1. Make sure `main` is green in CI (both the default build and the Calcite 1.41.0 job).
+2. Set the release version in all three poms and open a pull request with it:
+
+       mvn versions:set -DnewVersion=0.2.0 -DgenerateBackupPoms=false
+
+   (or edit `<version>` in `pom.xml` and the `<parent>` version in `ossie-core/pom.xml` and
+   `ossie-sql/pom.xml`). Update the version shown in `README.md`.
+3. Merge it. `publish-snapshot.yml` deploys `0.2.0` to GitHub Packages.
+4. Tag the merge commit `0.2.0` and push the tag.
+5. For Maven Central: create a GitHub Release from the tag, which starts `release.yml`, then
+   publish the staged deployment in the Central Portal.
+6. Open and merge a pull request that sets the next SNAPSHOT (`0.3.0-SNAPSHOT`).
