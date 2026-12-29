@@ -62,6 +62,7 @@ final class FieldNameResolver implements ShelfExpressions {
 
     private final SemanticModel model;
     private final JoinGraph joinGraph;
+    private final DirectedPaths directedPaths;
     private final TargetEngine engine;
 
     /** Resolver for an unknown warehouse; expressions get engine-neutral OSSIE_SQL_2026 rewrites. */
@@ -73,12 +74,8 @@ final class FieldNameResolver implements ShelfExpressions {
     FieldNameResolver(SemanticModel model, TargetEngine engine) {
         this.model = Objects.requireNonNull(model, "model");
         this.joinGraph = new JoinGraph(model);
+        this.directedPaths = new DirectedPaths(model);
         this.engine = engine == null ? TargetEngine.OTHER : engine;
-    }
-
-    /** The model's relationship graph, for join planning and fan-out checks. */
-    JoinGraph joinGraph() {
-        return joinGraph;
     }
 
     @Override
@@ -97,20 +94,78 @@ final class FieldNameResolver implements ShelfExpressions {
      */
     @Override
     public ResolvedSql metric(String metricName) {
+        Metric modelMetric = findModelMetric(metricName);
+        if (modelMetric != null) return modelMetric(modelMetric);
+        Dataset ds = datasetOfMetric(metricName);
+        Metric dm = ds.findMetric(metricName.substring(metricName.indexOf('.') + 1));
+        List<String> home = List.of(ds.getName());
+        return new ResolvedSql(render(datasetMetricNode(ds, dm)), home, home);
+    }
+
+    /**
+     * Split a metric selected by name into its wide-table components ({@code
+     * wide_table_semantics.md}, Section 5.2): a dataset metric is one component of its dataset; in a
+     * model metric each aggregate call and each {@code AGG(dataset.metric)} is one, whose home is the
+     * one dataset its arguments read.
+     *
+     * @throws bi.saiku.ossie.sql.OssieQueryException with {@code E_UNAGGREGATED_FINER_GRAIN_REFERENCE},
+     *     {@code E_DEFERRED_WINDOWED_METRIC} or {@code E_AMBIGUOUS_MEASURE_GRAIN} for a model metric
+     *     the specification rejects
+     * @throws IllegalArgumentException when the metric is not found or does not resolve
+     */
+    MetricComponents components(String metricName) {
+        Metric modelMetric = findModelMetric(metricName);
+        if (modelMetric != null) return MetricSplitter.split(this, modelMetric);
+        Dataset ds = datasetOfMetric(metricName);
+        Metric dm = ds.findMetric(metricName.substring(metricName.indexOf('.') + 1));
+        MetricComponents.Component only = new MetricComponents.Component(ds.getName(), datasetMetricNode(ds, dm));
+        return new MetricComponents(metricName, MetricComponents.placeholder(0), List.of(only));
+    }
+
+    private Metric findModelMetric(String metricName) {
         for (Metric m : model.getMetrics()) {
-            if (m != null && metricName.equals(m.getName())) return modelMetric(m);
+            if (m != null && metricName.equals(m.getName())) return m;
         }
+        return null;
+    }
+
+    /** The dataset of a {@code dataset.metric} reference that names a declared dataset metric. */
+    private Dataset datasetOfMetric(String metricName) {
         int dot = metricName.indexOf('.');
         if (dot > 0) {
             Dataset ds = findDataset(metricName.substring(0, dot));
-            Metric dm = ds == null ? null : ds.findMetric(metricName.substring(dot + 1));
-            if (dm != null) {
-                List<String> home = List.of(ds.getName());
-                return new ResolvedSql(render(datasetMetricNode(ds, dm)), home, home);
-            }
+            if (ds != null && ds.findMetric(metricName.substring(dot + 1)) != null) return ds;
         }
         throw new IllegalArgumentException("Ossie metric '" + metricName + "' not found in semantic model '"
                 + model.getName() + "' (select a model metric by name, a dataset metric as dataset.metric)");
+    }
+
+    /**
+     * Resolve part of a model metric's expression ({@code dataset.field} references, {@code
+     * AGG(dataset.metric)} calls), reporting the datasets it reads.
+     */
+    ResolvedNode resolveInModelMetric(SqlNode node, String label) {
+        ModelMetricShuttle shuttle = new ModelMetricShuttle(label);
+        SqlNode resolved = node.accept(shuttle);
+        return new ResolvedNode(resolved, List.copyOf(shuttle.datasets));
+    }
+
+    /** A resolved expression and the datasets it reads (model spelling). */
+    record ResolvedNode(SqlNode node, List<String> datasets) {}
+
+    /** Parse a model metric's portable expression. */
+    SqlNode parseModelMetric(Metric metric, String label) {
+        return parseExpression(metric.getExpression(), label);
+    }
+
+    /** Render a resolved expression for the target engine (OSSIE_SQL_2026 rewrites applied). */
+    String renderNode(SqlNode node) {
+        return render(node);
+    }
+
+    /** The model's relationship graph with directed steps, for the wide-table lowering. */
+    DirectedPaths directedPaths() {
+        return directedPaths;
     }
 
     /**

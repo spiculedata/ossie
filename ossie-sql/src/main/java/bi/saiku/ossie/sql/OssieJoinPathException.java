@@ -13,9 +13,17 @@ import java.util.List;
  * every row of the other, or silently pick one of several join paths.
  *
  * <p>Thrown for {@code 0.3.0.dev0} and later documents. Legacy documents keep their previous
- * behaviour and only log a warning.
+ * behaviour and only log a warning. {@link #getCode()} is the wide-table specification's code:
+ * {@code E_NO_PATH} or {@code E_AMBIGUOUS_PATH} here, and for shelf queries also {@code
+ * E_PARTIAL_DIMENSION_REACHABILITY}, {@code E_UNSUPPORTED_FILTER_PATH} or {@code E_NO_ANCHOR}.
  */
-public class OssieJoinPathException extends IllegalArgumentException {
+public class OssieJoinPathException extends OssieQueryException {
+
+    /** Code of a dataset no path reaches. */
+    public static final String E_NO_PATH = "E_NO_PATH";
+
+    /** Code of two or more paths, or anchors, between datasets. */
+    public static final String E_AMBIGUOUS_PATH = "E_AMBIGUOUS_PATH";
 
     private static final long serialVersionUID = 1L;
 
@@ -37,14 +45,26 @@ public class OssieJoinPathException extends IllegalArgumentException {
                         + " a cross join)",
                 datasets,
                 unreachable,
-                false);
+                E_NO_PATH);
     }
 
-    private OssieJoinPathException(String message, List<String> datasets, String dataset, boolean ambiguous) {
-        super(message);
+    /**
+     * A path error of a shelf query.
+     *
+     * @param code the specification's error code
+     * @param message what was rejected and why, without the code
+     * @param datasets the datasets involved
+     * @param dataset the dataset that no path, or no single path, reaches
+     */
+    public OssieJoinPathException(String code, String message, List<String> datasets, String dataset) {
+        super(code, message);
         this.datasets = List.copyOf(datasets);
         this.dataset = dataset;
-        this.ambiguous = ambiguous;
+        this.ambiguous = E_AMBIGUOUS_PATH.equals(code);
+    }
+
+    private OssieJoinPathException(String message, List<String> datasets, String dataset, String code) {
+        this(code, message, datasets, dataset);
     }
 
     /**
@@ -62,7 +82,7 @@ public class OssieJoinPathException extends IllegalArgumentException {
                         + " relationship",
                 datasets,
                 dataset,
-                true);
+                E_AMBIGUOUS_PATH);
     }
 
     /** The datasets the query or metric reads. */

@@ -83,7 +83,7 @@ abstract class ResolvingShuttle extends SqlShuttle {
     }
 
     /** The niladic built-in an unquoted one-part identifier names, as a call; else null. */
-    private static SqlCall nullaryCall(SqlIdentifier id) {
+    static SqlCall nullaryCall(SqlIdentifier id) {
         if (id.names.size() != 1 || id.isComponentQuoted(0)) return null;
         List<SqlOperator> operators = new ArrayList<>();
         SqlStdOperatorTable.instance()
