@@ -302,4 +302,24 @@ class OssieEngineTest {
             assertEquals(2, ((Number) r.getRecords().get(1).get("N")).intValue());
         }
     }
+
+    @Test
+    void legacyDocumentsWithoutAJoinPathKeepTheirShelfBehaviour() throws Exception {
+        String yaml = ORDERS_YAML.substring(0, ORDERS_YAML.indexOf("  relationships:"));
+        try (var engine = OssieEngine.builder()
+                .semanticModelYaml(yaml)
+                .model("Orders")
+                .jdbcUrl(jdbcUrl)
+                .credentials("sa", "")
+                .build()) {
+            String sql = engine.compile(OssieQuery.builder()
+                    .model("Orders")
+                    .factDataset("orders")
+                    .rows("customers", "customer_country")
+                    .values("total_revenue")
+                    .build());
+            // Not rejected (only a WARN is logged), so existing legacy users are not broken.
+            assertTrue(sql.contains("FROM \"orders\", \"customers\""), sql);
+        }
+    }
 }

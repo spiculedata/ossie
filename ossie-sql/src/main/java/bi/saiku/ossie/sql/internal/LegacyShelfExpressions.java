@@ -28,6 +28,10 @@ final class LegacyShelfExpressions implements ShelfExpressions {
         this.semantic = semantic;
     }
 
+    SemanticModel model() {
+        return semantic;
+    }
+
     @Override
     public String datasetName(String datasetName) {
         return datasetName;
@@ -45,7 +49,7 @@ final class LegacyShelfExpressions implements ShelfExpressions {
         for (Metric m : semantic.getMetrics()) {
             if (metricName.equals(m.getName())) {
                 String expr = firstAnsiDialect(m.getExpression());
-                if (expr != null && !expr.isBlank()) return new ResolvedSql(expr, List.of());
+                if (expr != null && !expr.isBlank()) return new ResolvedSql(expr, List.of(), List.of());
                 throw new IllegalStateException(
                         "Ossie metric '" + metricName + "' has no ANSI SQL expression declared in the model");
             }

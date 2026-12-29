@@ -469,15 +469,18 @@ public class OssieAutoJoinRule extends RelOptRule {
 
     /**
      * Return the single Ossie relationship linking two datasets, or null when none exists.
-     * Directional-agnostic: matches (from=A, to=B) OR (from=B, to=A). Throws {@link
+     * Directional-agnostic: matches (from=A, to=B) OR (from=B, to=A), names case-insensitively
+     * (the same matching {@link JoinGraph} plans with). With none the join stays Cartesian: the
+     * shelf translator rejects unconnected datasets for {@code 0.3.0.dev0} documents before
+     * planning, while hand-written SQL may mean a cross join. Throws {@link
      * AmbiguousJoinException} when more than one matches — better than silent wrong results.
      */
     private Relationship pickRelationship(SemanticModel model, String left, String right) {
         List<Relationship> matches = new ArrayList<>();
         for (Relationship r : model.getRelationships()) {
             if (r.getFrom() == null || r.getTo() == null) continue;
-            if ((r.getFrom().equals(left) && r.getTo().equals(right))
-                    || (r.getFrom().equals(right) && r.getTo().equals(left))) {
+            if ((r.getFrom().equalsIgnoreCase(left) && r.getTo().equalsIgnoreCase(right))
+                    || (r.getFrom().equalsIgnoreCase(right) && r.getTo().equalsIgnoreCase(left))) {
                 matches.add(r);
             }
         }
@@ -496,7 +499,7 @@ public class OssieAutoJoinRule extends RelOptRule {
      * mapped to source columns by {@link OssieSchema#joinKeyColumns}.
      */
     private static List<String> keyColumns(OssieSchema schema, Relationship relationship, String datasetName) {
-        boolean isFrom = relationship.getFrom().equals(datasetName);
+        boolean isFrom = relationship.getFrom().equalsIgnoreCase(datasetName);
         List<String> keys = isFrom ? relationship.getFromColumns() : relationship.getToColumns();
         return schema.joinKeyColumns(relationship, datasetName, keys);
     }

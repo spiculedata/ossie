@@ -56,6 +56,8 @@ class CurrentDocumentEngineTest {
               - {name: customer_key, expression: {sql: ID}}
               - {name: country, expression: {sql: COUNTRY}}
               - {name: country_lower, expression: {sql: LOWER(COUNTRY)}}
+              metrics:
+              - {name: customer_count, expression: {sql: COUNT(customer_key)}}
             relationships:
             - name: orders_to_customers
               from: orders
@@ -68,7 +70,27 @@ class CurrentDocumentEngineTest {
             - {name: revenue_cents, expression: {sql: SUM(orders.amount_cents)}}
             - name: revenue_per_customer
               expression: {sql: AGG(orders.total_amount) / COUNT(DISTINCT customers.customer_key)}
+            - {name: customer_total, expression: {sql: AGG(customers.customer_count)}}
             """;
+
+    /** {@link #MODEL} without its relationships block: orders and customers have no join path. */
+    static final String NO_RELATIONSHIPS =
+            MODEL.substring(0, MODEL.indexOf("relationships:")) + MODEL.substring(MODEL.indexOf("\nmetrics:") + 1);
+
+    /** {@link #MODEL} plus a countries dataset reached from orders only through customers. */
+    static final String SNOWFLAKE = MODEL.replace(
+            "relationships:\n",
+            """
+                    - name: countries
+                      source: DIM_COUNTRIES
+                      primary_key: [code]
+                      fields:
+                      - {name: code, expression: {sql: CODE}}
+                      - {name: country_name, expression: {sql: NAME}}
+                    relationships:
+                    - {name: customers_to_countries, from: customers, to: countries, from_columns: [country],
+                       to_columns: [code], cardinality: ManyToOne}
+                    """);
 
     @BeforeAll
     static void seedH2() throws Exception {
@@ -78,6 +100,9 @@ class CurrentDocumentEngineTest {
                 Statement st = conn.createStatement()) {
             st.execute("CREATE TABLE DIM_CUSTOMERS (ID INT PRIMARY KEY, COUNTRY VARCHAR(2))");
             st.execute("CREATE TABLE FCT_ORDERS (ID INT PRIMARY KEY, CUSTOMER_ID INT, ORDER_TOTAL DECIMAL(10,2))");
+            st.execute("CREATE TABLE DIM_COUNTRIES (CODE VARCHAR(2) PRIMARY KEY, NAME VARCHAR(32))");
+            st.execute("INSERT INTO DIM_COUNTRIES VALUES ('US','United States'),('GB','United Kingdom'),"
+                    + "('DE','Germany')");
             st.execute("INSERT INTO DIM_CUSTOMERS VALUES (1,'US'),(2,'US'),(3,'GB'),(4,'DE')");
             st.execute("INSERT INTO FCT_ORDERS VALUES (1,1,42.50),(2,2,155.00),(3,3,18.75),(4,4,220.00),"
                     + "(5,1,36.00),(6,2,175.75),(7,3,51.00),(8,4,95.00)");
@@ -244,6 +269,82 @@ class CurrentDocumentEngineTest {
             assertTrue(sql.contains("\"customers\".\"COUNTRY\""), sql);
             assertTrue(sql.contains("\"orders\".\"ORDER_TOTAL\""), sql);
             assertTrue(List.of(sql.split("FROM")[1].trim().split(",")).size() == 2, sql);
+        }
+    }
+
+    @Test
+    void datasetsWithNoJoinPathAreRejectedInsteadOfCrossJoined() throws Exception {
+        try (var engine = engine(NO_RELATIONSHIPS)) {
+            OssieJoinPathException e = assertThrows(
+                    OssieJoinPathException.class,
+                    () -> engine.execute(query().rows("customers", "country")
+                            .values("revenue")
+                            .build()));
+            assertTrue(e.getMessage().contains("orders"), e.getMessage());
+            assertTrue(e.getMessage().contains("customers"), e.getMessage());
+        }
+    }
+
+    @Test
+    void aModelMetricOverDatasetsWithNoJoinPathIsRejected() throws Exception {
+        try (var engine = engine(NO_RELATIONSHIPS)) {
+            OssieJoinPathException e = assertThrows(
+                    OssieJoinPathException.class,
+                    () -> engine.compile(query().values("revenue_per_customer").build()));
+            assertTrue(e.getMessage().contains("revenue_per_customer"), e.getMessage());
+        }
+    }
+
+    @Test
+    void anIntermediateDatasetIsJoinedToReachADistantOne() throws Exception {
+        try (var engine = engine(SNOWFLAKE)) {
+            OssieResult r = engine.execute(query().rows("countries", "country_name")
+                    .values("revenue")
+                    .sortByMetric("revenue", "DESC")
+                    .build());
+            assertEquals(3, r.getRowCount(), r.getGeneratedSql());
+            assertEquals("United States", r.getRecords().get(0).get("countries.country_name"), r.getGeneratedSql());
+            assertEquals(
+                    0,
+                    new BigDecimal("409.25")
+                            .compareTo(decimal(r.getRecords().get(0).get("revenue"))),
+                    r.getGeneratedSql());
+            assertTrue(r.getGeneratedSql().contains("\"customers\""), r.getGeneratedSql());
+        }
+    }
+
+    @Test
+    void aShelfFieldOnTheManySideOfAnAggregatedDatasetIsRejectedAsFanOut() throws Exception {
+        try (var engine = engine(MODEL)) {
+            IllegalArgumentException e = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> engine.compile(query().rows("orders", "order_id")
+                            .values("customer_total")
+                            .build()));
+            assertTrue(e.getMessage().contains("fan out"), e.getMessage());
+            assertTrue(e.getMessage().contains("orders"), e.getMessage());
+            // Without the many side in the query it is allowed.
+            engine.compile(OssieQuery.builder()
+                    .model("Orders")
+                    .factDataset("customers")
+                    .rows("customers", "country")
+                    .values("customer_total")
+                    .build());
+        }
+    }
+
+    @Test
+    void anExpressionWithOnlyNonPortableDialectsIsRejected() throws Exception {
+        String yaml = MODEL.replace(
+                "- {name: revenue, expression: {sql: SUM(orders.amount)}}",
+                "- name: revenue\n  expression:\n"
+                        + "    nonportable_dialects: [{dialect: ANSI_SQL, expression: 'SUM(orders.amount)'}]");
+        try (var engine = engine(yaml)) {
+            IllegalArgumentException e = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> engine.compile(query().values("revenue").build()));
+            assertTrue(e.getMessage().contains("no portable sql"), e.getMessage());
+            assertTrue(e.getMessage().contains("opaque"), e.getMessage());
         }
     }
 }

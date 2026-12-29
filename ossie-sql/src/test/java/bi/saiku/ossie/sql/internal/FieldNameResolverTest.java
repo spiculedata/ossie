@@ -52,8 +52,21 @@ class FieldNameResolverTest {
               - {name: id, expression: {sql: ID}}
               metrics:
               - {name: customer_count, expression: {sql: COUNT(id)}}
+            - name: addresses
+              source: ADDRESSES
+              fields:
+              - {name: id, expression: {sql: ID}}
+              - {name: customer_ref, expression: {sql: CUSTOMER_ID}}
+              metrics:
+              - {name: address_count, expression: {sql: COUNT(id)}}
+            - name: islands
+              source: ISLANDS
+              fields:
+              - {name: id, expression: {sql: ID}}
             relationships:
             - {name: orders_to_customers, from: orders, to: customers, from_columns: [customer_ref],
+               to_columns: [id], cardinality: ManyToOne}
+            - {name: addresses_to_customers, from: Addresses, to: CUSTOMERS, from_columns: [customer_ref],
                to_columns: [id], cardinality: ManyToOne}
             metrics:
             - {name: per_customer, expression: {sql: AGG(orders.net_total) / COUNT(DISTINCT customers.id)}}
@@ -67,6 +80,12 @@ class FieldNameResolverTest {
             - {name: agg_expr, expression: {sql: AGG(orders.amount + 1)}}
             - {name: broken, expression: {sql: 'SUM(orders.amount'}}
             - {name: three_part, expression: {sql: SUM(x.orders.amount)}}
+            - {name: chain_fan_out, expression: {sql: AGG(orders.net_total) / COUNT(addresses.id)}}
+            - {name: reverse_chain_fan_out, expression: {sql: AGG(addresses.address_count) + COUNT(orders.id)}}
+            - {name: unjoinable, expression: {sql: SUM(orders.amount) / COUNT(islands.id)}}
+            - name: ansi_only
+              expression:
+                nonportable_dialects: [{dialect: ANSI_SQL, expression: 'SUM(orders.amount)'}]
             """;
 
     private static FieldNameResolver resolver() throws Exception {
@@ -127,8 +146,18 @@ class FieldNameResolverTest {
     }
 
     @Test
-    void fieldsFallBackToAnsiThenToTheirName() throws Exception {
-        assertEquals("\"orders\".\"ORDER_TOTAL\"", resolver().field("orders", "legacy_amount"));
+    void nonPortableDialectEntriesAreOpaque() throws Exception {
+        var e = assertThrows(IllegalArgumentException.class, () -> resolver().field("orders", "legacy_amount"));
+        assertTrue(e.getMessage().contains("no portable sql"), e.getMessage());
+        assertTrue(e.getMessage().contains("opaque"), e.getMessage());
+        e = assertThrows(IllegalArgumentException.class, () -> resolver().keyColumn("orders", "legacy_amount"));
+        assertTrue(e.getMessage().contains("opaque"), e.getMessage());
+        e = assertThrows(IllegalArgumentException.class, () -> resolver().metric("ansi_only"));
+        assertTrue(e.getMessage().contains("opaque"), e.getMessage());
+    }
+
+    @Test
+    void aFieldWithoutAnExpressionReadsTheColumnItsNameNames() throws Exception {
         assertEquals("\"orders\".\"bare\"", resolver().field("orders", "bare"));
         var e = assertThrows(IllegalArgumentException.class, () -> resolver().field("orders", "qualified"));
         assertTrue(e.getMessage().contains("unqualified"), e.getMessage());
@@ -190,5 +219,65 @@ class FieldNameResolverTest {
         assertTrue(e.getMessage().contains("subquer"), e.getMessage());
         e = assertThrows(IllegalArgumentException.class, () -> resolver().metric("in_sub"));
         assertTrue(e.getMessage().contains("subquer"), e.getMessage());
+    }
+
+    @Test
+    void fanOutIsCheckedAlongRelationshipChains() throws Exception {
+        // orders -> customers is many-to-one, but customers -> addresses is one-to-many.
+        var e = assertThrows(IllegalArgumentException.class, () -> resolver().metric("chain_fan_out"));
+        assertTrue(e.getMessage().contains("fan out"), e.getMessage());
+        assertTrue(e.getMessage().contains("addresses"), e.getMessage());
+        assertTrue(e.getMessage().contains("addresses_to_customers"), e.getMessage());
+        // addresses -> customers -> orders also reaches a many side.
+        assertThrows(IllegalArgumentException.class, () -> resolver().metric("reverse_chain_fan_out"));
+    }
+
+    @Test
+    void aModelMetricReportsItsJoinPlanAndAggregatedDatasets() throws Exception {
+        ShelfExpressions.ResolvedSql chain = resolver().metric("per_customer");
+        assertEquals(List.of("orders", "customers"), chain.datasets());
+        assertEquals(List.of("orders"), chain.aggDatasets());
+    }
+
+    @Test
+    void datasetsWithNoJoinPathAreRejected() throws Exception {
+        var e = assertThrows(bi.saiku.ossie.sql.OssieJoinPathException.class, () -> resolver()
+                .metric("unjoinable"));
+        assertTrue(e.getMessage().contains("islands"), e.getMessage());
+        assertTrue(e.getMessage().contains("orders"), e.getMessage());
+        assertTrue(e.getMessage().contains("unjoinable"), e.getMessage());
+    }
+
+    @Test
+    void joinPlansBridgeIntermediateDatasetsCaseInsensitively() throws Exception {
+        SemanticModel model = new OssieYamlReader()
+                .readString(MODEL)
+                .getEffectiveSemanticModels()
+                .get(0);
+        JoinGraph graph = new JoinGraph(model);
+        assertEquals(
+                List.of("orders", "customers", "addresses"), graph.joinPlan("query", List.of("ORDERS", "addresses")));
+        assertEquals(List.of("orders"), graph.joinPlan("query", List.of("orders", "Orders")));
+        assertThrows(
+                bi.saiku.ossie.sql.OssieJoinPathException.class,
+                () -> graph.joinPlan("query", List.of("orders", "islands")));
+    }
+
+    @Test
+    void aDatasetJoinedToTheOthersByMoreThanOneRelationshipIsRejected() throws Exception {
+        String twoPaths = MODEL.replace(
+                "relationships:\n",
+                "relationships:\n- {name: orders_to_addresses, from: orders, to: addresses, from_columns: [customer_ref],"
+                        + " to_columns: [customer_ref], cardinality: ManyToOne}\n");
+        SemanticModel model = new OssieYamlReader()
+                .readString(twoPaths)
+                .getEffectiveSemanticModels()
+                .get(0);
+        JoinGraph graph = new JoinGraph(model);
+        var e = assertThrows(
+                IllegalArgumentException.class,
+                () -> graph.joinPlan("query", List.of("orders", "customers", "addresses")));
+        assertTrue(e.getMessage().contains("more than one relationship"), e.getMessage());
+        assertEquals(List.of("orders", "addresses"), graph.joinPlan("query", List.of("orders", "addresses")));
     }
 }

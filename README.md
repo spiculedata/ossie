@@ -313,8 +313,13 @@ Calcite's auto-join rule wires the join between them from the
 The engine picks one of two modes from the document's `version`:
 
 - **`0.3.0.dev0` and later — upstream Apache Ossie name resolution.**
-  Expression text is the portable `expression.sql`; an `ANSI_SQL`
-  entry under `nonportable_dialects` is used only when `sql` is absent.
+  Expression text is the portable `expression.sql`. Entries under
+  `nonportable_dialects` (including `ANSI_SQL`) are opaque, as upstream
+  specifies, and are never resolved: a field or metric whose expression
+  has no `sql` is an error ("no portable sql; nonportable dialect
+  entries are opaque") when a query uses it, and its metric view or
+  join view is skipped with a warning. A field with no `expression` at
+  all still reads the source column its name names.
   - A field's `sql` names columns of its dataset's `source`,
     unqualified, and is emitted with the dataset name as table alias:
     `LOWER(COUNTRY)` in `customers` becomes `LOWER("customers"."COUNTRY")`.
@@ -330,13 +335,28 @@ The engine picks one of two modes from the document's `version`:
     dataset-scoped metric with `AGG(dataset.metric)`, which is
     inlined as that metric's aggregate over the query's joined rows.
     `AGG` takes no `DISTINCT`, `FILTER`, `WITHIN GROUP` or `OVER`.
-    **Fan-out limitation:** because `AGG` reads the joined rows rather
-    than the dataset's own rows, a model metric that combines
-    `AGG(a.metric)` with a field of a dataset on the *many* side of a
-    direct relationship with `a` is rejected. Indirect paths, and
-    datasets that only appear on the shelf (rows, filters), are not
-    checked — group an `AGG` of a "one"-side dataset by a "many"-side
-    field and the value repeats per joined row.
+    **Fan-out check:** because `AGG` reads the joined rows rather than
+    the dataset's own rows, `AGG(a.metric)` is rejected when any other
+    dataset in the query is reached from `a` across a relationship
+    step towards its *many* side — directly or along a chain
+    (`a → b → c`), and whether that dataset comes from the metric or
+    only from the shelf (fact dataset, rows, columns, filters, sorts).
+    A dataset metric selected directly (`.values("a.metric")`) is
+    checked the same way. Paths are the shortest within the query's
+    datasets.
+  - **Join paths:** every dataset a query or model metric reads must be
+    connected through the `relationships` block (names match
+    case-insensitively). Where two datasets are related only through a
+    third (`orders → customers → countries`), the intermediate dataset
+    is added to the FROM list automatically. Datasets no chain of
+    relationships connects are rejected with `OssieJoinPathException`
+    (an `IllegalArgumentException`) naming them, instead of running a
+    cross join that multiplies rows; a model metric like that has no
+    metric view (skipped with a warning). When a dataset in the query
+    would join to the others through more than one relationship (two
+    relationships between the same pair, or a cycle such as
+    `orders → customers`, `orders → addresses`, `addresses →
+    customers`), the query is rejected rather than guessing a path.
   - `primary_key`, `from_columns` and `to_columns` name fields. The
     auto-join and the `<from>_JOIN_<to>` views join on the source
     column each key field reads. A key field must be a single source
@@ -356,7 +376,14 @@ The engine picks one of two modes from the document's `version`:
 - **`0.1.x` / `0.2.0.dev0` — legacy.** A field's
   `expression.dialects.ANSI_SQL` entry is the raw warehouse column (the
   field name when absent), a metric's `ANSI_SQL` text is emitted
-  verbatim, and relationship columns are warehouse columns.
+  verbatim, and relationship columns are warehouse columns. Shelf
+  queries keep their previous behaviour: datasets with no relationship
+  path between them are **not** rejected, so they still run as a cross
+  join (wrong totals); ossie-sql logs a `WARN` from
+  `OssieShelfSqlTranslator` naming the datasets. Add the missing
+  relationship, or move the document to `0.3.0.dev0` to have such
+  queries rejected. Intermediate datasets are not added for legacy
+  documents.
 
 ### What's supported
 

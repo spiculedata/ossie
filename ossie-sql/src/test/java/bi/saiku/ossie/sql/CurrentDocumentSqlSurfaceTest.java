@@ -151,6 +151,28 @@ class CurrentDocumentSqlSurfaceTest {
         }
     }
 
+    @Test
+    void aMetricViewOverDatasetsWithNoJoinPathIsNotRegistered() throws Exception {
+        try (var engine = engine(CurrentDocumentEngineTest.NO_RELATIONSHIPS)) {
+            SQLException e =
+                    assertThrows(SQLException.class, () -> engine.executeSql("SELECT * FROM \"revenue_per_customer\""));
+            assertTrue(causeChain(e).contains("revenue_per_customer"), causeChain(e));
+            // Single-dataset metric views are unaffected.
+            assertEquals(1, engine.executeSql("SELECT * FROM \"revenue\"").getRowCount());
+        }
+    }
+
+    @Test
+    void aMetricViewWithOnlyNonPortableDialectsIsNotRegistered() throws Exception {
+        String yaml = CurrentDocumentEngineTest.MODEL.replace(
+                "- {name: revenue, expression: {sql: SUM(orders.amount)}}",
+                "- name: revenue\n  expression:\n"
+                        + "    nonportable_dialects: [{dialect: ANSI_SQL, expression: 'SUM(orders.amount)'}]");
+        try (var engine = engine(yaml)) {
+            assertThrows(SQLException.class, () -> engine.executeSql("SELECT * FROM \"revenue\""));
+        }
+    }
+
     private static String causeChain(Throwable t) {
         StringBuilder sb = new StringBuilder();
         for (Throwable c = t; c != null; c = c.getCause())

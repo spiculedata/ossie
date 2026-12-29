@@ -5,11 +5,9 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.model.Dataset;
-import bi.saiku.ossie.model.DialectExpression;
 import bi.saiku.ossie.model.Expression;
 import bi.saiku.ossie.model.Field;
 import bi.saiku.ossie.model.Metric;
-import bi.saiku.ossie.model.Relationship;
 import bi.saiku.ossie.model.SemanticModel;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -61,9 +59,16 @@ final class FieldNameResolver implements ShelfExpressions {
             .withConformance(SqlConformanceEnum.LENIENT);
 
     private final SemanticModel model;
+    private final JoinGraph joinGraph;
 
     FieldNameResolver(SemanticModel model) {
         this.model = Objects.requireNonNull(model, "model");
+        this.joinGraph = new JoinGraph(model);
+    }
+
+    /** The model's relationship graph, for join planning and fan-out checks. */
+    JoinGraph joinGraph() {
+        return joinGraph;
     }
 
     @Override
@@ -89,19 +94,29 @@ final class FieldNameResolver implements ShelfExpressions {
         if (dot > 0) {
             Dataset ds = findDataset(metricName.substring(0, dot));
             Metric dm = ds == null ? null : ds.findMetric(metricName.substring(dot + 1));
-            if (dm != null) return new ResolvedSql(render(datasetMetricNode(ds, dm)), List.of(ds.getName()));
+            if (dm != null) {
+                List<String> home = List.of(ds.getName());
+                return new ResolvedSql(render(datasetMetricNode(ds, dm)), home, home);
+            }
         }
         throw new IllegalArgumentException("Ossie metric '" + metricName + "' not found in semantic model '"
                 + model.getName() + "' (select a model metric by name, a dataset metric as dataset.metric)");
     }
 
-    /** Resolve a model-scoped metric. */
+    /**
+     * Resolve a model-scoped metric. Its datasets are returned as a join plan (see {@link
+     * JoinGraph#joinPlan}), intermediate datasets included.
+     *
+     * @throws bi.saiku.ossie.sql.OssieJoinPathException when its datasets are not connected
+     * @throws IllegalArgumentException when it doesn't resolve or an {@code AGG} would fan out
+     */
     ResolvedSql modelMetric(Metric metric) {
         String label = "model metric '" + metric.getName() + "'";
         ModelMetricShuttle shuttle = new ModelMetricShuttle(label);
         SqlNode resolved = parseExpression(metric.getExpression(), label).accept(shuttle);
-        rejectFanOut(label, shuttle.aggDatasets, shuttle.datasets);
-        return new ResolvedSql(render(resolved), List.copyOf(shuttle.datasets));
+        List<String> plan = joinGraph.joinPlan(label, shuttle.datasets);
+        joinGraph.rejectFanOut(label, shuttle.aggDatasets, plan);
+        return new ResolvedSql(render(resolved), plan, List.copyOf(shuttle.aggDatasets));
     }
 
     /**
@@ -113,13 +128,13 @@ final class FieldNameResolver implements ShelfExpressions {
     String keyColumn(String datasetName, String fieldName) {
         Dataset ds = requireDataset(datasetName);
         Field field = requireField(ds, fieldName);
-        if (expressionText(field.getExpression()) == null) return field.getName();
+        if (isAbsent(field.getExpression())) return field.getName();
         SqlNode node = parseExpression(field.getExpression(), fieldLabel(ds, field));
         if (node instanceof SqlIdentifier id && id.names.size() == 1 && !id.isStar()) {
             return id.names.get(0);
         }
         throw new IllegalArgumentException("Ossie key field '" + ds.getName() + "." + field.getName()
-                + "' is a computed expression (" + expressionText(field.getExpression())
+                + "' is a computed expression (" + field.getExpression().getSql()
                 + "); relationship keys must be fields whose expression is a single source column");
     }
 
@@ -127,7 +142,7 @@ final class FieldNameResolver implements ShelfExpressions {
 
     private SqlNode fieldNode(Dataset ds, String fieldName) {
         Field field = requireField(ds, fieldName);
-        if (expressionText(field.getExpression()) == null) return column(ds, field.getName());
+        if (isAbsent(field.getExpression())) return column(ds, field.getName());
         String label = fieldLabel(ds, field);
         return parseExpression(field.getExpression(), label).accept(new SourceColumnShuttle(ds, label));
     }
@@ -249,50 +264,19 @@ final class FieldNameResolver implements ShelfExpressions {
         }
     }
 
-    /**
-     * {@code AGG(a.metric)} is inlined and evaluated over the query's joined rows, not over
-     * {@code a}'s own rows. When the same model metric also reads a dataset on the many side of
-     * a direct relationship with {@code a}, each {@code a} row would be counted once per joined
-     * row, so the metric is rejected. Indirect paths and shelf-only datasets are not checked.
-     */
-    private void rejectFanOut(String label, Set<String> aggDatasets, Set<String> datasets) {
-        for (String agg : aggDatasets) {
-            for (String other : datasets) {
-                if (other.equals(agg)) continue;
-                for (Relationship rel : model.getRelationships()) {
-                    if (!isManySide(rel, agg, other)) continue;
-                    throw new IllegalArgumentException("Ossie " + label + " evaluates AGG over dataset '" + agg
-                            + "' and also reads dataset '" + other + "', which is on the many side of relationship '"
-                            + rel.getName() + "'; ossie-sql evaluates AGG over the joined rows, so '" + agg
-                            + "' would fan out (repeat once per '" + other + "' row)");
-                }
-            }
-        }
-    }
-
-    /** Whether {@code many} is the many side of {@code rel} relative to {@code one}. */
-    private static boolean isManySide(Relationship rel, String one, String many) {
-        String cardinality = rel.getEffectiveCardinality();
-        boolean manyToOne = Relationship.MANY_TO_ONE.equals(cardinality)
-                && many.equalsIgnoreCase(rel.getFrom())
-                && one.equalsIgnoreCase(rel.getTo());
-        boolean oneToMany = Relationship.ONE_TO_MANY.equals(cardinality)
-                && one.equalsIgnoreCase(rel.getFrom())
-                && many.equalsIgnoreCase(rel.getTo());
-        return manyToOne || oneToMany;
-    }
-
     // --- parsing and rendering ----------------------------------------------------------------
 
     /**
-     * The one place an expression's text is chosen and parsed: the portable {@code sql} wins, an
-     * {@code ANSI_SQL} non-portable entry is the fallback when {@code sql} is absent.
+     * The one place an expression's text is chosen and parsed. Only the portable {@code sql} is
+     * resolved: upstream treats {@code nonportable_dialects} entries as opaque, so an expression
+     * without {@code sql} is an error. Every resolved expression passes through here and {@link
+     * #render}.
      */
     private static SqlNode parseExpression(Expression expression, String label) {
-        String text = expressionText(expression);
-        if (text == null) {
-            throw new IllegalArgumentException(
-                    "Ossie " + label + " has no portable sql and no " + DialectExpression.ANSI_SQL + " expression");
+        String text = expression == null ? null : expression.getSql();
+        if (text == null || text.isBlank()) {
+            throw new IllegalArgumentException("Ossie " + label
+                    + " has no portable sql; nonportable dialect entries are opaque, so ossie-sql cannot resolve it");
         }
         try {
             return SqlParser.create(text, PARSER_CONFIG).parseExpression();
@@ -302,13 +286,15 @@ final class FieldNameResolver implements ShelfExpressions {
         }
     }
 
-    /** Portable {@code sql} when present, else the first {@code ANSI_SQL} entry, else null. */
-    static String expressionText(Expression expression) {
-        if (expression == null) return null;
+    /**
+     * Whether a field declares no expression at all (no {@code sql}, no non-portable entries); such
+     * a field reads the source column its name names.
+     */
+    private static boolean isAbsent(Expression expression) {
+        if (expression == null) return true;
         String sql = expression.getSql();
-        if (sql != null && !sql.isBlank()) return sql;
-        String ansi = expression.findDialect(DialectExpression.ANSI_SQL);
-        return ansi == null || ansi.isBlank() ? null : ansi;
+        return (sql == null || sql.isBlank())
+                && expression.getNonportableDialects().isEmpty();
     }
 
     private static String render(SqlNode node) {

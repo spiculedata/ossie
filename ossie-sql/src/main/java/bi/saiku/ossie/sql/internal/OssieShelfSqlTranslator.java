@@ -6,6 +6,7 @@ package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.OssieVersions;
 import bi.saiku.ossie.model.SemanticModel;
+import bi.saiku.ossie.sql.OssieJoinPathException;
 import bi.saiku.ossie.sql.OssieQuery;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -13,6 +14,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Compile an {@link OssieQuery} to the SQL string the ossie-sql Calcite adapter executes.
@@ -33,7 +36,9 @@ import java.util.regex.Pattern;
  * <p>Datasets are named unqualified in the FROM clause — the Calcite connection's
  * defaultSchema resolves them. Cross-dataset joins come from the {@link OssieAutoJoinRule} at
  * plan time, driven by the semantic model's relationships block; the emitted SQL only names the
- * datasets.
+ * datasets. For {@code 0.3.0.dev0} documents the FROM list is a {@link JoinGraph} join plan:
+ * intermediate datasets are added, datasets no relationship chain reaches are rejected with
+ * {@link OssieJoinPathException}, and {@code AGG} fan-out is checked across the whole query.
  *
  * <p>How field and metric names become SQL depends on the document version (see {@link
  * ShelfExpressions}). Legacy documents ({@code 0.1.x} / {@code 0.2.0.dev0}) read a field's {@code
@@ -45,6 +50,8 @@ import java.util.regex.Pattern;
  * dataset-scoped metrics as {@code dataset.metric}.
  */
 public final class OssieShelfSqlTranslator {
+
+    private static final Logger log = LoggerFactory.getLogger(OssieShelfSqlTranslator.class);
 
     private static final Set<String> KNOWN_AGGS = Set.of("SUM", "AVG", "MIN", "MAX", "COUNT");
     private static final Pattern OUTER_AGG = Pattern.compile("^\\s*(SUM|AVG|MIN|MAX|COUNT)\\s*\\((.*)\\)\\s*$");
@@ -68,30 +75,24 @@ public final class OssieShelfSqlTranslator {
                 : new LegacyShelfExpressions(semantic);
 
         Set<String> datasets = referencedDatasets(query, expressions);
+        List<NamedMetric> metrics = new ArrayList<>();
+        for (OssieQuery.MetricRef v : query.getValues()) {
+            ShelfExpressions.ResolvedSql metric = expressions.metric(v.getMetric());
+            datasets.addAll(metric.datasets());
+            metrics.add(new NamedMetric(v, metric));
+        }
 
         // --- SELECT + GROUP BY ---
         List<String> selectCols = new ArrayList<>();
         List<String> groupByCols = new ArrayList<>();
-        for (OssieQuery.FieldRef f : query.getRows()) {
+        List<OssieQuery.FieldRef> dimensions = new ArrayList<>(query.getRows());
+        dimensions.addAll(query.getColumns());
+        for (OssieQuery.FieldRef f : dimensions) {
             String qref = qualifiedField(f, expressions);
             selectCols.add(qref + " AS " + quoteAlias(f.getDataset() + "." + f.getField()));
             groupByCols.add(qref);
         }
-        for (OssieQuery.FieldRef f : query.getColumns()) {
-            String qref = qualifiedField(f, expressions);
-            selectCols.add(qref + " AS " + quoteAlias(f.getDataset() + "." + f.getField()));
-            groupByCols.add(qref);
-        }
-        for (OssieQuery.MetricRef v : query.getValues()) {
-            ShelfExpressions.ResolvedSql metric = expressions.metric(v.getMetric());
-            datasets.addAll(metric.datasets());
-            String expr = metric.sql();
-            if (v.getAggregationOverride() != null
-                    && !v.getAggregationOverride().isBlank()) {
-                expr = swapAggregation(expr, v.getAggregationOverride().toUpperCase());
-            }
-            selectCols.add(expr + " AS " + quoteAlias(v.getMetric()));
-        }
+        for (NamedMetric m : metrics) selectCols.add(metricColumn(m));
         if (selectCols.isEmpty()) {
             throw new IllegalArgumentException("OssieQuery has no columns to select — add rows, columns, or values");
         }
@@ -100,7 +101,7 @@ public final class OssieShelfSqlTranslator {
 
         // --- FROM ---
         List<String> fromRefs = new ArrayList<>();
-        for (String ds : datasets) fromRefs.add(quoteRef(ds));
+        for (String ds : fromDatasets(datasets, metrics, expressions)) fromRefs.add(quoteRef(ds));
         sql.append(" FROM ").append(String.join(", ", fromRefs));
 
         // --- WHERE ---
@@ -113,11 +114,59 @@ public final class OssieShelfSqlTranslator {
             sql.append(" GROUP BY ").append(String.join(", ", groupByCols));
         }
 
-        if (!query.getSorts().isEmpty()) sql.append(" ORDER BY ").append(orderBy(query, expressions));
+        return sql.append(orderByAndLimit(query, expressions)).toString();
+    }
 
+    private String orderByAndLimit(OssieQuery query, ShelfExpressions expressions) {
+        StringBuilder sql = new StringBuilder();
+        if (!query.getSorts().isEmpty()) sql.append(" ORDER BY ").append(orderBy(query, expressions));
         if (query.getLimit() != null && query.getLimit() > 0)
             sql.append(" LIMIT ").append(query.getLimit());
         return sql.toString();
+    }
+
+    /** A metric's select item, with any aggregation override applied. */
+    private String metricColumn(NamedMetric m) {
+        OssieQuery.MetricRef v = m.ref();
+        String expr = m.resolved().sql();
+        if (v.getAggregationOverride() != null && !v.getAggregationOverride().isBlank()) {
+            expr = swapAggregation(expr, v.getAggregationOverride().toUpperCase());
+        }
+        return expr + " AS " + quoteAlias(v.getMetric());
+    }
+
+    /** A selected metric and its resolution. */
+    private record NamedMetric(OssieQuery.MetricRef ref, ShelfExpressions.ResolvedSql resolved) {}
+
+    /**
+     * The FROM list. For {@code 0.3.0.dev0} documents it is the join plan over every referenced
+     * dataset (intermediate datasets added, unconnected ones rejected with {@link
+     * OssieJoinPathException}) and each metric's {@code AGG} datasets are checked for fan-out
+     * against all of it, shelf-only datasets included. Legacy documents keep their FROM list and
+     * only log a warning when the datasets have no join path, as a cross join will run.
+     */
+    private static List<String> fromDatasets(
+            Set<String> datasets, List<NamedMetric> metrics, ShelfExpressions expressions) {
+        if (!(expressions instanceof FieldNameResolver resolver)) {
+            warnWithoutJoinPath(datasets, expressions);
+            return List.copyOf(datasets);
+        }
+        JoinGraph graph = resolver.joinGraph();
+        List<String> plan = graph.joinPlan("query", datasets);
+        for (NamedMetric m : metrics) {
+            graph.rejectFanOut(
+                    "query metric '" + m.ref().getMetric() + "'", m.resolved().aggDatasets(), plan);
+        }
+        return plan;
+    }
+
+    private static void warnWithoutJoinPath(Set<String> datasets, ShelfExpressions expressions) {
+        if (!(expressions instanceof LegacyShelfExpressions legacy)) return;
+        try {
+            new JoinGraph(legacy.model()).joinPlan("query", datasets);
+        } catch (OssieJoinPathException e) {
+            log.warn("{} Legacy document: running the query as a cross join, which repeats rows.", e.getMessage());
+        }
     }
 
     /**

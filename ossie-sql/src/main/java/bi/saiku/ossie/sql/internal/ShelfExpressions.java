@@ -33,12 +33,15 @@ interface ShelfExpressions {
      * A resolved metric expression.
      *
      * @param sql the SQL text to select
-     * @param datasets the datasets the expression references, in first-seen order; empty when
-     *     unknown (legacy documents)
+     * @param datasets the datasets the expression reads, as a join plan (intermediate datasets
+     *     included); empty when unknown (legacy documents)
+     * @param aggDatasets the datasets whose metric is evaluated over the joined rows (via {@code
+     *     AGG}, or a dataset metric selected directly), checked for fan-out against the query
      */
-    record ResolvedSql(String sql, List<String> datasets) {
+    record ResolvedSql(String sql, List<String> datasets, List<String> aggDatasets) {
         public ResolvedSql {
             datasets = List.copyOf(datasets);
+            aggDatasets = List.copyOf(aggDatasets);
         }
     }
 }
