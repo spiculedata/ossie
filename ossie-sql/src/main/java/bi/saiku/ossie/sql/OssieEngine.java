@@ -9,6 +9,8 @@ import bi.saiku.ossie.model.OssieDocument;
 import bi.saiku.ossie.model.SemanticModel;
 import bi.saiku.ossie.sql.internal.DatasetSources;
 import bi.saiku.ossie.sql.internal.OssieShelfSqlTranslator;
+import bi.saiku.ossie.sql.internal.OssieTypeSystem;
+import bi.saiku.ossie.sql.internal.PortableExpressions;
 import com.fasterxml.jackson.core.util.DefaultPrettyPrinter;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
@@ -74,6 +76,8 @@ public final class OssieEngine implements AutoCloseable {
     private final Properties jdbcProperties;
     private final OssieShelfSqlTranslator translator;
     private final Path calciteModelFile;
+    /** True when the model declares OSSIE_SQL_2026 expressions (see PortableExpressions). */
+    private final boolean isPortableModel;
 
     private OssieEngine(Builder b) {
         this.document = Objects.requireNonNull(b.document, "semanticModel is required");
@@ -93,12 +97,13 @@ public final class OssieEngine implements AutoCloseable {
         }
         DatasetSources.requireSupported(resolved);
         this.semantic = resolved;
+        this.isPortableModel = PortableExpressions.declaresPortable(resolved);
         this.jdbcUrl = Objects.requireNonNull(b.jdbcUrl, "jdbcUrl is required");
         this.jdbcProperties = new Properties();
         if (b.jdbcUsername != null) this.jdbcProperties.setProperty("user", b.jdbcUsername);
         if (b.jdbcPassword != null) this.jdbcProperties.setProperty("password", b.jdbcPassword);
         if (b.extraJdbcProperties != null) this.jdbcProperties.putAll(b.extraJdbcProperties);
-        this.translator = new OssieShelfSqlTranslator();
+        this.translator = new OssieShelfSqlTranslator(OssieSql2026Rewriter.TargetEngine.fromJdbcUrl(jdbcUrl));
 
         try {
             this.calciteModelFile = writeCalciteModelFile();
@@ -163,6 +168,9 @@ public final class OssieEngine implements AutoCloseable {
         // caseSensitive=false lets our double-quoted identifiers resolve to warehouse columns
         // regardless of the operator's chosen case in the YAML.
         props.setProperty("caseSensitive", "false");
+        // 38-digit DECIMALs, so OSSIE_SQL_2026 true division of wide integers and decimals neither
+        // overflows nor loses scale (see OssieTypeSystem). Legacy-only models keep Calcite's default.
+        if (isPortableModel) props.setProperty("typeSystem", OssieTypeSystem.class.getName() + "#INSTANCE");
         // schemaFactory-provided models get discovered via `model` connection property.
         String calciteUrl = "jdbc:calcite:model=" + calciteModelFile.toAbsolutePath();
         return DriverManager.getConnection(calciteUrl, props);

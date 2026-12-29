@@ -8,6 +8,7 @@ import bi.saiku.ossie.OssieVersions;
 import bi.saiku.ossie.model.SemanticModel;
 import bi.saiku.ossie.sql.OssieJoinPathException;
 import bi.saiku.ossie.sql.OssieQuery;
+import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -56,6 +57,18 @@ public final class OssieShelfSqlTranslator {
     private static final Set<String> KNOWN_AGGS = Set.of("SUM", "AVG", "MIN", "MAX", "COUNT");
     private static final Pattern OUTER_AGG = Pattern.compile("^\\s*(SUM|AVG|MIN|MAX|COUNT)\\s*\\((.*)\\)\\s*$");
 
+    private final TargetEngine engine;
+
+    /** Translator for an unknown warehouse; portable expressions get engine-neutral rewrites. */
+    public OssieShelfSqlTranslator() {
+        this(TargetEngine.OTHER);
+    }
+
+    /** @param engine warehouse that portable (OSSIE_SQL_2026) expressions are rewritten for */
+    public OssieShelfSqlTranslator(TargetEngine engine) {
+        this.engine = engine == null ? TargetEngine.OTHER : engine;
+    }
+
     /** Translate against a legacy-shaped model (no document version). */
     public String translate(OssieQuery query, SemanticModel semantic) {
         return translate(query, semantic, null);
@@ -72,7 +85,7 @@ public final class OssieShelfSqlTranslator {
         }
         ShelfExpressions expressions = OssieVersions.usesFieldNameResolution(documentVersion)
                 ? new FieldNameResolver(semantic)
-                : new LegacyShelfExpressions(semantic);
+                : new LegacyShelfExpressions(semantic, engine);
 
         Set<String> datasets = referencedDatasets(query, expressions);
         List<NamedMetric> metrics = new ArrayList<>();

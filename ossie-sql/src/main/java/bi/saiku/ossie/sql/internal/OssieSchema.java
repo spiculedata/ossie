@@ -6,10 +6,10 @@ package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.OssieVersions;
 import bi.saiku.ossie.model.Dataset;
-import bi.saiku.ossie.model.DialectExpression;
 import bi.saiku.ossie.model.Metric;
 import bi.saiku.ossie.model.Relationship;
 import bi.saiku.ossie.model.SemanticModel;
+import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import com.google.common.collect.ImmutableMap;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -36,7 +36,7 @@ import org.slf4j.LoggerFactory;
  *       JDBC (schema-only mode), a placeholder {@link OssieDatasetTable} keeps introspection
  *       working but scans return zero rows.
  *   <li><b>Metrics</b> — one {@link OssieMetricViewTable} per Ossie metric that carries an
- *       ANSI_SQL dialect. Users write {@code SELECT * FROM SALES.TOTAL_REVENUE} to get the
+ *       OSSIE_SQL_2026 or ANSI_SQL dialect (chosen by {@link PortableExpressions}). Users write {@code SELECT * FROM SALES.TOTAL_REVENUE} to get the
  *       scalar aggregate over its home dataset. MDX-only metrics (calculated members) skip;
  *       they live in Mondrian, not on the SQL surface.
  *   <li><b>Join views</b> — one {@link OssieRelationshipViewTable} per Ossie {@code
@@ -57,6 +57,9 @@ public class OssieSchema extends AbstractSchema {
     /** Name of the hidden sub-schema attached to the root that holds our JdbcSchema — needed to
      *  qualify the SELECT emitted for each Ossie dataset view. Null when no JDBC is wired. */
     private final String jdbcSubSchemaName;
+
+    /** Warehouse that portable (OSSIE_SQL_2026) metric expressions are rewritten for. */
+    private final TargetEngine engine;
 
     /** Schema name Calcite hands us at registration time (from the connect model). Used to
      *  qualify identifiers in metric-view SQL so the parser resolves them across schemas.
@@ -82,17 +85,24 @@ public class OssieSchema extends AbstractSchema {
     private final FieldNameResolver resolver;
 
     public OssieSchema(SemanticModel model, JdbcSchema jdbcSchema, String jdbcSubSchemaName) {
-        this(model, jdbcSchema, jdbcSubSchemaName, null);
+        this(model, jdbcSchema, jdbcSubSchemaName, null, TargetEngine.OTHER);
     }
 
     /**
      * @param documentVersion the Ossie document's {@code version}; {@code 0.3.0.dev0} and later
      *     turn on upstream field-name resolution for relationship keys and metric views
+     * @param engine warehouse that portable metric expressions are rewritten for
      */
-    public OssieSchema(SemanticModel model, JdbcSchema jdbcSchema, String jdbcSubSchemaName, String documentVersion) {
+    public OssieSchema(
+            SemanticModel model,
+            JdbcSchema jdbcSchema,
+            String jdbcSubSchemaName,
+            String documentVersion,
+            TargetEngine engine) {
         this.model = model;
         this.jdbcSchema = jdbcSchema;
         this.jdbcSubSchemaName = jdbcSubSchemaName;
+        this.engine = engine == null ? TargetEngine.OTHER : engine;
         this.resolver = OssieVersions.usesFieldNameResolution(documentVersion) ? new FieldNameResolver(model) : null;
     }
 
@@ -144,7 +154,8 @@ public class OssieSchema extends AbstractSchema {
         //  1. One table per Ossie dataset — either the underlying JdbcTable when a warehouse is
         //     wired, or an OssieDatasetTable placeholder in schema-only mode.
         //  2. One view per Ossie metric — an OssieMetricViewTable whose SQL is
-        //     "SELECT <ANSI_SQL expression> AS <metric_name> FROM <schema>.<home_dataset>".
+        //     "SELECT <expression> AS <metric_name> FROM <schema>.<home_dataset>", the expression
+        //     being the rewritten OSSIE_SQL_2026 entry or else the verbatim ANSI_SQL one.
         //     Users write 'SELECT * FROM <schema>.<metric>' to get the aggregate over the whole
         //     home dataset; downstream slices add per-dimension grouping via relationship-aware
         //     rewrites. Metrics with only an MDX dialect are skipped — those live in Mondrian,
@@ -266,17 +277,26 @@ public class OssieSchema extends AbstractSchema {
     }
 
     /**
-     * Build an {@link OssieMetricViewTable} for a metric. Returns null when the metric has no
-     * ANSI SQL dialect (MDX-only calculated members — they live in Mondrian, not here) or the
-     * model has zero datasets (nowhere to aggregate against).
+     * Build an {@link OssieMetricViewTable} for a metric. Returns null when the metric has neither
+     * an OSSIE_SQL_2026 nor an ANSI_SQL dialect (MDX-only calculated members — they live in
+     * Mondrian, not here), when its portable expression cannot be rewritten for this engine (logged;
+     * a shelf query on it fails with the rewriter's message), or when the model has zero datasets
+     * (nowhere to aggregate against).
      */
     private OssieMetricViewTable buildMetricView(Metric metric) {
         if (resolver != null) return buildResolvedMetricView(metric);
-        String ansiSql = pickAnsiSql(metric);
-        if (ansiSql == null) return null;
-        String homeDataset = pickHomeDataset(ansiSql);
+        PortableExpressions.Choice choice = PortableExpressions.choose(metric.getExpression());
+        if (choice == null) return null;
+        String expressionSql;
+        try {
+            expressionSql = PortableExpressions.engineSql(choice, engine);
+        } catch (IllegalArgumentException e) {
+            log.warn("No SQL view for Ossie metric '{}': {}", metric.getName(), e.getMessage());
+            return null;
+        }
+        String homeDataset = pickHomeDataset(choice.text());
         if (homeDataset == null) return null;
-        return metricView(metric, ansiSql, List.of(homeDataset));
+        return metricView(metric, expressionSql, List.of(homeDataset));
     }
 
     /**
@@ -317,28 +337,15 @@ public class OssieSchema extends AbstractSchema {
     }
 
     /**
-     * Return the ANSI SQL dialect expression from a metric, or null if the metric only has an
-     * MDX dialect (e.g. calculated members). Ossie's spec lets metrics carry multiple dialects;
-     * this adapter only understands ANSI SQL at query time.
-     */
-    private static String pickAnsiSql(Metric metric) {
-        if (metric.getExpression() == null) return null;
-        for (DialectExpression d : metric.getExpression().getDialects()) {
-            if ("ANSI_SQL".equalsIgnoreCase(d.getDialect())) return d.getExpression();
-        }
-        return null;
-    }
-
-    /**
-     * Best-effort resolution of a metric's home dataset from its ANSI SQL text. Scans for a
+     * Best-effort resolution of a metric's home dataset from its expression text. Scans for a
      * dataset name appearing as {@code <ds>.column}, {@code FROM <ds>}, or the bare dataset
      * name; returns the first match. Falls back to the first dataset in the model when the
      * expression is opaque (e.g. a literal or a scalar function with no column reference).
      * Returns null only if the model has zero datasets — in which case there's nothing to
      * aggregate over and the caller should skip the metric.
      */
-    private String pickHomeDataset(String ansiSql) {
-        String lower = ansiSql.toLowerCase(Locale.ROOT);
+    private String pickHomeDataset(String expressionText) {
+        String lower = expressionText.toLowerCase(Locale.ROOT);
         for (Dataset d : model.getDatasets()) {
             String needle = d.getName().toLowerCase(Locale.ROOT);
             if (lower.contains(needle + ".") || lower.contains("from " + needle) || lower.equals(needle)) {

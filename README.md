@@ -418,6 +418,56 @@ ANSI-SQL dialect with a warning.
 
 ---
 
+## OSSIE_SQL_2026 semantics
+
+`ossie-sql` evaluates portable expressions (`OSSIE_SQL_2026`) with the semantics Apache Ossie
+fixes, whatever the warehouse does natively. `OssieSql2026Rewriter` rewrites each portable
+expression for the target engine (detected from the JDBC URL) before Calcite plans it:
+
+| Rule | Postgres | MySQL | DuckDB | H2 |
+| --- | --- | --- | --- | --- |
+| `/` is true division | dividend × `1.0` | dividend × `1.0` | dividend × `1.0` | dividend × `1.0` |
+| `ROUND` half away from zero | spec equivalent (`SIGN`/`FLOOR`) | spec equivalent | native | native |
+| `GREATEST`/`LEAST` NULL if any argument is NULL | `CASE` | `CASE` | `CASE` | `CASE` |
+| `DAYOFWEEK` is ISO (Mon 1 .. Sun 7) | `EXTRACT(ISODOW)` | shifted `DAYOFWEEK()` | `EXTRACT(ISODOW)` | `EXTRACT(ISODOW)` |
+| `DATEDIFF` counts boundaries crossed | calendar parts / Julian day | same | same | same |
+| ASC NULLS LAST, DESC NULLS FIRST by default (see below) | native | `IS NULL` sort key | explicit `NULLS FIRST` | explicit clause |
+
+Only portable expressions are rewritten: an `OSSIE_SQL_2026` entry in a field's or metric's
+`dialects` list (a top-level `sql` will take that role once `ossie-core` supports it). Every reader
+uses the same choice — shelf queries (`execute`/`compile`), the metric views reached through raw
+SQL (`executeSql`, `openConnection`), and field references — preferring the `OSSIE_SQL_2026` entry
+and falling back to a legacy `ANSI_SQL` entry, which reaches Calcite verbatim, as before. A metric
+with only an `OSSIE_SQL_2026` entry gets a metric view too.
+
+**Engine-wide changes for models with portable expressions.** When a model declares at least one
+`OSSIE_SQL_2026` expression, the engine also changes two things for every query on it, legacy
+`ANSI_SQL` metrics and raw `executeSql` included:
+
+- *Default NULL placement.* On DuckDB (`jdbc:duckdb:`, `jdbc:quack:`) and H2 (`jdbc:h2:`) URLs the
+  pushdown dialect (`OssieSqlDialects`) describes the warehouse's real NULL ordering, so pushed-down
+  sorts keep Calcite's (and Ossie's) default: `ASC NULLS LAST`, `DESC NULLS FIRST`. On DuckDB this
+  adds `NULLS FIRST` to every pushed-down `DESC` sort, which DuckDB previously sorted NULLs last.
+- *38-digit DECIMALs* (`OssieTypeSystem`), on the Calcite connection and in the Postgres, DuckDB and
+  H2 pushdown dialects, so true division of a BIGINT or wide DECIMAL does not overflow
+  `DECIMAL(19, 1)`.
+
+A model with only `ANSI_SQL` expressions keeps the previous dialects and Calcite's default type
+system, so its SQL pushes down exactly as before.
+
+**Known gaps.**
+
+- Unknown engines (`OTHER`): `DAYOFWEEK` is rejected with an error, because the ISO mapping is
+  engine-specific; the pushdown dialect is Calcite's auto-detected one, so its DECIMAL casts stay
+  capped at 19 digits and NULL placement is whatever that dialect assumes.
+- `DATE_PART` parts other than year, quarter, month, day, hour, minute, second, dayofyear and
+  dayofweek (for example `week`, `millisecond`) are passed through unchanged.
+- NULL placement assumes the warehouse's default session settings (H2 `DEFAULT_NULL_ORDERING`,
+  etc.); a changed setting is not detected.
+- Window frames are passed through as written; MySQL's `RANGE` frame support differs from the
+  other engines' and is not adjusted.
+- Arguments of expanded `ROUND`, `GREATEST`, `LEAST` and `DATEDIFF` are evaluated more than once.
+
 ## Related
 
 - [Apache Ossie](https://github.com/apache/ossie) — the OSI

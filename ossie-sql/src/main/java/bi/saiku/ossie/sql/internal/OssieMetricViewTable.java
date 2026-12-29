@@ -124,7 +124,9 @@ public class OssieMetricViewTable extends AbstractTable implements TranslatableT
         String columnName = stripQuotes(m.group(4));
         RelDataType columnType = lookupColumnType(typeFactory, columnName);
         if (columnType == null) return typeFactory.createSqlType(SqlTypeName.ANY);
-        RelDataTypeSystem system = RelDataTypeSystem.DEFAULT;
+        // The connection's type system (OssieTypeSystem for 0.3.0.dev0 documents under OssieEngine),
+        // so the declared row type matches the type Calcite derives when it expands the view.
+        RelDataTypeSystem system = typeFactory.getTypeSystem();
         RelDataType derived;
         boolean nullable;
         switch (aggregator) {
