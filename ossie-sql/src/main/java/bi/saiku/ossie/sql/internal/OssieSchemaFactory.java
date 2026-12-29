@@ -130,6 +130,7 @@ public class OssieSchemaFactory implements SchemaFactory {
                             + models.stream().map(m -> m.getName()).toList()));
         }
         DatasetSources.requireSupported(chosen);
+        RelationshipKeys.requirePaired(chosen);
         // Attach the JDBC warehouse as a hidden sub-schema of parentSchema. Calcite's JdbcSchema
         // constructor requires a SchemaPlus with a real parent (it walks up via
         // getParentSchema() during query planning); passing null causes NPE the moment the

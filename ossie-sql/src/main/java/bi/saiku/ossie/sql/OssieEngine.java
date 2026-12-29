@@ -11,6 +11,7 @@ import bi.saiku.ossie.sql.internal.DatasetSources;
 import bi.saiku.ossie.sql.internal.OssieShelfSqlTranslator;
 import bi.saiku.ossie.sql.internal.OssieTypeSystem;
 import bi.saiku.ossie.sql.internal.PortableExpressions;
+import bi.saiku.ossie.sql.internal.RelationshipKeys;
 import com.fasterxml.jackson.core.util.DefaultPrettyPrinter;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
@@ -96,6 +97,7 @@ public final class OssieEngine implements AutoCloseable {
                                     .toList());
         }
         DatasetSources.requireSupported(resolved);
+        RelationshipKeys.requirePaired(resolved);
         this.semantic = resolved;
         this.usesOssieSemantics = PortableExpressions.usesOssieSemantics(document.getVersion());
         this.jdbcUrl = Objects.requireNonNull(b.jdbcUrl, "jdbcUrl is required");
