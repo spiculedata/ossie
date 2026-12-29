@@ -29,6 +29,11 @@ class MySqlFilterRoundTripTest extends FilterRoundTripContract {
     }
 
     @Override
+    protected String timestampColumnType() {
+        return "DATETIME";
+    }
+
+    @Override
     protected String textColumnType() {
         return "VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin";
     }

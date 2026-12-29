@@ -5,6 +5,8 @@
 package bi.saiku.ossie.sql.filters;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import bi.saiku.ossie.sql.OssieEngine;
 import bi.saiku.ossie.sql.OssieQuery;
@@ -56,13 +58,16 @@ public abstract class FilterRoundTripContract {
             "x; y",
             "0123456789");
 
-    /** {@code [id, n, amt, d]} for the typed rows (ids follow the text rows). */
+    /** {@code [id, n, amt, d, flag, ts]} for the typed rows. */
     private static final String[][] TYPED_ROWS = {
-        {"1", "1", "10.50", "2024-01-31"},
-        {"2", "2", "100.00", "2024-02-29"},
-        {"3", "3", "100.50", "2024-03-01"},
-        {"4", "4", "-1.00", "2023-12-31"},
+        {"1", "1", "10.50", "2024-01-31", "TRUE", "2024-01-31 10:00:00"},
+        {"2", "2", "100.00", "2024-02-29", "FALSE", "2024-02-29 23:59:59"},
+        {"3", "3", "100.50", "2024-03-01", "TRUE", "2024-03-01 00:00:00"},
+        {"4", "4", "-1.00", "2023-12-31", "FALSE", "2023-12-31 12:30:00"},
     };
+
+    /** Most characters outside ISO-8859-1 an IN filter may bind as parameters. */
+    private static final int MAX_BOUND_IN_VALUES = 500;
 
     private static final String NO_MATCH = "no such value";
 
@@ -87,6 +92,8 @@ public abstract class FilterRoundTripContract {
               - {name: n, expression: {sql: "n"}}
               - {name: amt, expression: {sql: "amt"}}
               - {name: d, expression: {sql: "d"}}
+              - {name: flag, expression: {sql: "flag"}}
+              - {name: ts, expression: {sql: "ts"}}
             """;
 
     private static final String LEGACY_DOC =
@@ -127,6 +134,14 @@ public abstract class FilterRoundTripContract {
                   expression:
                     dialects:
                     - {dialect: ANSI_SQL, expression: d}
+                - name: flag
+                  expression:
+                    dialects:
+                    - {dialect: ANSI_SQL, expression: flag}
+                - name: ts
+                  expression:
+                    dialects:
+                    - {dialect: ANSI_SQL, expression: ts}
               metrics:
               - name: row_count
                 expression:
@@ -150,6 +165,11 @@ public abstract class FilterRoundTripContract {
         return "VARCHAR(64)";
     }
 
+    /** Column type for date-time values without a time zone. */
+    protected String timestampColumnType() {
+        return "TIMESTAMP";
+    }
+
     /** Whether the warehouse's SQL parser accepts U+0000 inside a string literal (DuckDB does not). */
     protected boolean parsesNulInStringLiterals() {
         return storesNulCharacters();
@@ -167,7 +187,8 @@ public abstract class FilterRoundTripContract {
                 st.execute("DROP TABLE IF EXISTS filter_vals");
                 st.execute("DROP TABLE IF EXISTS typed_vals");
                 st.execute("CREATE TABLE filter_vals (id INT, v " + textColumnType() + ")");
-                st.execute("CREATE TABLE typed_vals (id INT, n INT, amt DECIMAL(10,2), d DATE)");
+                st.execute("CREATE TABLE typed_vals (id INT, n INT, amt DECIMAL(10,2), d DATE, flag BOOLEAN, ts "
+                        + timestampColumnType() + ")");
             }
             try (PreparedStatement ps = c.prepareStatement("INSERT INTO filter_vals VALUES (?, ?)")) {
                 for (String v : storedValues()) {
@@ -179,7 +200,7 @@ public abstract class FilterRoundTripContract {
             try (Statement st = c.createStatement()) {
                 for (String[] r : TYPED_ROWS) {
                     st.execute("INSERT INTO typed_vals VALUES (" + r[0] + ", " + r[1] + ", " + r[2] + ", DATE '" + r[3]
-                            + "')");
+                            + "', " + r[4] + ", TIMESTAMP '" + r[5] + "')");
                 }
             }
         }
@@ -271,6 +292,85 @@ public abstract class FilterRoundTripContract {
             assertEquals(List.of(1, 4), typedIds(engine, "d", "LT", "2024-02-01"));
             assertEquals(List.of(1, 2), typedIds(engine, "d", "BETWEEN", "2024-01-01", "2024-02-29"));
             assertEquals(List.of(2, 4), typedIds(engine, "d", "IN", "2024-02-29", "2023-12-31"));
+            assertEquals(List.of(1, 3), typedIds(engine, "flag", "EQ", "true"));
+            assertEquals(List.of(1, 3), typedIds(engine, "flag", "EQ", "TRUE"));
+            assertEquals(List.of(1, 3), typedIds(engine, "flag", "EQ", "1"));
+            assertEquals(List.of(2, 4), typedIds(engine, "flag", "EQ", "false"));
+            assertEquals(List.of(2, 4), typedIds(engine, "flag", "EQ", "0"));
+            assertEquals(List.of(1), typedIds(engine, "ts", "EQ", "2024-01-31 10:00:00"));
+            assertEquals(List.of(1, 4), typedIds(engine, "ts", "LT", "2024-02-01"));
+            assertEquals(
+                    List.of(1, 2), typedIds(engine, "ts", "BETWEEN", "2024-01-31T00:00:00", "2024-02-29 23:59:59"));
+            assertEquals(List.of(3, 4), typedIds(engine, "ts", "IN", "2024-03-01 00:00", "2023-12-31 12:30:00"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void valuesThatDoNotFitTheColumnTypeAreRejected(String version) throws Exception {
+        String[][] cases = {
+            {"n", "1 OR 1=1"},
+            {"n", "1e5"},
+            {"n", " 1"},
+            {"n", "abc"},
+            {"n", "1;"},
+            {"amt", "1,5"},
+            {"amt", "NaN"},
+            {"d", "2024-02-30"},
+            {"d", "2024/01/31"},
+            {"d", "2024-01-31' OR '1'='1"},
+            {"d", "2024-1-31"},
+            {"ts", "yesterday"},
+            {"ts", "2024-01-31 10:00:00' OR '1'='1"},
+            {"flag", "yes"},
+            {"flag", "t"},
+            {"flag", "TRUE' OR '1'='1"},
+        };
+        try (OssieEngine engine = engine(version)) {
+            for (String[] c : cases) {
+                assertThrows(
+                        IllegalArgumentException.class, () -> typedIds(engine, c[0], "EQ", c[1]), c[0] + " " + c[1]);
+            }
+            assertThrows(IllegalArgumentException.class, () -> typedIds(engine, "n", "IN", "1", "x"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void veryLongInListsMatchExactly(String version) throws Exception {
+        List<String> text = new ArrayList<>(
+                IntStream.range(0, 1500).mapToObj(i -> "missing \\' " + i).toList());
+        text.add("a\\'b");
+        text.add("007");
+        List<String> numbers = new ArrayList<>(IntStream.range(0, 1500)
+                .mapToObj(i -> String.valueOf(100_000 + i))
+                .toList());
+        numbers.add("1");
+        numbers.add("4");
+        try (OssieEngine engine = engine(version)) {
+            assertEquals(List.of(6, 17), ids(engine, filterVals().filter("filter_vals", "v", "IN", text)));
+            assertEquals(List.of(1, 4), typedIds(engine, "n", "IN", numbers.toArray(String[]::new)));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void inListsOutsideLatin1AreBoundUpToALimit(String version) throws Exception {
+        List<String> some = new ArrayList<>(IntStream.range(0, 300)
+                .mapToObj(i -> "missing \uD83D\uDE00 " + i)
+                .toList());
+        some.add("smile \uD83D\uDE00");
+        some.add("\u65e5\u672c\u8a9e");
+        some.add("007");
+        List<String> tooMany = new ArrayList<>(IntStream.range(0, MAX_BOUND_IN_VALUES + 1)
+                .mapToObj(i -> "missing \u65e5 " + i)
+                .toList());
+        try (OssieEngine engine = engine(version)) {
+            assertEquals(List.of(11, 12, 17), ids(engine, filterVals().filter("filter_vals", "v", "IN", some)));
+            IllegalArgumentException e = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> ids(engine, filterVals().filter("filter_vals", "v", "IN", tooMany)));
+            assertTrue(e.getMessage().contains(String.valueOf(MAX_BOUND_IN_VALUES)), e.getMessage());
         }
     }
 

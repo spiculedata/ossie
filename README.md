@@ -403,8 +403,11 @@ The engine picks one of two modes from the document's `version`:
   text field `'007'` matches only `'007'`, on numeric and date fields it
   is converted to that type. `execute` passes values on text fields to the
   warehouse as bind parameters (any character, quotes and backslashes
-  included, round-trips) and writes the others as literals of the field's
-  type; `compile` shows every value as a string literal.
+  included, round-trips) and writes IN lists on text fields as escaped
+  string literals, and other values as literals of the field's type. A
+  value that is not valid for its field's type (`'abc'` on a number, an
+  impossible date) is rejected with `IllegalArgumentException`. `compile`
+  shows every value as a string literal.
 - Sorts by metric alias or by dimension
 - Row limits
 - Cross-dataset joins driven by the `relationships` block, injected

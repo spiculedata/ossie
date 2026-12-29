@@ -58,21 +58,22 @@ public final class OssieShelfSqlTranslator {
     private static final Pattern OUTER_AGG = Pattern.compile("^\\s*(SUM|AVG|MIN|MAX|COUNT)\\s*\\((.*)\\)\\s*$");
 
     /**
-     * Writes shelf filter values into the SQL text: called once per non-null value, in the order
-     * the values appear in the text.
+     * Writes shelf filter values into the SQL text. A writer may return a placeholder that is
+     * replaced later, so the text it returns may be copied into several places of a query.
      */
     public interface FilterValueWriter {
 
-        /** SQL for one filter value: a literal, or {@code ?} for a bind parameter. */
+        /** SQL for one non-null filter value. */
         String write(String value);
 
         /**
-         * True when values may be written as bind parameters. IN filters are then written as
-         * {@code (col = ? OR col = ?)}: Calcite turns a long IN list into a join with a VALUES
-         * list, which some warehouses cannot type when its rows are parameters.
+         * SQL for an IN filter: {@code column} is the filtered expression's SQL and {@code values}
+         * the (non-empty) list of values, which may contain nulls.
          */
-        default boolean bindsParameters() {
-            return false;
+        default String writeIn(String column, List<String> values) {
+            List<String> items = new ArrayList<>();
+            for (String v : values) items.add(v == null ? "NULL" : write(v));
+            return column + " IN (" + String.join(", ", items) + ")";
         }
     }
 
@@ -330,13 +331,7 @@ public final class OssieShelfSqlTranslator {
 
     private String inList(String col, List<String> values) {
         if (values.isEmpty()) return "1 = 0";
-        List<String> items = new ArrayList<>();
-        if (filterValues.bindsParameters()) {
-            for (String v : values) items.add(col + " = " + literal(v));
-            return "(" + String.join(" OR ", items) + ")";
-        }
-        for (String v : values) items.add(literal(v));
-        return col + " IN (" + String.join(", ", items) + ")";
+        return filterValues.writeIn(col, values);
     }
 
     /** A filter value as SQL: written by {@link #filterValues}, whatever the column type. */

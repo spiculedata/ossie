@@ -29,6 +29,10 @@ import org.slf4j.LoggerFactory;
  * #create(DatabaseMetaData)}). When it includes {@code NO_BACKSLASH_ESCAPES}, only quotes are
  * doubled. When it cannot be read, backslash escaping (MySQL's default) is assumed. Connections are
  * expected to share the server's sql_mode; a session that changes it afterwards is not detected.
+ *
+ * <p>Escaping also assumes the JDBC connection's {@code characterEncoding} matches the server's
+ * {@code character_set_client} (Connector/J keeps them in step by default), so the server reads
+ * each escaped character as the one written.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
