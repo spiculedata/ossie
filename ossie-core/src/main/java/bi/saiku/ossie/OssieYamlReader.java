@@ -5,49 +5,51 @@
 package bi.saiku.ossie;
 
 import bi.saiku.ossie.model.OssieDocument;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonDeserializer;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.deser.DeserializationProblemHandler;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 
 /**
- * Loads an {@link OssieDocument} from OSI-flavoured YAML or JSON.
+ * Loads an {@link OssieDocument} from Ossie YAML or JSON.
  *
- * <p>YAML is a strict superset of JSON so the same reader accepts either. dbt Core 1.12's
- * {@code target/osi_document.json} feeds through this class verbatim.
+ * <p>YAML is a strict superset of JSON so the same reader accepts either. dbt Core 1.12's {@code
+ * target/osi_document.json} feeds through this class verbatim.
  *
- * <p>{@link DeserializationFeature#FAIL_ON_UNKNOWN_PROPERTIES} is disabled: additive spec fields
- * that this library version doesn't yet model round-trip silently rather than failing the load.
- * That's the right default for a draft-spec ecosystem where consumers routinely lag emitters.
+ * <p><b>Shapes.</b> Both the current {@code 0.3.0.dev0} shape (one model at the root, {@code
+ * nonportable_extensions}, {@code expression.sql} / {@code nonportable_dialects}) and the legacy
+ * shape of {@code 0.1.0}, {@code 0.1.1} and {@code 0.2.0.dev0} ({@code semantic_model} array,
+ * {@code custom_extensions} with string {@code data}, {@code expression.dialects}) are read into the
+ * same model. The legacy names are mapped to the current ones; an {@code OSSIE_SQL_2026} dialect
+ * entry in a legacy document moves into {@code sql}. Other dialect entries, including {@code
+ * ANSI_SQL}, stay opaque non-portable entries. Every such change, every property the model has no
+ * place for, and every payload that could not be mapped is recorded in {@link
+ * OssieDocument#getReadWarnings()} — nothing is dropped silently.
  *
- * <p>By default, the {@code version:} field is accepted as-is. Callers that need to reject
- * documents at unknown spec versions can opt in with {@link #setStrictVersion(boolean)} — the
- * reader then throws {@link UnsupportedOssieVersionException} on a mismatch. The set of
- * recognised versions is exposed via {@link #getSupportedVersions()} for surfacing in errors and
- * documentation.
+ * <p>By default, the {@code version:} field is accepted as-is. Callers that need to reject documents
+ * at unknown spec versions can opt in with {@link #setStrictVersion(boolean)} — the reader then
+ * throws {@link UnsupportedOssieVersionException} on a mismatch.
  */
 public final class OssieYamlReader {
 
     /**
-     * Ossie / OSI spec versions this library understands. Widens as new drafts land — additive
-     * changes bump the last suffix (e.g. {@code 0.2.0.dev0} → {@code 0.2.0.dev1}); breaking
-     * changes require a new major version of ossie-core itself.
-     *
-     * <p>Included today:
-     *
-     * <ul>
-     *   <li>{@code 0.1.0} — initial public draft
-     *   <li>{@code 0.1.1} — the version dbt Core 1.12 emits at
-     *       {@code target/osi_document.json}
-     *   <li>{@code 0.2.0.dev0} — current apache/ossie draft head
-     * </ul>
+     * Ossie spec versions this library understands: {@code 0.1.0}, {@code 0.1.1} (what dbt Core
+     * 1.12 emits), {@code 0.2.0.dev0} (abandoned upstream development label) and {@code
+     * 0.3.0.dev0} (upstream's current, unreleased development version). See {@link OssieVersions}.
      */
-    public static final Set<String> SUPPORTED_VERSIONS = Set.of("0.1.0", "0.1.1", "0.2.0.dev0");
+    public static final Set<String> SUPPORTED_VERSIONS = OssieVersions.SUPPORTED;
 
     private final ObjectMapper yaml;
     private boolean strictVersion = false;
@@ -58,12 +60,8 @@ public final class OssieYamlReader {
     }
 
     /**
-     * When {@code true}, {@link #read} throws {@link UnsupportedOssieVersionException} if the
-     * document's {@code version} field is not in {@link #SUPPORTED_VERSIONS}. Default {@code false}
-     * — permissive mode for tools that want to attempt a best-effort parse against unfamiliar spec
-     * versions (Jackson's {@code ignoreUnknown} handles additive changes gracefully).
-     *
-     * @return {@code this} for fluent chaining
+     * When true, documents whose {@code version} is missing or not in {@link #SUPPORTED_VERSIONS}
+     * are rejected with {@link UnsupportedOssieVersionException}.
      */
     public OssieYamlReader setStrictVersion(boolean strict) {
         this.strictVersion = strict;
@@ -77,28 +75,80 @@ public final class OssieYamlReader {
 
     public OssieDocument read(Path yamlPath) throws IOException {
         try (InputStream in = Files.newInputStream(yamlPath)) {
-            return checkVersion(yaml.readValue(in, OssieDocument.class));
+            return bind(yaml.readTree(in));
         }
     }
 
     public OssieDocument read(InputStream stream) throws IOException {
-        return checkVersion(yaml.readValue(stream, OssieDocument.class));
+        return bind(yaml.readTree(stream));
     }
 
     public OssieDocument read(Reader reader) throws IOException {
-        return checkVersion(yaml.readValue(reader, OssieDocument.class));
+        return bind(yaml.readTree(reader));
     }
 
     public OssieDocument readString(String yamlText) throws IOException {
-        return checkVersion(yaml.readValue(yamlText, OssieDocument.class));
+        return bind(yaml.readTree(yamlText));
     }
 
-    private OssieDocument checkVersion(OssieDocument doc) {
-        if (!strictVersion) return doc;
-        String version = doc.getVersion();
+    private OssieDocument bind(JsonNode tree) throws IOException {
+        if (tree == null || tree.isMissingNode() || tree.isNull()) {
+            throw new IOException("empty Ossie document");
+        }
+        if (!tree.isObject()) {
+            throw new IOException("an Ossie document must be a mapping at its root, got " + tree.getNodeType());
+        }
+        checkVersion(tree.hasNonNull("version") ? tree.get("version").asText() : null);
+        OssieShapeMigrator.Result migrated = OssieShapeMigrator.toCanonical(tree);
+        List<OssieWarning> warnings = new ArrayList<>(migrated.warnings());
+        OssieDocument doc;
+        try (JsonParser parser = yaml.treeAsTokens(migrated.tree())) {
+            doc = yaml.readerFor(OssieDocument.class)
+                    .withHandler(new UnknownPropertyCollector(warnings, migrated.flatRoot()))
+                    .readValue(parser);
+        }
+        doc.setReadWarnings(warnings);
+        return doc;
+    }
+
+    private void checkVersion(String version) {
+        if (!strictVersion) return;
         if (version == null || !SUPPORTED_VERSIONS.contains(version)) {
             throw new UnsupportedOssieVersionException(version, SUPPORTED_VERSIONS);
         }
-        return doc;
+    }
+
+    /** Records each property the model has no place for, instead of dropping it silently. */
+    private static final class UnknownPropertyCollector extends DeserializationProblemHandler {
+        private static final String FLAT_MODEL_PREFIX = "/semantic_model/0";
+        private final List<OssieWarning> warnings;
+        private final boolean flatRoot;
+
+        UnknownPropertyCollector(List<OssieWarning> warnings, boolean flatRoot) {
+            this.warnings = warnings;
+            this.flatRoot = flatRoot;
+        }
+
+        @Override
+        public boolean handleUnknownProperty(
+                DeserializationContext ctxt,
+                JsonParser p,
+                JsonDeserializer<?> deserializer,
+                Object beanOrClass,
+                String propertyName)
+                throws IOException {
+            String parent = p.getParsingContext().getParent() == null
+                    ? ""
+                    : p.getParsingContext().getParent().pathAsPointer().toString();
+            if (flatRoot && parent.startsWith(FLAT_MODEL_PREFIX)) {
+                parent = parent.substring(FLAT_MODEL_PREFIX.length());
+            }
+            warnings.add(new OssieWarning(
+                    "UNKNOWN_PROPERTY",
+                    parent + "/" + propertyName,
+                    "property is not part of the Ossie model and is not kept"));
+            p.skipChildren();
+            return true;
+        }
     }
 }

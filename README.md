@@ -57,10 +57,11 @@ Read a document — YAML or JSON, same call:
 import bi.saiku.ossie.OssieYamlReader;
 import bi.saiku.ossie.model.OssieDocument;
 
-var doc = new OssieYamlReader().read(Paths.get("target/osi_document.json"));
-System.out.println(doc.getVersion());               // "0.1.1"
-System.out.println(doc.getSemanticModel().size());  // 1
-System.out.println(doc.getSemanticModel().get(0).getDatasets().size());
+var doc = new OssieYamlReader().read(Paths.get("model.ossie.yaml"));
+System.out.println(doc.getVersion());       // "0.3.0.dev0" (or a legacy version)
+System.out.println(doc.getModel().getName());
+System.out.println(doc.getModel().getDatasets().size());
+doc.getReadWarnings().forEach(System.out::println);  // anything the reader mapped or dropped
 ```
 
 Traverse the tree:
@@ -134,17 +135,75 @@ var doc = new OssieYamlReader()
 // OssieYamlReader.SUPPORTED_VERSIONS.
 ```
 
-### Compatibility
+### Spec versions and document shapes
 
-- **OSI spec versions** — the DTO tree covers the v0.1.x and v0.2.x
-  wire formats. `OssieYamlReader.SUPPORTED_VERSIONS` names the exact
-  versions the reader knows about. Unknown top-level and per-entity
-  fields are silently ignored (`@JsonIgnoreProperties(ignoreUnknown =
-  true)`), so additive spec changes round-trip without breaking older
-  consumers.
+| Version | Status upstream | Shape |
+| --- | --- | --- |
+| `0.1.0`, `0.1.1` | released (0.1.1, Dec 2025) | legacy |
+| `0.2.0.dev0` | abandoned development label — there is no 0.2.0 | legacy |
+| `0.3.0.dev0` | current development version, unreleased and mutable | current |
+
+- **Legacy shape:** models in a `semantic_model` array; vendor payloads
+  in `custom_extensions` with `data` as a JSON *string*; expressions in
+  `expression.dialects`.
+- **Current shape:** one model at the document root; vendor payloads in
+  `nonportable_extensions` with `data` as an *object*; the portable
+  `OSSIE_SQL_2026` expression in `expression.sql` and opaque variants
+  in `expression.nonportable_dialects`. Also new: dataset-scoped
+  `metrics`, relationship `cardinality` (default `ManyToOne`),
+  `display_name`, `datatype` and `extended_metadata` on fields and
+  metrics, string-or-object `ai_context`, and structured
+  `source: {kind: table, identifier: [...]}`.
+
+**Reading.** `OssieYamlReader` reads every version above into the same
+model. Legacy names map to the current ones: `custom_extensions` entries
+appear in `getCustomExtensions()` / `getNonportableExtensions()` with
+the string parsed into `getDataNode()` (the original string is still
+returned by `getData()`); `dialects` become `getNonportableDialects()`
+(`getDialects()` is a deprecated alias of the same list). An
+`OSSIE_SQL_2026` dialect entry in a *legacy* document moves into
+`getSql()`; `ANSI_SQL` and every other dialect stay opaque — they are
+never promoted to the portable form. Nothing is dropped silently:
+everything the reader changed, every property the model has no place
+for, and every payload it could not map is listed in
+`doc.getReadWarnings()`.
+
+**Writing.** `OssieYamlWriter.writeAsString(doc)` writes the shape of
+the document's own `version`, so a document read and written again
+keeps its shape (and its legacy `data` strings byte-for-byte). A
+`new OssieDocument()` still declares `0.2.0.dev0` and so writes the
+legacy shape — existing producers' output does not change. To write the
+current shape, set `doc.setVersion(OssieVersions.CURRENT)` or convert
+explicitly:
+
+```java
+OssieYamlWriter.Result r = new OssieYamlWriter().write(doc, OssieVersions.CURRENT);
+r.yaml();      // the document in the 0.3.0.dev0 shape
+r.warnings();  // e.g. NO_PORTABLE_SQL for an expression that only has ANSI_SQL
+```
+
+Writing `0.3.0.dev0` throws `OssieWriteException` for a document with
+more than one model or with embedded `ontology` / `ontology_mappings`
+blocks (upstream moved those to separate ontology and mapping documents,
+which this library does not write yet) instead of dropping them.
+Writing a legacy version reports, as warnings, constructs that legacy
+consumers may ignore (dataset metrics, cardinality, extended metadata,
+structured sources that can't become a dotted string).
+
+`OssieYamlReader.SUPPORTED_VERSIONS` names the versions the reader
+knows; `setStrictVersion(true)` rejects others.
+
 - **JDK** — 21+.
 - **dbt Core** — reads `target/osi_document.json` from dbt 1.12 and up
   verbatim.
+
+### Upstream fixtures
+
+`src/test/resources/upstream/` vendors upstream's schema, its example
+semantic models and its portability fixtures at a pinned commit (see the
+README there). `UpstreamFixturesTest` checks that each reads without
+warnings, writes back losslessly and validates against
+`ossie-schema.json`.
 
 ---
 

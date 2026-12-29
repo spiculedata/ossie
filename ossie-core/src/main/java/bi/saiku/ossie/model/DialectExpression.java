@@ -7,13 +7,20 @@ package bi.saiku.ossie.model;
 import com.fasterxml.jackson.annotation.JsonInclude;
 
 /**
- * Ossie {@code DialectExpression}. Legal {@code dialect} values are constrained by the spec's
- * {@code Dialect} enum ({@code ANSI_SQL}, {@code SNOWFLAKE}, {@code MDX}, {@code TABLEAU}, {@code
- * DATABRICKS}, {@code MAQL}); we don't validate at the model layer — the converter emits only
- * ANSI_SQL and MDX, and validation lives in the writer round-trip test.
+ * One {@code expression.nonportable_dialects[]} entry ({@code expression.dialects[]} in legacy
+ * documents): an expression in a named vendor or third-party language. Ossie treats every dialect
+ * as opaque, including an entry named {@code OSSIE_SQL_2026}; the portable form lives in {@link
+ * Expression#getSql()}.
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public class DialectExpression {
+
+    /** Dialect token of legacy Saiku and ANSI-flavoured documents. Opaque to Ossie. */
+    public static final String ANSI_SQL = "ANSI_SQL";
+
+    /** Name of Ossie's portable language. As a dialect entry it is opaque in 0.3.0.dev0. */
+    public static final String OSSIE_SQL_2026 = "OSSIE_SQL_2026";
+
     private String dialect;
     private String expression;
 

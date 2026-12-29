@@ -7,29 +7,29 @@ package bi.saiku.ossie;
 import bi.saiku.ossie.model.OssieDocument;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.fasterxml.jackson.dataformat.yaml.YAMLGenerator;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.Writer;
+import java.util.List;
 
 /**
- * Serialise an {@link OssieDocument} tree as Ossie-flavoured YAML.
+ * Writes an {@link OssieDocument} as Ossie YAML.
  *
- * <p>Config choices (all deliberate):
+ * <p><b>Which shape is written.</b> By default the shape of the document's own {@link
+ * OssieDocument#getVersion() version}: a legacy version ({@code 0.1.0}, {@code 0.1.1}, {@code
+ * 0.2.0.dev0}) writes the {@code semantic_model} wrapper with {@code custom_extensions} (string
+ * {@code data}) and {@code expression.dialects}; {@code 0.3.0.dev0} (and any later version) writes
+ * one model at the root with {@code nonportable_extensions} (object {@code data}), {@code
+ * expression.sql} and {@code expression.nonportable_dialects}. A document read and written again
+ * therefore keeps its shape, and a newly constructed document still writes the legacy shape until
+ * its version is set to {@link OssieVersions#CURRENT}.
  *
- * <ul>
- *   <li>{@code MINIMIZE_QUOTES} — omit YAML quotes on scalars that don't need them, so downstream
- *       diffs stay compact.
- *   <li>{@code SPLIT_LINES} disabled — the writer keeps long expression strings on one line rather
- *       than folding at 80 cols, so a metric like {@code SUM(orders.amount) / COUNT(...)} stays
- *       machine-parseable and readable.
- *   <li>No leading {@code ---} document marker — Ossie examples don't use one, and Jackson's YAML
- *       module is opt-in on emitting it.
- *   <li>{@code custom_extensions[].data} is a JSON-encoded string per the Ossie spec, NOT an
- *       inlined object. Callers pre-serialise their payload with Jackson before setting {@code
- *       data}; the writer doesn't try to be clever.
- * </ul>
+ * <p>{@link #write(OssieDocument, String)} converts to another version's shape and reports what
+ * could not be carried over. Writing {@code 0.3.0.dev0} fails with {@link OssieWriteException} for
+ * a document with more than one model or with embedded ontology blocks, rather than dropping them.
  */
 public final class OssieYamlWriter {
 
@@ -44,15 +44,37 @@ public final class OssieYamlWriter {
         this.yaml.enable(SerializationFeature.INDENT_OUTPUT);
     }
 
+    /** The text written and what could not be represented in the target shape. */
+    public record Result(String yaml, String targetVersion, List<OssieWarning> warnings) {}
+
+    /** Write in the shape of the document's own version. */
     public String writeAsString(OssieDocument doc) throws IOException {
-        return yaml.writeValueAsString(doc);
+        return write(doc, doc.getVersion()).yaml();
     }
 
+    /**
+     * Write in the shape of {@code targetVersion}, declaring that version. A null target writes the
+     * legacy shape with no {@code version} key.
+     *
+     * @throws OssieWriteException when the document cannot be represented in that shape
+     */
+    public Result write(OssieDocument doc, String targetVersion) throws IOException {
+        OssieShapeMigrator.Result shaped = shape(doc, targetVersion);
+        return new Result(yaml.writeValueAsString(shaped.tree()), targetVersion, shaped.warnings());
+    }
+
+    /** Write in the shape of the document's own version. Closes {@code out}, as Jackson does. */
     public void write(OssieDocument doc, OutputStream out) throws IOException {
-        yaml.writeValue(out, doc);
+        yaml.writeValue(out, shape(doc, doc.getVersion()).tree());
     }
 
+    /** Write in the shape of the document's own version. Closes {@code out}, as Jackson does. */
     public void write(OssieDocument doc, Writer out) throws IOException {
-        yaml.writeValue(out, doc);
+        yaml.writeValue(out, shape(doc, doc.getVersion()).tree());
+    }
+
+    private OssieShapeMigrator.Result shape(OssieDocument doc, String targetVersion) {
+        ObjectNode canonical = yaml.valueToTree(doc);
+        return OssieShapeMigrator.fromCanonical(canonical, targetVersion);
     }
 }

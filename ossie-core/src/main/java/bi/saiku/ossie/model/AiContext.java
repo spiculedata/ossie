@@ -4,23 +4,82 @@
  */
 package bi.saiku.ossie.model;
 
-import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonValue;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
- * Ossie {@code AIContext} — additional context for AI tools attached to any Ossie element (model,
- * dataset, field, metric, relationship). The spec keeps the shape loose ("string or object") for
- * forward-compat with future keys; we pin the two fields that matter today ({@code instructions} +
- * {@code synonyms}) and let anything else round-trip through Jackson's default handling.
+ * {@code ai_context}: free-form guidance for AI tools. Upstream allows either a plain string or an
+ * object with {@code instructions}, {@code synonyms}, {@code examples} and any further keys.
  *
- * <p>Direct 1:1 with Saiku's {@code saiku.semantic.description} (→ {@code instructions}) and
- * {@code saiku.semantic.synonyms} (→ {@code synonyms}) annotation keys.
+ * <p>A string is read into {@link #getInstructions()} and written back as a string, so both forms
+ * round-trip. Keys other than the three known ones are kept in {@link #getAdditionalProperties()}.
  */
-@JsonInclude(JsonInclude.Include.NON_EMPTY)
 public class AiContext {
+    private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
+
     private String instructions;
     private List<String> synonyms = new ArrayList<>();
+    private List<String> examples = new ArrayList<>();
+    private Map<String, JsonNode> additionalProperties = new LinkedHashMap<>();
+    private boolean stringForm;
+
+    public AiContext() {}
+
+    /** Read either form. */
+    @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
+    public static AiContext fromJson(JsonNode node) {
+        AiContext ctx = new AiContext();
+        if (node == null || node.isNull()) return ctx;
+        if (node.isTextual()) {
+            ctx.instructions = node.asText();
+            ctx.stringForm = true;
+            return ctx;
+        }
+        if (!node.isObject()) {
+            throw new IllegalArgumentException("ai_context must be a string or an object, got " + node.getNodeType());
+        }
+        Iterator<Map.Entry<String, JsonNode>> it = node.fields();
+        while (it.hasNext()) {
+            Map.Entry<String, JsonNode> e = it.next();
+            switch (e.getKey()) {
+                case "instructions" ->
+                    ctx.instructions =
+                            e.getValue().isNull() ? null : e.getValue().asText();
+                case "synonyms" -> ctx.synonyms = strings(e.getValue());
+                case "examples" -> ctx.examples = strings(e.getValue());
+                default -> ctx.additionalProperties.put(e.getKey(), e.getValue());
+            }
+        }
+        return ctx;
+    }
+
+    /** Write the form it was read in: a string when it was one and still only holds instructions. */
+    @JsonValue
+    public JsonNode toJson() {
+        if (stringForm && synonyms.isEmpty() && examples.isEmpty() && additionalProperties.isEmpty()) {
+            return instructions == null ? NODES.nullNode() : NODES.textNode(instructions);
+        }
+        ObjectNode out = NODES.objectNode();
+        if (instructions != null) out.put("instructions", instructions);
+        if (!synonyms.isEmpty()) synonyms.forEach(out.putArray("synonyms")::add);
+        if (!examples.isEmpty()) examples.forEach(out.putArray("examples")::add);
+        additionalProperties.forEach(out::set);
+        return out;
+    }
+
+    private static List<String> strings(JsonNode node) {
+        List<String> out = new ArrayList<>();
+        if (node != null && node.isArray()) node.forEach(n -> out.add(n.asText()));
+        return out;
+    }
 
     public String getInstructions() {
         return instructions;
@@ -38,7 +97,36 @@ public class AiContext {
         this.synonyms = v == null ? new ArrayList<>() : v;
     }
 
+    public List<String> getExamples() {
+        return examples;
+    }
+
+    public void setExamples(List<String> v) {
+        this.examples = v == null ? new ArrayList<>() : v;
+    }
+
+    /** Keys other than {@code instructions}, {@code synonyms} and {@code examples}, kept verbatim. */
+    public Map<String, JsonNode> getAdditionalProperties() {
+        return additionalProperties;
+    }
+
+    public void setAdditionalProperties(Map<String, JsonNode> v) {
+        this.additionalProperties = v == null ? new LinkedHashMap<>() : v;
+    }
+
+    /** True when this context was read from (and will be written as) a plain string. */
+    public boolean isStringForm() {
+        return stringForm;
+    }
+
+    public void setStringForm(boolean v) {
+        this.stringForm = v;
+    }
+
     public boolean isEmpty() {
-        return (instructions == null || instructions.isBlank()) && (synonyms == null || synonyms.isEmpty());
+        return (instructions == null || instructions.isBlank())
+                && (synonyms == null || synonyms.isEmpty())
+                && (examples == null || examples.isEmpty())
+                && (additionalProperties == null || additionalProperties.isEmpty());
     }
 }
