@@ -5,8 +5,7 @@
 package bi.saiku.ossie.sql.internal;
 
 import java.util.List;
-import java.util.Locale;
-import org.apache.calcite.adapter.jdbc.JdbcSchema;
+import java.util.function.Function;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.type.RelDataType;
@@ -43,7 +42,9 @@ public class OssieRelationshipViewTable extends AbstractTable implements Transla
     private final String viewName;
     private final String viewSql;
     private final List<String> schemaPath;
-    private final JdbcSchema jdbcSchema;
+    /** Resolves a warehouse source table by name (null when missing or without JDBC). */
+    private final Function<String, Table> sourceTables;
+
     private final String fromSourceTable;
     private final String toSourceTable;
 
@@ -51,13 +52,13 @@ public class OssieRelationshipViewTable extends AbstractTable implements Transla
             String viewName,
             String viewSql,
             List<String> schemaPath,
-            JdbcSchema jdbcSchema,
+            Function<String, Table> sourceTables,
             String fromSourceTable,
             String toSourceTable) {
         this.viewName = viewName;
         this.viewSql = viewSql;
         this.schemaPath = schemaPath;
-        this.jdbcSchema = jdbcSchema;
+        this.sourceTables = sourceTables;
         this.fromSourceTable = fromSourceTable;
         this.toSourceTable = toSourceTable;
     }
@@ -70,10 +71,8 @@ public class OssieRelationshipViewTable extends AbstractTable implements Transla
         // stable column naming. Users who want cleaner projection can wrap it in their own
         // SELECT.
         RelDataTypeFactory.Builder b = typeFactory.builder();
-        if (jdbcSchema != null) {
-            addColumnsFromSourceTable(typeFactory, b, fromSourceTable);
-            addColumnsFromSourceTable(typeFactory, b, toSourceTable);
-        }
+        addColumnsFromSourceTable(typeFactory, b, fromSourceTable);
+        addColumnsFromSourceTable(typeFactory, b, toSourceTable);
         if (b.getFieldCount() == 0) {
             // Neither side resolvable — schema-only mode or the JDBC lookup missed. Return a
             // one-column ANY row so the table registers without blowing up the schema.
@@ -92,22 +91,12 @@ public class OssieRelationshipViewTable extends AbstractTable implements Transla
 
     private void addColumnsFromSourceTable(
             RelDataTypeFactory typeFactory, RelDataTypeFactory.Builder builder, String sourceTable) {
-        if (sourceTable == null) return;
-        Table underlying = firstNonNull(
-                jdbcSchema.getTable(sourceTable),
-                jdbcSchema.getTable(sourceTable.toUpperCase(Locale.ROOT)),
-                jdbcSchema.getTable(sourceTable.toLowerCase(Locale.ROOT)));
+        Table underlying = sourceTable == null ? null : sourceTables.apply(sourceTable);
         if (underlying == null) return;
         RelDataType rowType = underlying.getRowType(typeFactory);
         for (RelDataTypeField f : rowType.getFieldList()) {
             builder.add(f.getName(), f.getType());
         }
-    }
-
-    @SafeVarargs
-    private static <T> T firstNonNull(T... values) {
-        for (T v : values) if (v != null) return v;
-        return null;
     }
 
     @Override

@@ -10,12 +10,14 @@ import bi.saiku.ossie.model.Metric;
 import bi.saiku.ossie.model.Relationship;
 import bi.saiku.ossie.model.SemanticModel;
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableMap;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Supplier;
 import org.apache.calcite.adapter.jdbc.JdbcSchema;
 import org.apache.calcite.schema.Schema;
 import org.apache.calcite.schema.SchemaPlus;
@@ -87,6 +89,12 @@ public class OssieSchema extends AbstractSchema {
     /** Resolves {@code 0.3.0.dev0} field names; null for legacy documents. */
     private final FieldNameResolver resolver;
 
+    /** Each source table resolved once against the warehouse; null when no JDBC is wired. */
+    private final SourceTables sourceTables;
+
+    /** Built on first use, after {@link #bindSchemaName}, and then reused for this schema's life. */
+    private final Supplier<Map<String, Table>> tableMap = Suppliers.memoize(this::buildTableMap);
+
     public OssieSchema(SemanticModel model, JdbcSchema jdbcSchema, String jdbcSubSchemaName) {
         this(model, jdbcSchema, jdbcSubSchemaName, null, TargetEngine.OTHER);
     }
@@ -107,6 +115,7 @@ public class OssieSchema extends AbstractSchema {
         this.jdbcSubSchemaName = jdbcSubSchemaName;
         this.engine = engine == null ? TargetEngine.OTHER : engine;
         this.documentVersion = documentVersion;
+        this.sourceTables = jdbcSchema == null ? null : new SourceTables(jdbcSchema);
         this.resolver = OssieVersions.usesFieldNameResolution(documentVersion)
                 ? new FieldNameResolver(model, this.engine)
                 : null;
@@ -151,14 +160,23 @@ public class OssieSchema extends AbstractSchema {
         return List.copyOf(columns);
     }
 
+    /**
+     * The schema's tables, built once: Calcite asks for this map on every table and name lookup,
+     * and each build would otherwise resolve every source table against the warehouse again.
+     */
     @Override
     protected Map<String, Table> getTableMap() {
+        return tableMap.get();
+    }
+
+    private Map<String, Table> buildTableMap() {
         // Deterministic linked map so SHOW TABLES / information_schema output is stable across
         // restarts (BI tools cache introspection results by dataset name).
         //
         // Structure of what we register:
-        //  1. One table per Ossie dataset — either the underlying JdbcTable when a warehouse is
-        //     wired, or an OssieDatasetTable placeholder in schema-only mode.
+        //  1. One table per Ossie dataset — the underlying JdbcTable when a warehouse is wired
+        //     (a MissingSourceTable that fails queries when the warehouse lacks the source), or an
+        //     OssieDatasetTable placeholder in schema-only mode.
         //  2. One view per Ossie metric — an OssieMetricViewTable whose SQL is
         //     "SELECT <expression> AS <metric_name> FROM <schema>.<home_dataset>", the expression
         //     being the rewritten OSSIE_SQL_2026 entry or else the verbatim ANSI_SQL one.
@@ -172,20 +190,7 @@ public class OssieSchema extends AbstractSchema {
         // an expected case).
         Map<String, Table> tables = new LinkedHashMap<>();
         for (Dataset dataset : model.getDatasets()) {
-            Table table = null;
-            if (jdbcSchema != null) {
-                String sourceTable = DatasetSources.tableName(dataset);
-                table = firstNonNull(
-                        jdbcSchema.getTable(sourceTable),
-                        jdbcSchema.getTable(sourceTable.toUpperCase()),
-                        jdbcSchema.getTable(sourceTable.toLowerCase()));
-            }
-            if (table == null) {
-                // Schema-only fallback — no JDBC, or the underlying table wasn't found. Register
-                // a placeholder table synthesised from the Ossie fields so introspection works.
-                table = new OssieDatasetTable(dataset, null);
-            }
-            tables.put(dataset.getName(), table);
+            tables.put(dataset.getName(), datasetTable(dataset));
         }
         for (Metric metric : model.getMetrics()) {
             if (tables.containsKey(metric.getName())) continue;
@@ -204,6 +209,23 @@ public class OssieSchema extends AbstractSchema {
             if (view != null) tables.put(viewName, view);
         }
         return ImmutableMap.copyOf(tables);
+    }
+
+    /**
+     * The table behind a dataset. Schema-only mode (no JDBC) registers a placeholder synthesised
+     * from the Ossie fields so introspection works; with a warehouse wired, a source table it
+     * doesn't have is reported when a query reads the dataset, never replaced by empty data.
+     */
+    private Table datasetTable(Dataset dataset) {
+        if (sourceTables == null) return new OssieDatasetTable(dataset, null);
+        String sourceTable = DatasetSources.tableName(dataset);
+        Table table = sourceTables.find(sourceTable);
+        return table != null ? table : new MissingSourceTable(dataset.getName(), sourceTable);
+    }
+
+    /** The warehouse table named {@code sourceTable}; null when it's missing or no JDBC is wired. */
+    private Table sourceTable(String sourceTable) {
+        return sourceTables == null ? null : sourceTables.find(sourceTable);
     }
 
     /** Public for the schema-only mode too — kept short so it never collides with a dataset. */
@@ -229,7 +251,7 @@ public class OssieSchema extends AbstractSchema {
             String viewSql = resolvedJoinViewSql(rel, fromDs, toDs, effectiveSchemaName);
             if (viewSql == null) return null;
             return new OssieRelationshipViewTable(
-                    joinViewName(rel), viewSql, List.of(effectiveSchemaName), jdbcSchema, fromSource, toSource);
+                    joinViewName(rel), viewSql, List.of(effectiveSchemaName), this::sourceTable, fromSource, toSource);
         }
         // Build "a.<col> = b.<col> AND ..." predicate.
         StringBuilder predicate = new StringBuilder();
@@ -242,7 +264,7 @@ public class OssieSchema extends AbstractSchema {
                 + "JOIN \"" + effectiveSchemaName + "\".\"" + toDs.getName() + "\" b "
                 + "ON " + predicate;
         return new OssieRelationshipViewTable(
-                joinViewName(rel), viewSql, List.of(effectiveSchemaName), jdbcSchema, fromSource, toSource);
+                joinViewName(rel), viewSql, List.of(effectiveSchemaName), this::sourceTable, fromSource, toSource);
     }
 
     /**
@@ -339,7 +361,7 @@ public class OssieSchema extends AbstractSchema {
         Dataset home = findDataset(datasets.get(0));
         String homeSource = home == null ? null : DatasetSources.tableName(home);
         return new OssieMetricViewTable(
-                metric, viewSql, List.of(effectiveSchemaName), jdbcSchema, homeSource, expressionSql);
+                metric, viewSql, List.of(effectiveSchemaName), this::sourceTable, homeSource, expressionSql);
     }
 
     /**
@@ -359,12 +381,6 @@ public class OssieSchema extends AbstractSchema {
             }
         }
         return model.getDatasets().isEmpty() ? null : model.getDatasets().get(0).getName();
-    }
-
-    @SafeVarargs
-    private static <T> T firstNonNull(T... values) {
-        for (T v : values) if (v != null) return v;
-        return null;
     }
 
     /**
