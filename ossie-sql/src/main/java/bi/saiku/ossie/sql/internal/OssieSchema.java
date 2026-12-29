@@ -69,21 +69,6 @@ public class OssieSchema extends AbstractSchema {
      *  Falls back to the Ossie model name (usually the same). */
     private volatile String selfSchemaName;
 
-    /**
-     * Registry of live OssieSchema instances keyed by the name Calcite registered them under.
-     * Populated by {@link OssieSchemaFactory#create} via {@link #register}. Consulted by
-     * {@link OssieAutoJoinRule} when it needs to identify whether a TableScan is Ossie-backed —
-     * {@code RelOptTable.unwrap(OssieSchema.class)} doesn't work because our datasets surface as
-     * {@link JdbcSchema}-owned tables, so the direct unwrap path finds JdbcSchema not OssieSchema.
-     * A name-based registry is the pragmatic fallback.
-     *
-     * <p>Static state is unfortunate but acceptable: Calcite's own JdbcSchema uses similar
-     * process-wide caches. Multiple factories creating a schema with the same name → last-wins
-     * (config error the user needs to fix upstream).
-     */
-    private static final java.util.concurrent.ConcurrentMap<String, OssieSchema> REGISTRY =
-            new java.util.concurrent.ConcurrentHashMap<>();
-
     /** Resolves {@code 0.3.0.dev0} field names; null for legacy documents. */
     private final FieldNameResolver resolver;
 
@@ -102,6 +87,7 @@ public class OssieSchema extends AbstractSchema {
             String jdbcSubSchemaName,
             String documentVersion,
             TargetEngine engine) {
+        RelationshipKeys.requirePaired(model);
         this.model = model;
         this.jdbcSchema = jdbcSchema;
         this.jdbcSubSchemaName = jdbcSubSchemaName;
@@ -112,18 +98,13 @@ public class OssieSchema extends AbstractSchema {
                 : null;
     }
 
-    /** Called by {@link OssieSchemaFactory} immediately after construction. Also registers this
-     *  schema in the process-wide registry so {@link OssieAutoJoinRule} can look it up by name. */
+    /**
+     * Called by {@link OssieSchemaFactory} immediately after construction with the name Calcite
+     * registers this schema under. {@link OssieAutoJoinRule} finds the schema behind a scan through
+     * the scan's own catalog, so nothing here is shared between connections or engines.
+     */
     void bindSchemaName(String name) {
         this.selfSchemaName = name;
-        REGISTRY.put(name, this);
-    }
-
-    /** Look up a registered OssieSchema by the name it was registered under. Used by
-     *  {@link OssieAutoJoinRule} to identify Ossie-backed TableScans without unwrapping through
-     *  {@link JdbcSchema}. Returns null when no OssieSchema is registered under {@code name}. */
-    static OssieSchema lookupRegistered(String name) {
-        return REGISTRY.get(name);
     }
 
     public SemanticModel model() {
@@ -213,12 +194,12 @@ public class OssieSchema extends AbstractSchema {
 
     /**
      * Build a pre-joined view for an Ossie relationship. Returns null when either side doesn't
-     * resolve to a registered dataset or the relationship has zero join columns.
+     * resolve to a registered dataset; throws when its keys can't be paired (never a cross join).
      */
     private OssieRelationshipViewTable buildJoinView(Relationship rel) {
         if (rel.getFrom() == null || rel.getTo() == null) return null;
-        if (rel.getFromColumns().isEmpty() || rel.getToColumns().isEmpty()) return null;
-        if (rel.getFromColumns().size() != rel.getToColumns().size()) return null;
+        RelationshipKeys.requirePaired(
+                rel, rel.getFromColumns().size(), rel.getToColumns().size());
         Dataset fromDs = findDataset(rel.getFrom());
         Dataset toDs = findDataset(rel.getTo());
         if (fromDs == null || toDs == null) return null;
