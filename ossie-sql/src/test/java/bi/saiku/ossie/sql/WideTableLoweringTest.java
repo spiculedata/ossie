@@ -482,6 +482,20 @@ class WideTableLoweringTest {
     }
 
     @Test
+    void aDimensionFilteredToOneValueIsReturnedFromEveryBranch() throws Exception {
+        // Calcite projects the bound filter value in place of the dimension in each branch.
+        assertRows(
+                SHOP,
+                shop().rows("customers", "region")
+                        .rows("orders", "customer_id")
+                        .values("revenue")
+                        .values("line_revenue")
+                        .filter("customers", "region", "EQ", "EAST"),
+                "EAST|1|150|150",
+                "EAST|2|200|200");
+    }
+
+    @Test
     void sortsAndLimitApplyToTheCombinedResult() throws Exception {
         try (OssieEngine engine = engine(SHOP)) {
             OssieResult r = engine.execute(shop().rows("customers", "region")
