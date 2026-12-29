@@ -308,10 +308,43 @@ try (var engine = OssieEngine.builder()
 Calcite's auto-join rule wires the join between them from the
 `relationships` block in the YAML — you don't write the ON clause.
 
+### How field and metric names are resolved
+
+The engine picks one of two modes from the document's `version`:
+
+- **`0.3.0.dev0` and later — upstream Apache Ossie name resolution.**
+  Expression text is the portable `expression.sql`; an `ANSI_SQL`
+  entry under `nonportable_dialects` is used only when `sql` is absent.
+  - A field's `sql` names columns of its dataset's `source`,
+    unqualified, and is emitted with the dataset name as table alias:
+    `LOWER(COUNTRY)` in `customers` becomes `LOWER("customers"."COUNTRY")`.
+    Rows, columns, filters and sorts use that resolved expression, so
+    computed fields group and filter correctly.
+  - A dataset-scoped metric (`datasets[].metrics`) names that
+    dataset's fields unqualified and raw source columns as
+    `source.column`. Select it as `dataset.metric`, e.g.
+    `.values("orders.total_amount")`. `AGG(source.measure)` needs a
+    measure-relation source and is rejected.
+  - A model metric names fields as `dataset.field` (an unqualified
+    name, or a source column, is an error) and may evaluate a
+    dataset-scoped metric with `AGG(dataset.metric)`, which is
+    inlined as that metric's aggregate over the query's joined rows.
+  - `primary_key`, `from_columns` and `to_columns` name fields. The
+    auto-join joins on the source column each key field reads; a key
+    field with a computed expression can't be auto-joined and is
+    reported as an error.
+  - A structured `source: {kind: table, identifier: [...]}` reads the
+    table named by the last identifier part; any other `kind` makes
+    `OssieEngine.build()` throw.
+- **`0.1.x` / `0.2.0.dev0` — legacy.** A field's
+  `expression.dialects.ANSI_SQL` entry is the raw warehouse column (the
+  field name when absent), a metric's `ANSI_SQL` text is emitted
+  verbatim, and relationship columns are warehouse columns.
+
 ### What's supported
 
-- Dimensions on Rows and Columns shelves, mapped to arbitrary column
-  expressions via `field.expression.dialects.ANSI_SQL`
+- Dimensions on Rows and Columns shelves, mapped to field expressions
+  (see above)
 - Metrics with inline SQL expressions (aggregations, ratios,
   arbitrary scalar arithmetic — TPC-DS's `SUM(sales) / COUNT(DISTINCT
   customer)` shape works verbatim)

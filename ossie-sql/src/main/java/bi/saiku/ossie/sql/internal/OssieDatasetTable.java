@@ -99,8 +99,7 @@ public class OssieDatasetTable extends AbstractTable implements ScannableTable, 
     private Table resolveDelegate() {
         if (jdbcSchema == null) return null;
         if (jdbcDelegate != null) return jdbcDelegate;
-        String source = dataset.getSource();
-        String tableName = source == null ? dataset.getName() : lastDot(source);
+        String tableName = DatasetSources.tableName(dataset);
         jdbcDelegate = jdbcSchema.getTable(tableName);
         if (jdbcDelegate == null) {
             // Try case-insensitive fallback — some warehouses lowercase, some uppercase.
@@ -112,11 +111,6 @@ public class OssieDatasetTable extends AbstractTable implements ScannableTable, 
             }
         }
         return jdbcDelegate;
-    }
-
-    private static String lastDot(String s) {
-        int idx = s.lastIndexOf('.');
-        return idx < 0 ? s : s.substring(idx + 1);
     }
 
     @Override

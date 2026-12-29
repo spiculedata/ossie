@@ -18,6 +18,7 @@ import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexBuilder;
+import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.tools.RelBuilder;
@@ -83,6 +84,9 @@ public class OssieAutoJoinRule extends RelOptRule {
      */
     public static final OssieAutoJoinRule INSTANCE = new OssieAutoJoinRule();
 
+    /** Bound on the node walk in {@link #originOf}, guarding against unusual plan shapes. */
+    private static final int MAX_TRACE_DEPTH = 64;
+
     private OssieAutoJoinRule() {
         super(operand(LogicalJoin.class, any()), "OssieAutoJoinRule");
     }
@@ -133,9 +137,8 @@ public class OssieAutoJoinRule extends RelOptRule {
         RelDataType rightScanRow = rightScan.getRowType();
 
         // Build ON predicate using column indices from the raw TableScan row types.
-        boolean sameDirection = relationship.getFrom().equals(left.datasetName);
-        List<String> leftKeyCols = sameDirection ? relationship.getFromColumns() : relationship.getToColumns();
-        List<String> rightKeyCols = sameDirection ? relationship.getToColumns() : relationship.getFromColumns();
+        List<String> leftKeyCols = keyColumns(left.schema, relationship, left.datasetName);
+        List<String> rightKeyCols = keyColumns(left.schema, relationship, right.datasetName);
         if (leftKeyCols.size() != rightKeyCols.size() || leftKeyCols.isEmpty()) return;
 
         int leftFieldCount = leftScanRow.getFieldCount();
@@ -154,39 +157,10 @@ public class OssieAutoJoinRule extends RelOptRule {
 
         // Compose using RelBuilder. .push(leftScan).push(rightScan).join(INNER, condition) leaves
         // the joined tables on the stack; we then Project to keep exactly the columns the
-        // original join was producing (found by matching column NAMES from the original row
-        // type against the joined row type, which has all columns from both TableScans).
+        // original join was producing (each traced back to its dataset column, see
+        // projectOriginalColumns).
         builder.push(leftScan).push(rightScan).join(org.apache.calcite.rel.core.JoinRelType.INNER, condition);
-        RelDataType originalRow = join.getRowType();
-        RelDataType joinedRow = builder.peek().getRowType();
-        List<RexNode> projections = new ArrayList<>();
-        List<String> projectionNames = new ArrayList<>();
-        for (RelDataTypeField original : originalRow.getFieldList()) {
-            // Find the column in the joined row type by name. First hit wins — deterministic
-            // because RelBuilder preserves left-then-right order.
-            int foundIdx = -1;
-            for (int i = 0; i < joinedRow.getFieldCount(); i++) {
-                if (joinedRow.getFieldList().get(i).getName().equalsIgnoreCase(original.getName())) {
-                    foundIdx = i;
-                    break;
-                }
-            }
-            if (foundIdx < 0) {
-                // Column not found by name — Calcite's projection pushdown has stripped the
-                // original columns and replaced them with synthetic ones (typically "DUMMY"
-                // when the outer query is COUNT(*) with no column references). Substitute a
-                // zero literal of the expected type so downstream shape-matches; the value is
-                // never actually read for aggregate-only queries. Zero (not NULL) because
-                // Calcite's DUMMY columns are declared NOT NULL and transformTo rejects
-                // nullability mismatches.
-                projections.add(rex.makeZeroLiteral(original.getType()));
-            } else {
-                projections.add(
-                        rex.makeInputRef(joinedRow.getFieldList().get(foundIdx).getType(), foundIdx));
-            }
-            projectionNames.add(original.getName());
-        }
-        builder.project(projections, projectionNames);
+        projectOriginalColumns(builder, join, List.of(left.datasetName, right.datasetName), List.of(0, leftFieldCount));
         RelNode rewritten = builder.build();
         log.debug(
                 "OssieAutoJoinRule: injecting relationship '{}' predicate into Cartesian join {}↔{}",
@@ -266,9 +240,8 @@ public class OssieAutoJoinRule extends RelOptRule {
             TableScan linkedScan = uniqueScans.get(joinedNames.indexOf(linkedName));
             RelDataType linkedRow = linkedScan.getRowType();
             RelDataType nextRow = next.getRowType();
-            boolean sameDirection = relationship.getFrom().equals(linkedName);
-            List<String> linkedCols = sameDirection ? relationship.getFromColumns() : relationship.getToColumns();
-            List<String> nextCols = sameDirection ? relationship.getToColumns() : relationship.getFromColumns();
+            List<String> linkedCols = keyColumns(schemaHolder[0], relationship, linkedName);
+            List<String> nextCols = keyColumns(schemaHolder[0], relationship, nextName);
             if (linkedCols.isEmpty() || linkedCols.size() != nextCols.size()) return;
             List<RexNode> conjuncts = new ArrayList<>();
             for (int k = 0; k < linkedCols.size(); k++) {
@@ -289,34 +262,90 @@ public class OssieAutoJoinRule extends RelOptRule {
         }
 
         // Outer Project restricting to the columns the current outer Join was producing.
-        RelDataType originalRow = join.getRowType();
-        RelDataType joinedRow = builder.peek().getRowType();
-        List<RexNode> projections = new ArrayList<>();
-        List<String> projectionNames = new ArrayList<>();
-        for (RelDataTypeField original : originalRow.getFieldList()) {
-            int foundIdx = -1;
-            for (int j = 0; j < joinedRow.getFieldCount(); j++) {
-                if (joinedRow.getFieldList().get(j).getName().equalsIgnoreCase(original.getName())) {
-                    foundIdx = j;
-                    break;
-                }
-            }
-            if (foundIdx < 0) {
-                // Same fix as the two-way path: substitute a zero literal so downstream shape
-                // matches. See two-way rewrite for the DUMMY-column rationale.
-                projections.add(rex.makeZeroLiteral(original.getType()));
-            } else {
-                projections.add(
-                        rex.makeInputRef(joinedRow.getFieldList().get(foundIdx).getType(), foundIdx));
-            }
-            projectionNames.add(original.getName());
-        }
-        builder.project(projections, projectionNames);
+        projectOriginalColumns(builder, join, joinedNames, baseOffsets);
         RelNode rewritten = builder.build();
 
         log.debug("OssieAutoJoinRule: n-way rebuild over datasets {} — outer Cartesian → chained Joins", joinedNames);
         call.transformTo(rewritten);
     }
+
+    /**
+     * Project the rebuilt join (on top of {@code builder}'s stack) back to exactly the columns
+     * {@code join} produced. Each original column is traced to the raw dataset column it reads
+     * ({@link #originOf}) and taken from that dataset's slot in the rebuilt join, so same-named
+     * columns on both sides (both datasets with an {@code ID}) stay distinct. Columns that can't
+     * be traced fall back to a by-name match, then to a zero literal: Calcite's projection
+     * pushdown can replace the original columns with synthetic ones (typically "DUMMY" when the
+     * outer query is COUNT(*)); the value is never read for aggregate-only queries, and zero (not
+     * NULL) because DUMMY columns are NOT NULL and transformTo rejects nullability mismatches.
+     */
+    private static void projectOriginalColumns(
+            RelBuilder builder, LogicalJoin join, List<String> datasetNames, List<Integer> offsets) {
+        RexBuilder rex = builder.getRexBuilder();
+        RelDataType joinedRow = builder.peek().getRowType();
+        List<RexNode> projections = new ArrayList<>();
+        List<String> projectionNames = new ArrayList<>();
+        List<RelDataTypeField> originalFields = join.getRowType().getFieldList();
+        for (int i = 0; i < originalFields.size(); i++) {
+            RelDataTypeField original = originalFields.get(i);
+            int foundIdx = joinedIndex(originOf(join, i), datasetNames, offsets);
+            if (foundIdx < 0) foundIdx = indexByName(joinedRow, original.getName());
+            projections.add(
+                    foundIdx < 0
+                            ? rex.makeZeroLiteral(original.getType())
+                            : rex.makeInputRef(
+                                    joinedRow.getFieldList().get(foundIdx).getType(), foundIdx));
+            projectionNames.add(original.getName());
+        }
+        builder.project(projections, projectionNames);
+    }
+
+    private static int joinedIndex(ColumnOrigin origin, List<String> datasetNames, List<Integer> offsets) {
+        if (origin == null) return -1;
+        int slot = datasetNames.indexOf(origin.datasetName());
+        return slot < 0 ? -1 : offsets.get(slot) + origin.column();
+    }
+
+    private static int indexByName(RelDataType row, String name) {
+        for (int i = 0; i < row.getFieldCount(); i++) {
+            if (row.getFieldList().get(i).getName().equalsIgnoreCase(name)) return i;
+        }
+        return -1;
+    }
+
+    /**
+     * Trace column {@code field} of {@code rel} down through projections (plain column refs
+     * only), filters and joins to the Ossie dataset scan it reads. Returns null when the column
+     * is computed or the walk meets any other node.
+     */
+    private static ColumnOrigin originOf(RelNode rel, int field) {
+        RelNode cursor = unwrapSubset(rel);
+        int index = field;
+        for (int depth = 0; depth < MAX_TRACE_DEPTH; depth++) {
+            if (cursor instanceof TableScan scan) {
+                List<String> name = scan.getTable().getQualifiedName();
+                return name.isEmpty() ? null : new ColumnOrigin(name.get(name.size() - 1), index);
+            }
+            if (cursor instanceof org.apache.calcite.rel.core.Project project) {
+                if (!(project.getProjects().get(index) instanceof RexInputRef ref)) return null;
+                index = ref.getIndex();
+                cursor = unwrapSubset(project.getInput());
+            } else if (cursor instanceof org.apache.calcite.rel.core.Filter filter) {
+                cursor = unwrapSubset(filter.getInput());
+            } else if (cursor instanceof org.apache.calcite.rel.core.Join inner) {
+                int leftCount = inner.getLeft().getRowType().getFieldCount();
+                boolean isLeft = index < leftCount;
+                index = isLeft ? index : index - leftCount;
+                cursor = unwrapSubset(isLeft ? inner.getLeft() : inner.getRight());
+            } else {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /** A raw column of an Ossie dataset scan: dataset name plus column ordinal. */
+    private record ColumnOrigin(String datasetName, int column) {}
 
     /**
      * Wraps {@link #pickRelationship} to return null instead of throwing on ambiguity. The
@@ -459,6 +488,17 @@ public class OssieAutoJoinRule extends RelOptRule {
             throw new AmbiguousJoinException(left, right, names);
         }
         return matches.get(0);
+    }
+
+    /**
+     * The warehouse columns {@code datasetName}'s side of {@code relationship} joins on: the
+     * relationship's from or to keys, which name fields in {@code 0.3.0.dev0} documents and are
+     * mapped to source columns by {@link OssieSchema#joinKeyColumns}.
+     */
+    private static List<String> keyColumns(OssieSchema schema, Relationship relationship, String datasetName) {
+        boolean isFrom = relationship.getFrom().equals(datasetName);
+        List<String> keys = isFrom ? relationship.getFromColumns() : relationship.getToColumns();
+        return schema.joinKeyColumns(relationship, datasetName, keys);
     }
 
     private Integer fieldOrdinal(RelDataType row, String columnName) {
