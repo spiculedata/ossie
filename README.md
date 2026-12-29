@@ -465,8 +465,16 @@ raw `executeSql` included:
   expanded `ROUND(a / b, 2)`, therefore push down no `DECIMAL(19, …)` cast that would overflow.
 - *`AVG` keeps its fraction* (`OssieTypeSystem`): the mean of an integer or DECIMAL argument is a
   `DECIMAL(38, max(s, 6))`, so `AVG` of the integers 1, 2 and 5 is `2.666667`, not `2`. Calcite's
-  default types the mean as its argument and casts the warehouse's result back to it. `AVG` of a
-  floating-point argument stays floating-point. A Calcite connection you open yourself over
+  default types the mean as its argument and casts the warehouse's result back to it. The added
+  places never take integer digits from the argument (`DECIMAL(38, 0)` keeps scale 0,
+  `DECIMAL(36, 0)` gets 2), because Calcite casts the sum to the mean's type before dividing.
+  `AVG` of a floating-point argument stays floating-point. `STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`
+  and `VAR_SAMP`, which Calcite computes from the same mean, keep their fractions too
+  (`STDDEV_POP` of 1, 2, 2, 2 is `0.433013`). DuckDB divides the DECIMAL sum by the count in
+  `DOUBLE`, so there a mean of large BIGINTs or wide DECIMALs is good to about 16 significant
+  digits. The same applies to variance and standard deviation, which Calcite computes as sums of
+  squares, so on DuckDB they lose precision when the values are large and close together
+  (`VAR_POP` of 3000000000 … 3000000003 gives `0`, not `1.25`). A Calcite connection you open yourself over
   `OssieSchemaFactory` (your own `model.json`) gets this, and the 38-digit DECIMALs, only with the
   connection property `typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE`.
 

@@ -44,13 +44,20 @@ public final class OssieTypeSystem extends RelDataTypeSystemImpl {
      * fractional part: {@code AVG} of the integers 1, 2 and 5 is {@code 2.666667}, not {@code 2}.
      * Calcite's default is the argument type, which truncates the warehouse's mean. The rule is SQL
      * Server's ({@code DECIMAL(38, max(s, 6))}); the SQL standard leaves the scale to the
-     * implementation. Approximate (REAL, FLOAT, DOUBLE) and other arguments keep Calcite's default.
+     * implementation. The added places never take integer digits from the argument: a mean of a
+     * {@code DECIMAL(p, s)} keeps at least {@code p - s} integer digits, because Calcite casts the
+     * sum to the mean's type before dividing ({@code DECIMAL(38, 0)} keeps scale 0, {@code
+     * DECIMAL(36, 0)} gets scale 2). Approximate (REAL, FLOAT, DOUBLE) and other arguments keep
+     * Calcite's default.
      */
     @Override
     public RelDataType deriveAvgAggType(RelDataTypeFactory typeFactory, RelDataType argumentType) {
         if (!SqlTypeUtil.isExactNumeric(argumentType)) return super.deriveAvgAggType(typeFactory, argumentType);
-        int scale = Math.max(argumentType.getScale(), MIN_AVG_SCALE);
-        RelDataType mean = typeFactory.createSqlType(SqlTypeName.DECIMAL, getMaxPrecision(SqlTypeName.DECIMAL), scale);
+        int maxPrecision = getMaxPrecision(SqlTypeName.DECIMAL);
+        int integerDigits = argumentType.getPrecision() - argumentType.getScale();
+        int addedScale = Math.min(MIN_AVG_SCALE, Math.max(0, maxPrecision - integerDigits));
+        int scale = Math.max(argumentType.getScale(), addedScale);
+        RelDataType mean = typeFactory.createSqlType(SqlTypeName.DECIMAL, maxPrecision, scale);
         return typeFactory.createTypeWithNullability(mean, argumentType.isNullable());
     }
 
