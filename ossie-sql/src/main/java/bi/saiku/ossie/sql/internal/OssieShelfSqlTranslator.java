@@ -164,8 +164,9 @@ public final class OssieShelfSqlTranslator {
         if (!(expressions instanceof LegacyShelfExpressions legacy)) return;
         try {
             new JoinGraph(legacy.model()).joinPlan("query", datasets);
-        } catch (OssieJoinPathException e) {
-            log.warn("{} Legacy document: running the query as a cross join, which repeats rows.", e.getMessage());
+        } catch (IllegalArgumentException e) {
+            // Legacy shelf behaviour is unchanged: never reject, only warn.
+            log.warn("{} Legacy document: running the query unchanged, which may repeat rows.", e.getMessage());
         }
     }
 

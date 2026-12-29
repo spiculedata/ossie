@@ -105,6 +105,9 @@ class OssieEngineTest {
                     "CREATE TABLE DIM_CUSTOMERS (ID INT PRIMARY KEY, COUNTRY VARCHAR(2), CUSTOMER_TYPE VARCHAR(16))");
             st.execute(
                     "CREATE TABLE FCT_ORDERS (ID INT PRIMARY KEY, CUSTOMER_ID INT, ORDERED_AT VARCHAR(10), ORDER_TOTAL DECIMAL(10,2))");
+            st.execute("CREATE TABLE DIM_COUNTRIES (CODE VARCHAR(2) PRIMARY KEY, NAME VARCHAR(32))");
+            st.execute(
+                    "INSERT INTO DIM_COUNTRIES VALUES ('US','United States'),('GB','United Kingdom'),('DE','Germany')");
             st.execute(
                     "INSERT INTO DIM_CUSTOMERS VALUES (1,'US','individual'),(2,'US','business'),(3,'GB','individual'),(4,'DE','business')");
             st.execute(
@@ -320,6 +323,52 @@ class OssieEngineTest {
                     .build());
             // Not rejected (only a WARN is logged), so existing legacy users are not broken.
             assertTrue(sql.contains("FROM \"orders\", \"customers\""), sql);
+        }
+    }
+
+    @Test
+    void legacyDocumentsWithSeveralJoinPathsKeepTheirShelfBehaviour() throws Exception {
+        String yaml = ORDERS_YAML
+                .replace(
+                        "  metrics:\n  - name: total_revenue",
+                        """
+                          - name: countries
+                            source: DIM_COUNTRIES
+                            fields:
+                            - name: code
+                              expression:
+                                dialects: [{dialect: ANSI_SQL, expression: CODE}]
+                            - name: country_name
+                              expression:
+                                dialects: [{dialect: ANSI_SQL, expression: NAME}]
+                          metrics:
+                        """
+                                + "  - name: total_revenue")
+                .replace(
+                        "  relationships:\n",
+                        """
+                          relationships:
+                          - {name: customers_to_countries, from: customers, to: countries,
+                             from_columns: [COUNTRY], to_columns: [CODE]}
+                          - {name: orders_to_countries, from: orders, to: countries,
+                             from_columns: [ORDERED_AT], to_columns: [CODE]}
+                        """);
+        try (var engine = OssieEngine.builder()
+                .semanticModelYaml(yaml)
+                .model("Orders")
+                .jdbcUrl(jdbcUrl)
+                .credentials("sa", "")
+                .build()) {
+            OssieQuery query = OssieQuery.builder()
+                    .model("Orders")
+                    .factDataset("orders")
+                    .rows("customers", "customer_country")
+                    .rows("countries", "country_name")
+                    .values("total_revenue")
+                    .build();
+            // A triangle of relationships: not rejected for legacy documents (only a WARN).
+            assertTrue(engine.compile(query).contains("\"countries\""));
+            assertTrue(engine.execute(query).getRowCount() > 0);
         }
     }
 }

@@ -277,7 +277,53 @@ class FieldNameResolverTest {
         var e = assertThrows(
                 IllegalArgumentException.class,
                 () -> graph.joinPlan("query", List.of("orders", "customers", "addresses")));
-        assertTrue(e.getMessage().contains("more than one relationship"), e.getMessage());
+        assertTrue(e.getMessage().contains("orders -> addresses"), e.getMessage());
         assertEquals(List.of("orders", "addresses"), graph.joinPlan("query", List.of("orders", "addresses")));
+    }
+
+    private static final String DIAMOND =
+            """
+            version: 0.3.0.dev0
+            name: Diamond
+            datasets:
+            - {name: orders, source: O, fields: [{name: c, expression: {sql: C}}, {name: s, expression: {sql: S}}]}
+            - {name: customers, source: C, fields: [{name: id, expression: {sql: ID}}, {name: k, expression: {sql: K}}]}
+            - {name: stores, source: S, fields: [{name: id, expression: {sql: ID}}, {name: k, expression: {sql: K}}]}
+            - {name: countries, source: K, fields: [{name: id, expression: {sql: ID}}]}
+            relationships:
+            - {name: r1, from: orders, to: customers, from_columns: [c], to_columns: [id]}
+            - {name: r2, from: customers, to: countries, from_columns: [k], to_columns: [id]}
+            - {name: r3, from: orders, to: stores, from_columns: [s], to_columns: [id]}
+            - {name: r4, from: stores, to: countries, from_columns: [k], to_columns: [id]}
+            """;
+
+    private static JoinGraph graph(String yaml) throws Exception {
+        return new JoinGraph(new OssieYamlReader()
+                .readString(yaml)
+                .getEffectiveSemanticModels()
+                .get(0));
+    }
+
+    @Test
+    void equallyShortJoinPathsAreRejectedWhicheverIsDeclaredFirst() throws Exception {
+        String swapped = DIAMOND.replace("- {name: r1,", "- {name: r0,")
+                        .replace("- {name: r0, from: orders, to: customers, from_columns: [c], to_columns: [id]}\n", "")
+                + "- {name: r0, from: orders, to: customers, from_columns: [c], to_columns: [id]}\n";
+        for (String yaml : List.of(DIAMOND, swapped)) {
+            var e = assertThrows(bi.saiku.ossie.sql.OssieJoinPathException.class, () -> graph(yaml)
+                    .joinPlan("query", List.of("orders", "countries")));
+            assertTrue(e.getMessage().contains("customers"), e.getMessage());
+            assertTrue(e.getMessage().contains("stores"), e.getMessage());
+        }
+    }
+
+    @Test
+    void aNamedIntermediateDatasetDisambiguatesTheJoinPath() throws Exception {
+        assertEquals(
+                List.of("orders", "customers", "countries"),
+                graph(DIAMOND).joinPlan("query", List.of("orders", "countries", "customers")));
+        assertEquals(
+                List.of("orders", "stores", "countries"),
+                graph(DIAMOND).joinPlan("query", List.of("orders", "stores", "countries")));
     }
 }

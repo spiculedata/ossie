@@ -352,11 +352,15 @@ The engine picks one of two modes from the document's `version`:
     relationships connects are rejected with `OssieJoinPathException`
     (an `IllegalArgumentException`) naming them, instead of running a
     cross join that multiplies rows; a model metric like that has no
-    metric view (skipped with a warning). When a dataset in the query
-    would join to the others through more than one relationship (two
-    relationships between the same pair, or a cycle such as
-    `orders → customers`, `orders → addresses`, `addresses →
-    customers`), the query is rejected rather than guessing a path.
+    metric view (skipped with a warning). When a dataset can be joined
+    in more than one equally good way — two relationships between the
+    same pair, a cycle (`orders → customers`, `orders → addresses`,
+    `addresses → customers`), or a diamond with two equally short
+    paths (`orders → customers → countries` and `orders → stores →
+    countries`) — the query is rejected with `OssieJoinPathException`
+    (`isAmbiguous()`) listing the alternatives, instead of picking one
+    by declaration order. Naming the intermediate dataset in the query
+    (e.g. a `customers` field on the shelf) picks the path.
   - `primary_key`, `from_columns` and `to_columns` name fields. The
     auto-join and the `<from>_JOIN_<to>` views join on the source
     column each key field reads. A key field must be a single source
@@ -379,7 +383,8 @@ The engine picks one of two modes from the document's `version`:
   verbatim, and relationship columns are warehouse columns. Shelf
   queries keep their previous behaviour: datasets with no relationship
   path between them are **not** rejected, so they still run as a cross
-  join (wrong totals); ossie-sql logs a `WARN` from
+  join (wrong totals), and datasets with several join paths are not
+  rejected either; ossie-sql logs a `WARN` from
   `OssieShelfSqlTranslator` naming the datasets. Add the missing
   relationship, or move the document to `0.3.0.dev0` to have such
   queries rejected. Intermediate datasets are not added for legacy

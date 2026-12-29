@@ -42,6 +42,9 @@ final class JoinGraph {
     /** One traversal step: to {@code target} across {@code relationship}, towards a many side or not. */
     private record Step(String target, String relationship, boolean toMany) {}
 
+    /** How many competing join paths an error message lists. */
+    private static final int MAX_ALTERNATIVES = 3;
+
     private final Map<String, String> spelling = new HashMap<>();
     private final Map<String, List<Step>> steps = new HashMap<>();
 
@@ -73,22 +76,46 @@ final class JoinGraph {
      *
      * @param subject what reads the datasets, for the error message
      * @throws OssieJoinPathException when no chain of relationships reaches one of them
-     * @throws IllegalArgumentException when a dataset would join through several relationships
+     *     or would join through more than one path or relationship
      */
     List<String> joinPlan(String subject, Collection<String> datasets) {
         List<String> wanted = distinctKeys(datasets);
         Set<String> plan = new LinkedHashSet<>();
-        for (String target : wanted) {
-            if (plan.isEmpty() || plan.contains(target) || !spelling.containsKey(target)) {
-                plan.add(target);
-                continue;
-            }
-            List<String> path = shortestPath(plan, target);
-            if (path == null) throw new OssieJoinPathException(subject, spelled(wanted), spelled(target));
-            plan.addAll(path);
+        List<String> pending = new ArrayList<>();
+        for (String name : wanted) {
+            if (plan.isEmpty() || !spelling.containsKey(name)) plan.add(name);
+            else pending.add(name);
         }
-        requireSingleLinks(subject, List.copyOf(plan));
+        pending.removeAll(plan);
+        while (!pending.isEmpty()) {
+            plan.addAll(nextPath(subject, wanted, plan, pending));
+            pending.removeAll(plan);
+        }
+        requireSingleLinks(subject, wanted, List.copyOf(plan));
         return spelled(plan);
+    }
+
+    /**
+     * The path to the pending dataset nearest the plan (ties go to the first named), so a named
+     * dataset that lies on a path is joined before the datasets beyond it.
+     *
+     * @throws OssieJoinPathException when a pending dataset is unreachable, or the nearest one is
+     *     reached by more than one equally short path
+     */
+    private List<String> nextPath(String subject, List<String> wanted, Set<String> plan, List<String> pending) {
+        Reach reach = reach(plan);
+        String nearest = null;
+        for (String name : pending) {
+            Integer distance = reach.distance().get(name);
+            if (distance == null) throw new OssieJoinPathException(subject, spelled(wanted), spelled(name));
+            if (nearest == null || distance < reach.distance().get(nearest)) nearest = name;
+        }
+        List<List<String>> paths = reach.pathsTo(nearest);
+        if (paths.size() == 1) return paths.get(0).subList(1, paths.get(0).size());
+        List<String> alternatives = new ArrayList<>();
+        for (List<String> path : paths) alternatives.add(String.join(" -> ", spelled(path)));
+        throw OssieJoinPathException.ambiguous(
+                subject, spelled(wanted), spelled(nearest), "equally short paths " + String.join(", ", alternatives));
     }
 
     /**
@@ -96,7 +123,7 @@ final class JoinGraph {
      * relationship and leaves the join Cartesian when there are several, so a plan where a
      * dataset has more than one relationship to the datasets before it is rejected.
      */
-    private void requireSingleLinks(String subject, List<String> plan) {
+    private void requireSingleLinks(String subject, List<String> wanted, List<String> plan) {
         for (int i = 1; i < plan.size(); i++) {
             Set<String> earlier = Set.copyOf(plan.subList(0, i));
             List<String> links = new ArrayList<>();
@@ -104,9 +131,11 @@ final class JoinGraph {
                 if (earlier.contains(step.target())) links.add(step.relationship());
             }
             if (links.size() <= 1) continue;
-            throw new IllegalArgumentException("Ossie " + subject + " joins dataset '" + spelled(plan.get(i))
-                    + "' to " + spelled(plan.subList(0, i)) + " through more than one relationship " + links
-                    + "; ossie-sql cannot choose a join path, so leave one of the datasets out of the query");
+            throw OssieJoinPathException.ambiguous(
+                    subject,
+                    spelled(wanted),
+                    spelled(plan.get(i)),
+                    "relationships " + links + " to " + spelled(plan.subList(0, i)));
         }
     }
 
@@ -154,27 +183,48 @@ final class JoinGraph {
         return via;
     }
 
-    /** Shortest path from any dataset in {@code from} to {@code target}, excluding its start; null if none. */
-    private List<String> shortestPath(Set<String> from, String target) {
-        Map<String, String> previous = new HashMap<>();
-        Deque<String> queue = new ArrayDeque<>(from);
-        for (String start : from) previous.put(start, null);
+    /** Breadth-first distances from {@code plan}, with every shortest-path predecessor kept. */
+    private Reach reach(Set<String> plan) {
+        Map<String, Integer> distance = new HashMap<>();
+        Map<String, Set<String>> predecessors = new HashMap<>();
+        Deque<String> queue = new ArrayDeque<>(plan);
+        for (String start : plan) distance.put(start, 0);
         while (!queue.isEmpty()) {
             String current = queue.poll();
-            if (current.equals(target)) return unwind(previous, target);
+            int next = distance.get(current) + 1;
             for (Step step : steps.getOrDefault(current, List.of())) {
-                if (previous.containsKey(step.target())) continue;
-                previous.put(step.target(), current);
-                queue.add(step.target());
+                Integer known = distance.get(step.target());
+                if (known == null) {
+                    distance.put(step.target(), next);
+                    queue.add(step.target());
+                }
+                if (known == null || known == next) {
+                    predecessors
+                            .computeIfAbsent(step.target(), k -> new LinkedHashSet<>())
+                            .add(current);
+                }
             }
         }
-        return null;
+        return new Reach(distance, predecessors);
     }
 
-    private static List<String> unwind(Map<String, String> previous, String target) {
-        List<String> path = new ArrayList<>();
-        for (String node = target; previous.get(node) != null; node = previous.get(node)) path.add(0, node);
-        return path;
+    /** Distances from the plan and shortest-path predecessors. */
+    private record Reach(Map<String, Integer> distance, Map<String, Set<String>> predecessors) {
+
+        /** Up to {@link #MAX_ALTERNATIVES} shortest paths from the plan to {@code target}, both ends included. */
+        List<List<String>> pathsTo(String target) {
+            if (distance.get(target) == 0) return List.of(List.of(target));
+            List<List<String>> paths = new ArrayList<>();
+            for (String previous : predecessors.getOrDefault(target, Set.of())) {
+                for (List<String> prefix : pathsTo(previous)) {
+                    if (paths.size() == MAX_ALTERNATIVES) return paths;
+                    List<String> path = new ArrayList<>(prefix);
+                    path.add(target);
+                    paths.add(List.copyOf(path));
+                }
+            }
+            return paths;
+        }
     }
 
     private static List<String> distinctKeys(Collection<String> names) {
