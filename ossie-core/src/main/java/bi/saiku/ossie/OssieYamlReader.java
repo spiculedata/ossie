@@ -6,7 +6,6 @@ package bi.saiku.ossie;
 
 import bi.saiku.ossie.model.OssieDocument;
 import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.JsonStreamContext;
 import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonDeserializer;
@@ -174,7 +173,7 @@ public final class OssieYamlReader {
                 throws IOException {
             // For an object or list value the parser has already entered it; the property belongs
             // to the enclosing context, whose pointer ends with the property name.
-            JsonStreamContext holder =
+            com.fasterxml.jackson.core.JsonStreamContext holder =
                     p.currentToken() != null && p.currentToken().isStructStart()
                             ? p.getParsingContext().getParent()
                             : p.getParsingContext();
