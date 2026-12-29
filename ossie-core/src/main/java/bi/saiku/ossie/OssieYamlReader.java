@@ -39,6 +39,11 @@ import java.util.Set;
  * place for, and every payload that could not be mapped is recorded in {@link
  * OssieDocument#getReadWarnings()} — nothing is dropped silently.
  *
+ * <p><b>Version.</b> A document without {@code version} is read in the shape it has: a {@code
+ * semantic_model} array or an embedded ontology block as legacy, a flat root as {@link
+ * OssieVersions#CURRENT} with a {@code VERSION_ASSUMED} warning (and the document then reports that
+ * version), so a current-shape document is never evaluated with legacy semantics.
+ *
  * <p>By default, the {@code version:} field is accepted as-is. Callers that need to reject documents
  * at unknown spec versions can opt in with {@link #setStrictVersion(boolean)} — the reader then
  * throws {@link UnsupportedOssieVersionException} on a mismatch.
@@ -100,7 +105,8 @@ public final class OssieYamlReader {
         if (!tree.isObject()) {
             throw new IOException("an Ossie document must be a mapping at its root, got " + tree.getNodeType());
         }
-        checkVersion(tree.hasNonNull("version") ? tree.get("version").asText() : null);
+        String version = tree.hasNonNull("version") ? tree.get("version").asText() : null;
+        checkVersion(version);
         OssieShapeMigrator.Result migrated = OssieShapeMigrator.toCanonical(tree);
         List<OssieWarning> warnings = new ArrayList<>(migrated.warnings());
         OssieDocument doc;
@@ -109,10 +115,29 @@ public final class OssieYamlReader {
                     .withHandler(new UnknownPropertyCollector(warnings, migrated.flatRoot()))
                     .readValue(parser);
         }
+        boolean legacyShape = OssieShapeMigrator.readsAsLegacy(version, (ObjectNode) tree);
+        if (version == null && !legacyShape) {
+            assumeCurrentVersion(doc, warnings);
+        }
         doc.setReadWarnings(warnings);
-        String version = tree.hasNonNull("version") ? tree.get("version").asText() : null;
-        doc.setReadInLegacyShape(OssieShapeMigrator.readsAsLegacy(version, (ObjectNode) tree));
+        doc.setReadInLegacyShape(legacyShape);
         return doc;
+    }
+
+    /**
+     * A document in the current (flat) shape that omits the required {@code version} is read as
+     * {@link OssieVersions#CURRENT}, never as the legacy default: its expressions are written for
+     * the current semantics, and evaluating them with the legacy ones gives different results.
+     * Strict mode rejects such a document before it gets here.
+     */
+    private static void assumeCurrentVersion(OssieDocument doc, List<OssieWarning> warnings) {
+        doc.setVersion(OssieVersions.CURRENT);
+        warnings.add(new OssieWarning(
+                "VERSION_ASSUMED",
+                "/version",
+                "document declares no version, which the specification requires; it has the current shape,"
+                        + " so it is read as " + OssieVersions.CURRENT + ". Add 'version: "
+                        + OssieVersions.CURRENT + "' to the document."));
     }
 
     private void checkVersion(String version) {

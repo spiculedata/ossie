@@ -80,14 +80,36 @@ final class OssieShapeMigrator {
         return new Result(tree, List.copyOf(m.warnings), flatRoot);
     }
 
+    /** Root keys that only the legacy shape defines: a model wrapper and the embedded ontology blocks. */
+    private static final List<String> LEGACY_ROOT_KEYS = List.of(SEMANTIC_MODEL, ONTOLOGY_MAPPINGS, ONTOLOGY);
+
+    /** Root keys that describe the document rather than hold model content. */
+    private static final List<String> ROOT_METADATA_KEYS = List.of("name", "description");
+
     /**
      * A listed version decides the shape; for a missing version or one this library does not know
      * (read with strict checking off) the document's own shape decides, so a {@code semantic_model}
-     * array is read as legacy and it is written back the way it came.
+     * array or an embedded ontology block is read as legacy and it is written back the way it came.
      */
     static boolean readsAsLegacy(String version, ObjectNode in) {
         if (version != null && OssieVersions.SUPPORTED.contains(version)) return OssieVersions.isLegacy(version);
-        return in.has(SEMANTIC_MODEL);
+        return LEGACY_ROOT_KEYS.stream().anyMatch(in::has);
+    }
+
+    /**
+     * True when the root-level model properties are only {@code name} / {@code description} and the
+     * document holds its models elsewhere (a {@code semantic_model} wrapper or {@code
+     * ontology_mappings}). Those keys then describe the document, not another model: 0.1.0 ignored
+     * them, and reading them as an empty first model hides the real one from consumers.
+     */
+    private static boolean isRootMetadataOnly(ObjectNode flat, ObjectNode in, ArrayNode models) {
+        boolean modelsElsewhere = !models.isEmpty() || in.has(ONTOLOGY_MAPPINGS);
+        if (!modelsElsewhere || flat.isEmpty()) return false;
+        Iterator<String> keys = flat.fieldNames();
+        while (keys.hasNext()) {
+            if (!ROOT_METADATA_KEYS.contains(keys.next())) return false;
+        }
+        return true;
     }
 
     private ObjectNode readRoot(ObjectNode in, String version) {
@@ -128,6 +150,10 @@ final class OssieShapeMigrator {
                 NONPORTABLE_EXTENSIONS,
                 CUSTOM_EXTENSIONS)) {
             if (in.has(key)) flat.set(key, in.get(key));
+        }
+        if (isRootMetadataOnly(flat, in, models)) {
+            // Left at the root, where the binder reports each one as an unknown property.
+            flat.removeAll();
         }
         if (!flat.isEmpty()) {
             if (!models.isEmpty()) {
