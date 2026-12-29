@@ -7,9 +7,9 @@ package bi.saiku.ossie.sql.internal;
 import bi.saiku.ossie.model.Metric;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import org.apache.calcite.adapter.jdbc.JdbcSchema;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.type.RelDataType;
@@ -57,7 +57,9 @@ public class OssieMetricViewTable extends AbstractTable implements TranslatableT
     private final String metricName;
     private final String viewSql;
     private final List<String> schemaPath;
-    private final JdbcSchema jdbcSchema;
+    /** Resolves a warehouse source table by name (null when missing or without JDBC). */
+    private final Function<String, Table> sourceTables;
+
     private final String homeDatasetSourceTable;
     /** The aggregate expression the view selects, read for return-type inference. */
     private final String expressionSql;
@@ -66,13 +68,13 @@ public class OssieMetricViewTable extends AbstractTable implements TranslatableT
             Metric metric,
             String viewSql,
             List<String> schemaPath,
-            JdbcSchema jdbcSchema,
+            Function<String, Table> sourceTables,
             String homeDatasetSourceTable) {
         this(
                 metric,
                 viewSql,
                 schemaPath,
-                jdbcSchema,
+                sourceTables,
                 homeDatasetSourceTable,
                 LegacyShelfExpressions.firstAnsiDialect(metric.getExpression()));
     }
@@ -85,13 +87,13 @@ public class OssieMetricViewTable extends AbstractTable implements TranslatableT
             Metric metric,
             String viewSql,
             List<String> schemaPath,
-            JdbcSchema jdbcSchema,
+            Function<String, Table> sourceTables,
             String homeDatasetSourceTable,
             String expressionSql) {
         this.metricName = metric.getName();
         this.viewSql = viewSql;
         this.schemaPath = schemaPath;
-        this.jdbcSchema = jdbcSchema;
+        this.sourceTables = sourceTables;
         this.homeDatasetSourceTable = homeDatasetSourceTable;
         this.expressionSql = expressionSql == null ? "" : expressionSql;
     }
@@ -161,11 +163,8 @@ public class OssieMetricViewTable extends AbstractTable implements TranslatableT
      * appear on the resolved table.
      */
     private RelDataType lookupColumnType(RelDataTypeFactory typeFactory, String columnName) {
-        if (jdbcSchema == null || homeDatasetSourceTable == null) return null;
-        Table underlying = firstNonNull(
-                jdbcSchema.getTable(homeDatasetSourceTable),
-                jdbcSchema.getTable(homeDatasetSourceTable.toUpperCase(Locale.ROOT)),
-                jdbcSchema.getTable(homeDatasetSourceTable.toLowerCase(Locale.ROOT)));
+        if (homeDatasetSourceTable == null) return null;
+        Table underlying = sourceTables.apply(homeDatasetSourceTable);
         if (underlying == null) return null;
         RelDataType rowType = underlying.getRowType(typeFactory);
         for (RelDataTypeField f : rowType.getFieldList()) {
@@ -177,12 +176,6 @@ public class OssieMetricViewTable extends AbstractTable implements TranslatableT
     private static String stripQuotes(String s) {
         if (s == null) return null;
         return s.replace("\"", "");
-    }
-
-    @SafeVarargs
-    private static <T> T firstNonNull(T... values) {
-        for (T v : values) if (v != null) return v;
-        return null;
     }
 
     @Override
