@@ -393,6 +393,18 @@ The engine picks one of two modes from the document's `version`:
     skips this, as no home row can repeat. Known limit: a home dataset
     without a `primary_key` (or with a computed one) counts a home row
     once per matching row.
+  - A declared `primary_key` is trusted to be unique, in the spirit of
+    the specification's "RELY" constraints (Appendix A.1); it is not
+    checked against the data. If it is not unique:
+    - a joined dataset whose `primary_key` has duplicates matches a home
+      row more than once, and since the join is on that key the
+      `DISTINCT` above is skipped, so values can be inflated (e.g.
+      `order_lines` → `orders` → `customers` with a customer duplicated
+      counts that customer's lines twice: 4 instead of 2);
+    - a home dataset with exact duplicate rows under its `primary_key`
+      counts such a row once in each group (the `DISTINCT` collapses
+      it) but twice in a query without dimensions, so the groups do not
+      add up to the total.
   - Known limit: several branches are combined with `MAX`, which
     Postgres does not define for `BOOLEAN`, so a boolean-valued
     component (e.g. `BOOL_AND(x)`) fails on Postgres when combined with
