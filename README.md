@@ -569,9 +569,16 @@ characters, which MySQL's default (no-pad) collations never match: filters
 such as `c IN ('EAST', 'WEST')` returned no rows. Literals now reach MySQL
 as written and it applies its own `CHAR` rules, as in SQL run on it
 directly; `CHAR` values come back without trailing spaces, as MySQL
-returns them. Known gap: on Postgres, an IN list of 20 or more values on a
-`CHAR(n)` column matches no rows (Calcite plans it as a join with padded
-`VALUES`, which Postgres compares as text).
+returns them.
+
+IN lists stay predicates, pushed to the warehouse as `IN (...)` however
+many values they have, on any connection that holds an Ossie schema
+(engine or factory). By default Calcite turns an IN list of 20 or more values
+into a join with `VALUES`; on Postgres those values are compared with a
+`CHAR(n)` column as text, so the list matched no rows and NOT IN matched every
+row. Ossie sets Calcite's IN-list threshold through a global Calcite hook that
+applies only to statements on connections with an Ossie schema; other Calcite
+connections in the same JVM keep the default.
 
 ---
 

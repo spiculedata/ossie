@@ -18,11 +18,6 @@ class PostgresCharColumnFilterTest extends CharColumnFilterContract {
     }
 
     @Override
-    protected boolean matchesLongInListsOnChar() {
-        return false;
-    }
-
-    @Override
     protected String user() {
         return db.user();
     }

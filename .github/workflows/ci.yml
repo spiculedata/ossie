@@ -91,12 +91,13 @@ jobs:
       - name: Filter round-trip and factory-path tests on MySQL and PostgreSQL
         run: >-
           mvn -B -pl ossie-sql -am test
-          -Dtest='MySqlFilterRoundTripTest,PostgresFilterRoundTripTest,MySqlCharColumnFilterTest,PostgresCharColumnFilterTest,MySqlFactoryPathTest,PostgresFactoryPathTest,MySqlReadOnlyWarehouseTest,PostgresReadOnlyWarehouseTest'
+          -Dtest='MySqlFilterRoundTripTest,PostgresFilterRoundTripTest,MySqlCharColumnFilterTest,PostgresCharColumnFilterTest,MySqlLongInListTest,PostgresLongInListTest,MySqlFactoryPathTest,PostgresFactoryPathTest,MySqlReadOnlyWarehouseTest,PostgresReadOnlyWarehouseTest'
           -Dsurefire.failIfNoSpecifiedTests=false
       - name: Check the live tests ran
         run: |
           for t in filters.MySqlFilterRoundTripTest filters.PostgresFilterRoundTripTest \
               filters.MySqlCharColumnFilterTest filters.PostgresCharColumnFilterTest \
+              filters.MySqlLongInListTest filters.PostgresLongInListTest \
               factory.MySqlFactoryPathTest factory.PostgresFactoryPathTest \
               factory.MySqlReadOnlyWarehouseTest factory.PostgresReadOnlyWarehouseTest; do
             report=ossie-sql/target/surefire-reports/bi.saiku.ossie.sql.$t.txt

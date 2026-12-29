@@ -95,19 +95,6 @@ public abstract class CharColumnFilterContract {
     protected abstract String jdbcUrl();
 
     /**
-     * Whether an IN list of 20 or more values on the {@code CHAR} column matches as on the warehouse.
-     * Known gap on Postgres: Calcite plans the list as a join with {@code VALUES} padded to the
-     * column's width, which Postgres compares with the column as text, so it matches no rows.
-     */
-    protected boolean matchesLongInListsOnChar() {
-        return true;
-    }
-
-    private boolean testsLongInList(String col) {
-        return !col.equals("c") || matchesLongInListsOnChar();
-    }
-
-    /**
      * The predicate to run directly on the warehouse as the expected result of {@code predicate}.
      * The predicate itself, unless the warehouse evaluates it differently from its own rules.
      */
@@ -163,9 +150,7 @@ public abstract class CharColumnFilterContract {
                 assertShelf(engine, cnt, col, "IN", List.of("EAST "), col + " IN ('EAST ')");
                 assertShelf(engine, cnt, col, "IN", List.of("EAST", "\u65e5"), col + " IN ('EAST')");
                 assertShelf(engine, cnt, col, "IN", List.of("EAST ", LONGER), col + " IN ('EAST ', '" + LONGER + "')");
-                if (testsLongInList(col)) {
-                    assertShelf(engine, cnt, col, "IN", LONG_LIST, col + " IN (" + literals(LONG_LIST) + ")");
-                }
+                assertShelf(engine, cnt, col, "IN", LONG_LIST, col + " IN (" + literals(LONG_LIST) + ")");
                 assertShelf(engine, cnt, col, "BETWEEN", List.of("EAST", "EAST"), col + " BETWEEN 'EAST' AND 'EAST'");
             }
             OssieQuery byC = OssieQuery.builder()
@@ -192,11 +177,9 @@ public abstract class CharColumnFilterContract {
                 assertSql(calcite, ref + " IN ('EAST ', 'NORTH')", col + " IN ('EAST ', 'NORTH')");
                 assertSql(calcite, ref + " NOT IN ('EAST', 'WEST')", col + " NOT IN ('EAST', 'WEST')");
                 assertSql(calcite, ref + " IN ('EAST ', '" + LONGER + "')", col + " IN ('EAST ', '" + LONGER + "')");
-                if (testsLongInList(col)) {
-                    String list = literals(LONG_LIST);
-                    assertSql(calcite, ref + " IN (" + list + ")", col + " IN (" + list + ")");
-                    assertSql(calcite, ref + " NOT IN (" + list + ")", col + " NOT IN (" + list + ")");
-                }
+                String list = literals(LONG_LIST);
+                assertSql(calcite, ref + " IN (" + list + ")", col + " IN (" + list + ")");
+                assertSql(calcite, ref + " NOT IN (" + list + ")", col + " NOT IN (" + list + ")");
                 assertSql(calcite, ref + " BETWEEN 'EAST' AND 'EAST'", col + " BETWEEN 'EAST' AND 'EAST'");
                 assertSql(calcite, ref + " BETWEEN 'A' AND 'F'", col + " BETWEEN 'A' AND 'F'");
             }
