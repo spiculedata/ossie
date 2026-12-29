@@ -8,6 +8,7 @@ import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.sql.DatabaseMetaData;
 import org.apache.calcite.config.NullCollation;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialectFactory;
@@ -57,16 +58,16 @@ public final class OssieSqlDialects {
 
     /**
      * DuckDB: Postgres syntax (no CHARACTER SET on casts), NULLs last in both directions; {@code
-     * FLOOR(d TO unit)} as {@code time_bucket}, which keeps the operand's type.
+     * FLOOR(d TO unit)} of a DATE or TIMESTAMP as {@code time_bucket}, which keeps the operand's type
+     * ({@link DatetimeFloorUnparse}).
      */
     public static final SqlDialect DUCKDB =
             new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT
                     .withNullCollation(NullCollation.LAST)
                     .withDataTypeSystem(POSTGRES_TYPES)) {
                 @Override
-                public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-                    if (!DatetimeFloorUnparse.duckDb(writer, call))
-                        super.unparseCall(writer, call, leftPrec, rightPrec);
+                public RexNode prepareUnparse(RexNode rex) {
+                    return DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex));
                 }
             };
 

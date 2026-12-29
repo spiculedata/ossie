@@ -17,6 +17,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -51,6 +52,21 @@ class DuckDbDateTruncTest {
               - {name: d_year, expression: {sql: "DATE_TRUNC('year', d)"}}
             """;
 
+    private static final String TZ_MODEL =
+            """
+            version: 0.3.0.dev0
+            name: TruncTz
+            datasets:
+            - name: t
+              source: t
+              primary_key: [id]
+              fields:
+              - {name: id, expression: {sql: id}}
+              - {name: tz_month, expression: {sql: "DATE_TRUNC('month', tz)"}}
+              - {name: tz_week, expression: {sql: "DATE_TRUNC('week', tz)"}}
+              - {name: tz_day, expression: {sql: "DATE_TRUNC('day', tz)"}}
+            """;
+
     private static Path dir;
     private static String url;
 
@@ -75,8 +91,15 @@ class DuckDbDateTruncTest {
     }
 
     private static List<String> column(String field) throws Exception {
-        try (OssieEngine engine =
-                OssieEngine.builder().semanticModelYaml(MODEL).jdbcUrl(url).build()) {
+        return column(url, field);
+    }
+
+    private static List<String> column(String warehouseUrl, String field) throws Exception {
+        String yaml = warehouseUrl.equals(url) ? MODEL : TZ_MODEL;
+        try (OssieEngine engine = OssieEngine.builder()
+                .semanticModelYaml(yaml)
+                .jdbcUrl(warehouseUrl)
+                .build()) {
             OssieQuery q = OssieQuery.builder()
                     .factDataset("t")
                     .rows("t", "id")
@@ -120,5 +143,31 @@ class DuckDbDateTruncTest {
         assertEquals(List.of("2024-06-10", "1999-12-20"), column("d_week"));
         assertEquals(List.of("2024-04-01", "1999-10-01"), column("d_quarter"));
         assertEquals(List.of("2024-01-01", "1999-01-01"), column("d_year"));
+    }
+
+    /**
+     * A TIMESTAMPTZ truncates in the session time zone, as DuckDB's date_trunc and Postgres do
+     * (time_bucket would truncate in UTC). The zone is set with {@code SET GLOBAL TimeZone} on a
+     * connection held open for the test, so the engine's connections to the same database share it.
+     */
+    @Test
+    void timestampWithTimeZoneTruncatesInTheSessionZone() throws Exception {
+        String tzUrl = "jdbc:duckdb:" + dir.resolve("tz.duckdb").toAbsolutePath();
+        try (Connection c = DriverManager.getConnection(tzUrl);
+                Statement st = c.createStatement()) {
+            st.execute("SET GLOBAL TimeZone = 'America/New_York'");
+            // 2024-04-01 00:30 UTC is Sunday 2024-03-31 20:30 in New York.
+            st.execute("CREATE TABLE t (id INT, tz TIMESTAMPTZ)");
+            st.execute("INSERT INTO t VALUES (1, TIMESTAMPTZ '2024-04-01 00:30:00+00')");
+            assertEquals(
+                    "2024-03-01T05:00:00Z", instant(column(tzUrl, "tz_month").get(0)));
+            assertEquals(
+                    "2024-03-25T04:00:00Z", instant(column(tzUrl, "tz_week").get(0)));
+            assertEquals("2024-03-31T04:00:00Z", instant(column(tzUrl, "tz_day").get(0)));
+        }
+    }
+
+    private static String instant(String offsetDateTime) {
+        return OffsetDateTime.parse(offsetDateTime).toInstant().toString();
     }
 }
