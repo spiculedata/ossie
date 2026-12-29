@@ -76,6 +76,7 @@ public class OssieSchemaFactory implements SchemaFactory {
         // happens BEFORE the planner for the first query is instantiated. So the hook is
         // already installed by the time the first query needs it.
         OssieAutoJoinRule.installPlannerHook();
+        ReadOnlyTables.install();
     }
 
     public static final String OP_OSSIE_YAML = "ossieYaml";

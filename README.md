@@ -376,6 +376,12 @@ system, as before. Unlike the engine, such a connection reads the
 warehouse catalog when it is opened and uses Calcite's own connection
 pool; and filter values are whatever literals your SQL contains.
 
+Connections over the engine and over the factory are read-only, for
+documents of every version: INSERT, UPDATE, DELETE and MERGE into a
+source table through the hidden `__<model>_jdbc` sub-schema fail with
+"the Ossie warehouse sub-schema is read-only", and into the model's own
+tables with "Ossie model tables are read-only".
+
 ### How field and metric names are resolved
 
 The engine picks one of two modes from the document's `version`:

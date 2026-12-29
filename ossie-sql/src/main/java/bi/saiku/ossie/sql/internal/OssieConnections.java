@@ -55,6 +55,7 @@ public final class OssieConnections implements AutoCloseable {
 
     static {
         OssieAutoJoinRule.installPlannerHook();
+        ReadOnlyTables.install();
     }
 
     /**
