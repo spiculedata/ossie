@@ -37,7 +37,8 @@ Every push to `main` deploys the version currently in the poms to
 [GitHub Packages for this repository](https://github.com/spiculedata/ossie/packages)
 (`distributionManagement` server id `github`, authenticated with the workflow's `GITHUB_TOKEN`).
 On `main` that is normally `<next>-SNAPSHOT`. A push whose poms carry a release version deploys
-that release instead; this is how `0.1.0` was published (`ossie-core` and `ossie-sql`).
+that release instead; this is how `0.1.0` was published (`ossie-parent`, `ossie-core` and
+`ossie-sql`).
 
 GitHub Packages does not accept a second upload of the same release version, so move `main` back to
 the next SNAPSHOT straight after a release commit.
@@ -62,8 +63,8 @@ Central also needs the `bi.saiku.ossie` namespace verified on the Central Portal
 half of the signing key on a public keyserver.
 
 The workflow has not run yet. Treat the first Central release as a trial: check the staged
-deployment in the Central Portal (all three artifacts, with sources, javadoc and signatures) before
-publishing it.
+deployment in the Central Portal before publishing it: all three artifacts with signatures, and
+sources and javadoc jars for `ossie-core` and `ossie-sql` (`ossie-parent` is a pom only).
 
 ## Cutting a release
 

@@ -24,10 +24,12 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * <p>Works on Calcite 1.41 and 1.42. Calcite 1.42 made {@code
  * RelDataTypeSystemImpl.getMaxNumericPrecision()} final (it now returns {@code
  * getMaxPrecision(DECIMAL)}), so this class wraps a type system instead of extending {@code
- * RelDataTypeSystemImpl}. Calcite 1.41 still reads {@code getMaxNumericPrecision()} when it derives
- * DECIMAL types, and {@link DelegatingTypeSystem} forwards it to the wrapped type system, so it is
- * redefined here as {@code getMaxPrecision(DECIMAL)}: the 1.42 definition, which is not final in
- * {@code DelegatingTypeSystem} on either version.
+ * RelDataTypeSystemImpl}. Both 1.41 and 1.42 still read {@code getMaxNumericPrecision()} when they
+ * derive DECIMAL types (the {@code deriveDecimal*Type} defaults, {@code SqlTypeFactoryImpl}'s
+ * least-restrictive type, {@code SqlTypeUtil.getMaxPrecisionScaleDecimal}), and on both {@link
+ * DelegatingTypeSystem} forwards it to the wrapped type system, which answers 19. So it is redefined
+ * here as {@code getMaxPrecision(DECIMAL)}: the 1.42 definition, not final in {@code
+ * DelegatingTypeSystem} on either version. Keep this override even once 1.41 is no longer supported.
  */
 public final class OssieTypeSystem extends DelegatingTypeSystem {
 
@@ -66,7 +68,7 @@ public final class OssieTypeSystem extends DelegatingTypeSystem {
                 : super.getDefaultPrecision(typeName);
     }
 
-    @SuppressWarnings("deprecation") // read by Calcite 1.41's DECIMAL type derivation
+    @SuppressWarnings("deprecation") // read by Calcite 1.41 and 1.42 DECIMAL type derivation
     @Override
     public int getMaxNumericPrecision() {
         return getMaxPrecision(SqlTypeName.DECIMAL);
