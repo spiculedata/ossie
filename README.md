@@ -173,6 +173,25 @@ everything the reader changed, every property the model has no place
 for, and every payload it could not map is listed in
 `doc.getReadWarnings()`.
 
+A document without `version` (which the specification requires) is
+read as the version its shape implies, reported by `getVersion()` and
+by a `VERSION_ASSUMED` warning. A `semantic_model` wrapper reads as
+`0.2.0.dev0` (the default legacy version, so its `OSSIE_SQL_2026`
+entries are promoted as in any `0.2.0.dev0` document). Root `datasets` /
+`relationships` / `metrics`, or root `concepts` (an upstream ontology
+document), read as `0.3.0.dev0`. Otherwise the `version` of a model
+inside `ontology_mappings` decides, and an `ontology` /
+`ontology_mappings` block with none reads as `0.2.0.dev0`. An empty or
+null legacy block never makes a flat document legacy, so the engine never
+evaluates a current-shape document with legacy semantics. Strict mode
+rejects every version-less document.
+
+Root `name`, `description`, `ai_context` or extensions beside a
+`semantic_model` array or `ontology_mappings`, with no root `datasets` /
+`relationships` / `metrics`, describe the document, not another model:
+they are not read as a model (reported as `UNKNOWN_PROPERTY`), as in
+0.1.0. They are not kept, so writing such a document back drops them.
+
 **Writing.** `OssieYamlWriter.writeAsString(doc)` writes the shape of
 the document's own `version`, so a document read and written again
 keeps its shape (and its legacy `data` strings byte-for-byte). A
@@ -201,6 +220,19 @@ off) is written back in the shape it was read in.
 
 `OssieYamlReader.SUPPORTED_VERSIONS` names the versions the reader
 knows; `setStrictVersion(true)` rejects others.
+
+**Rejected documents.** Reading throws `IOException` for a document
+that has no single meaning: a repeated YAML key (the error gives line
+and column), a relationship whose `from_columns` and `to_columns` differ
+in length, or two datasets of one model whose names differ only in case
+(consumers match dataset names case-insensitively). Documents up to
+`OssieYamlReader.MAX_DOCUMENT_CODE_POINTS` (32 Mi code points, about
+32 MB) are read; larger ones are rejected with an error naming that
+limit. A relationship must list at least one column in both
+`from_columns` and `to_columns`. The YAML parser counts only content
+toward that limit, not comments, and Jackson's 20M-character string
+limit does not apply to YAML input, so treat the limit as protection
+against oversized models, not as a cap on raw input size.
 
 - **JDK** — 21+.
 - **dbt Core** — reads `target/osi_document.json` from dbt 1.12 and up
@@ -474,10 +506,29 @@ raw `executeSql` included:
   engines (Snowflake, Redshift, SQL Server, Oracle…) Calcite's auto-detected dialect rebuilt with a
   38-digit DECIMAL limit, keeping its syntax. True division of a BIGINT or wide DECIMAL, and the
   expanded `ROUND(a / b, 2)`, therefore push down no `DECIMAL(19, …)` cast that would overflow.
+- *`AVG` keeps its fraction* (`OssieTypeSystem`): the mean of an integer or DECIMAL argument is a
+  `DECIMAL(38, max(s, 6))`, so `AVG` of the integers 1, 2 and 5 is `2.666667`, not `2`. Calcite's
+  default types the mean as its argument and casts the warehouse's result back to it. The added
+  places never take integer digits from the argument: for a `DECIMAL(p, s)` that Calcite types
+  with `p` digits (for example through a `CAST`), `DECIMAL(38, 0)` keeps scale 0 and
+  `DECIMAL(36, 0)` gets 2, because Calcite casts the sum to the mean's type before dividing.
+  Warehouse columns wider than 19 digits currently reach Calcite as `DECIMAL(19, s)`, a
+  pre-existing limit of the JDBC schema's column metadata, so a mean of such a column has 32
+  integer digits (19 before this change).
+  `AVG` of a floating-point argument stays floating-point. `STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`
+  and `VAR_SAMP`, which Calcite computes from the same mean, keep their fractions too
+  (`STDDEV_POP` of 1, 2, 2, 2 is `0.433013`). DuckDB divides the DECIMAL sum by the count in
+  `DOUBLE`, so there a mean of large BIGINTs or wide DECIMALs is good to about 16 significant
+  digits. The same applies to variance and standard deviation, which Calcite computes as sums of
+  squares, so on DuckDB they lose precision when the values are large and close together
+  (`VAR_POP` of 3000000000 … 3000000003 gives `0`, not `1.25`). A Calcite connection you open yourself over
+  `OssieSchemaFactory` (your own `model.json`) gets this, and the 38-digit DECIMALs, only with the
+  connection property `typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE`.
 
 **Full OSSIE_SQL_2026 guarantees are for `0.3.0.dev0` documents.** Legacy documents (any version)
 keep the previous dialects and Calcite's default type system, so ANSI_SQL expressions and sorts
-push down exactly as before. In a `0.2.0.dev0` document a portable-only expression gets the text
+push down exactly as before; that includes `AVG` of an integer or DECIMAL column, which Calcite
+returns in the column's type (an integer mean is truncated). In a `0.2.0.dev0` document a portable-only expression gets the text
 rewrites under that legacy type system: its sorts use the warehouse's native NULL placement, and
 DECIMAL casts Calcite pushes down stay capped at 19 digits, so true division of values from about
 10^18, and the expanded `ROUND` of a quotient from about 10^10, can overflow (known gap). Move the

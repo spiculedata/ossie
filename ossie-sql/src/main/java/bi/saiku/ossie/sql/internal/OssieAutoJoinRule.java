@@ -99,6 +99,7 @@ public class OssieAutoJoinRule extends RelOptRule {
         org.apache.calcite.runtime.Hook.PLANNER.add((java.util.function.Consumer<Object>) planner -> {
             if (planner instanceof org.apache.calcite.plan.RelOptPlanner relOptPlanner) {
                 relOptPlanner.addRule(INSTANCE);
+                WindowRuleWorkaround.apply(relOptPlanner);
             }
         });
     }
