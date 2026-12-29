@@ -5,6 +5,7 @@
 package bi.saiku.ossie;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -116,8 +117,8 @@ class ReaderValidationTest {
                     expression: {sql: amount * 100}
                 """;
         String message = rejected(yaml).getMessage();
-        assertTrue(message.contains("Duplicate") && message.contains("'expression'"), message);
-        assertTrue(message.contains("line: 9"), message);
+        assertTrue(message.contains("repeats key 'expression'"), message);
+        assertTrue(message.contains("line 9"), message);
     }
 
     @Test
@@ -148,5 +149,26 @@ class ReaderValidationTest {
 
         assertTrue(message.contains(String.valueOf(limit)), message);
         assertTrue(message.contains("Ossie document"), message);
+    }
+
+    @Test
+    void relationshipsWithEmptyOrMissingColumnsAreRejected() {
+        String empty = TWO_TO_ONE_CURRENT.replace(
+                "from_columns: [order_id, ver], to_columns: [id]", "from_columns: [], to_columns: []");
+        String missing = TWO_TO_ONE_CURRENT.replace(", from_columns: [order_id, ver], to_columns: [id]", "");
+        String legacyMissing = TWO_TO_ONE_LEGACY.replace(", from_columns: [order_id, ver], to_columns: [id]", "");
+        for (String yaml : new String[] {empty, missing, legacyMissing}) {
+            String message = rejected(yaml).getMessage();
+            assertTrue(message.contains("relationship 'l_o'"), message);
+            assertTrue(message.contains("at least one"), message);
+            assertFalse(message.contains("null"), message);
+        }
+    }
+
+    @Test
+    void duplicateKeyErrorsNameTheKeyAndPosition() {
+        String yaml = "version: 0.3.0.dev0\nname: m\nname: n\ndatasets: []\n";
+        IOException e = rejected(yaml);
+        assertTrue(e.getMessage().startsWith("Ossie document repeats key 'name' at line 3, column"), e.getMessage());
     }
 }

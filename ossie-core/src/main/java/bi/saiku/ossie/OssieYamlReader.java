@@ -5,6 +5,8 @@
 package bi.saiku.ossie;
 
 import bi.saiku.ossie.model.OssieDocument;
+import com.fasterxml.jackson.core.JsonLocation;
+import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.DeserializationContext;
@@ -24,6 +26,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.error.YAMLException;
 
@@ -132,11 +136,29 @@ public final class OssieYamlReader {
         return doc;
     }
 
-    /** Parses the YAML, naming the reader's size limit when a document exceeds it. */
+    private static final Pattern DUPLICATE_FIELD = Pattern.compile("Duplicate field '(.*)'");
+
+    /** Parses the YAML, naming a repeated key or the reader's size limit when the input has one. */
     private static JsonNode parse(TreeSource source) throws IOException {
         try {
             return source.read();
-        } catch (JacksonYAMLParseException e) {
+        } catch (JsonParseException e) {
+            Matcher m = DUPLICATE_FIELD.matcher(String.valueOf(e.getOriginalMessage()));
+            if (m.matches()) {
+                JsonLocation at = e.getLocation();
+                String where = at == null ? "" : " at line " + at.getLineNr() + ", column " + at.getColumnNr();
+                throw new IOException(
+                        "Ossie document repeats key '" + m.group(1) + "'" + where
+                                + "; a repeated key would silently replace the earlier value",
+                        e);
+            }
+            throw sizeLimitError(e);
+        }
+    }
+
+    /** The size-limit error when {@code e} reports SnakeYAML's code-point limit, else {@code e}. */
+    private static JsonParseException sizeLimitError(JsonParseException e) throws IOException {
+        if (e instanceof JacksonYAMLParseException) {
             if (e.getCause() instanceof YAMLException cause
                     && String.valueOf(cause.getMessage()).contains("exceeds the limit")) {
                 throw new IOException(
@@ -144,8 +166,8 @@ public final class OssieYamlReader {
                                 + " code points (OssieYamlReader.MAX_DOCUMENT_CODE_POINTS)",
                         e);
             }
-            throw e;
         }
+        return e;
     }
 
     private OssieDocument bind(JsonNode tree) throws IOException {

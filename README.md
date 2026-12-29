@@ -209,7 +209,11 @@ in length, or two datasets of one model whose names differ only in case
 (consumers match dataset names case-insensitively). Documents up to
 `OssieYamlReader.MAX_DOCUMENT_CODE_POINTS` (32 Mi code points, about
 32 MB) are read; larger ones are rejected with an error naming that
-limit.
+limit. A relationship must list at least one column in both
+`from_columns` and `to_columns`. The YAML parser counts only content
+toward that limit, not comments, and Jackson's 20M-character string
+limit does not apply to YAML input, so treat the limit as protection
+against oversized models, not as a cap on raw input size.
 
 - **JDK** — 21+.
 - **dbt Core** — reads `target/osi_document.json` from dbt 1.12 and up

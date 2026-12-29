@@ -49,17 +49,23 @@ final class OssieDocumentChecks {
         }
     }
 
-    /** Each from column pairs with the to column at the same position, so the lists must match. */
+    /**
+     * Each from column pairs with the to column at the same position, so both lists must be present,
+     * non-empty (the schema's {@code minItems: 1}) and of the same length; otherwise the join has
+     * no complete condition.
+     */
     private static void checkRelationshipColumns(SemanticModel model) throws IOException {
         for (Relationship rel : model.getRelationships()) {
             if (rel == null) continue;
-            List<String> from = rel.getFromColumns();
-            List<String> to = rel.getToColumns();
-            int fromCount = from == null ? 0 : from.size();
-            int toCount = to == null ? 0 : to.size();
-            if (fromCount != toCount) {
-                throw new IOException("relationship " + quote(rel.getName()) + " in semantic model "
-                        + quote(model.getName()) + " has " + fromCount + " from_columns " + from + " but " + toCount
+            List<String> from = rel.getFromColumns() == null ? List.of() : rel.getFromColumns();
+            List<String> to = rel.getToColumns() == null ? List.of() : rel.getToColumns();
+            String where = "relationship " + quote(rel.getName()) + " in semantic model " + quote(model.getName());
+            if (from.isEmpty() || to.isEmpty()) {
+                throw new IOException(where + " needs at least one column in both from_columns and to_columns (has "
+                        + from.size() + " and " + to.size() + ")");
+            }
+            if (from.size() != to.size()) {
+                throw new IOException(where + " has " + from.size() + " from_columns " + from + " but " + to.size()
                         + " to_columns " + to + "; each from column must pair with one to column");
             }
         }
