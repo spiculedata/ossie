@@ -56,6 +56,9 @@ class DuckDbDateTruncTest {
               - {name: d_week, expression: {sql: "DATE_TRUNC('week', d)"}}
               - {name: d_quarter, expression: {sql: "DATE_TRUNC('quarter', d)"}}
               - {name: d_year, expression: {sql: "DATE_TRUNC('year', d)"}}
+              - {name: ts_plus_month, expression: {sql: "DATE_TRUNC('month', ts + INTERVAL '1' HOUR)"}}
+              - {name: ms_plus_month, expression: {sql: "DATE_TRUNC('month', ms + INTERVAL '1' HOUR)"}}
+              - {name: ns_minus_day, expression: {sql: "DATE_TRUNC('day', ns - INTERVAL '1' HOUR)"}}
             """
                     + precisionFields("ms") + precisionFields("ns");
 
@@ -72,6 +75,7 @@ class DuckDbDateTruncTest {
               - {name: tz_month, expression: {sql: "DATE_TRUNC('month', tz)"}}
               - {name: tz_week, expression: {sql: "DATE_TRUNC('week', tz)"}}
               - {name: tz_day, expression: {sql: "DATE_TRUNC('day', tz)"}}
+              - {name: tz_plus_day, expression: {sql: "DATE_TRUNC('day', tz + INTERVAL '1' HOUR)"}}
             """;
 
     private static Path dir;
@@ -195,6 +199,22 @@ class DuckDbDateTruncTest {
         }
     }
 
+    /** An operand that is an expression, not a column, truncates as a whole on every path. */
+    @Test
+    void expressionOperandsTruncateAsAWhole() throws Exception {
+        assertEquals(List.of("2024-08-01 00:00:00.0", "1999-12-01 00:00:00.0", "null"), column("ts_plus_month"));
+        assertEquals(List.of("2024-08-01T00:00", "1999-12-01T00:00"), timestamps("ms_plus_month"));
+        assertEquals(List.of("2024-08-17T00:00", "1999-12-26T00:00"), timestamps("ns_minus_day"));
+    }
+
+    private static List<String> timestamps(String field) throws Exception {
+        List<Object> got = values(url, MODEL, field);
+        assertNull(got.get(2), field + " of NULL");
+        List<String> out = new ArrayList<>();
+        for (Object value : got.subList(0, 2)) out.add(localDateTime(field, value));
+        return out;
+    }
+
     private static String localDateTime(String field, Object value) {
         if (value instanceof java.sql.Timestamp ts) return ts.toLocalDateTime().toString();
         if (value instanceof LocalDateTime ldt) return ldt.toString();
@@ -233,6 +253,9 @@ class DuckDbDateTruncTest {
             assertEquals(
                     "2024-03-25T04:00:00Z", instant(column(tzUrl, "tz_week").get(0)));
             assertEquals("2024-03-31T04:00:00Z", instant(column(tzUrl, "tz_day").get(0)));
+            // 20:30 + 1 hour is still 2024-03-31 in New York.
+            assertEquals(
+                    "2024-03-31T04:00:00Z", instant(column(tzUrl, "tz_plus_day").get(0)));
         }
     }
 

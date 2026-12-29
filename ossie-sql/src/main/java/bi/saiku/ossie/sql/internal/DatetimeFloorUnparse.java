@@ -14,6 +14,7 @@ import org.apache.calcite.sql.SqlFunction;
 import org.apache.calcite.sql.SqlFunctionCategory;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
+import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.fun.SqlFloorFunction;
 import org.apache.calcite.sql.type.OperandTypes;
@@ -34,9 +35,10 @@ import org.apache.calcite.sql.type.SqlTypeName;
  *       prepareUnparse}, where operand types are known) substitutes {@code time_bucket(INTERVAL 'n
  *       unit', d)}, which keeps the operand's type; its default origins (2000-01-03, a Monday, for
  *       day-based widths; 2000-01-01 for months and years) make its buckets the calendar's.
- *       <p>An operand Calcite only knows as ANY (DuckDB's TIMESTAMPTZ, TIMESTAMP_S, TIMESTAMP_MS
- *       and TIMESTAMP_NS, which its JDBC driver reports without a standard type) becomes {@code
- *       (date_trunc('unit', d) + (d - d))}: adding the zero interval {@code d - d} turns a DATE
+ *       <p>An operand Calcite only knows as ANY (any type DuckDB's JDBC driver reports without a
+ *       standard type, among them TIMESTAMPTZ, TIMESTAMP_S, TIMESTAMP_MS and TIMESTAMP_NS) becomes
+ *       {@code (date_trunc('unit', (d)) + ((d) - (d)))}, each {@code d} in parentheses so an
+ *       expression operand stays whole: adding the zero interval {@code d - d} turns a DATE
  *       result back into a TIMESTAMP, keeps a TIMESTAMPTZ (truncated in the session time zone, where
  *       {@code time_bucket} would truncate in UTC), and keeps NULL.
  *       <p>Any other operand keeps the PostgreSQL dialect's {@code date_trunc}.
@@ -92,7 +94,7 @@ final class DatetimeFloorUnparse {
             };
 
     /**
-     * DuckDB's {@code date_trunc} plus a zero interval, {@code (date_trunc('unit', d) + (d - d))}, in
+     * DuckDB's {@code date_trunc} plus a zero interval, {@code (date_trunc('unit', (d)) + ((d) - (d)))}, in
      * place of a {@code FLOOR(d TO unit)} of an untyped operand; see {@link #duckDbPrepare}. Operands:
      * the timestamp, and the FLOOR unit.
      */
@@ -111,17 +113,24 @@ final class DatetimeFloorUnparse {
                     SqlWriter.Frame truncation = writer.startFunCall("DATE_TRUNC");
                     writer.literal("'" + unit.name() + "'");
                     writer.sep(",", true);
-                    call.operand(0).unparse(writer, 0, 0);
+                    parenthesized(writer, call.operand(0));
                     writer.endFunCall(truncation);
                     writer.sep("+");
                     SqlWriter.Frame zero = writer.startList("(", ")");
-                    call.operand(0).unparse(writer, 0, 0);
+                    parenthesized(writer, call.operand(0));
                     writer.sep("-");
-                    call.operand(0).unparse(writer, 0, 0);
+                    parenthesized(writer, call.operand(0));
                     writer.endList(zero);
                     writer.endList(sum);
                 }
             };
+
+    /** Writes {@code operand} in parentheses, so an expression such as {@code x + i} stays whole. */
+    private static void parenthesized(SqlWriter writer, SqlNode operand) {
+        SqlWriter.Frame frame = writer.startList("(", ")");
+        operand.unparse(writer, 0, 0);
+        writer.endList(frame);
+    }
 
     /**
      * For the DuckDB dialect's {@code prepareUnparse}: a {@code FLOOR(d TO unit)} of a DATE or

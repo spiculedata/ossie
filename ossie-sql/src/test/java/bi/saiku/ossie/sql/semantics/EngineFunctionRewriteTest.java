@@ -161,6 +161,16 @@ class EngineFunctionRewriteTest {
     }
 
     @Test
+    void dateTruncOfAnExpressionOnH2() throws Exception {
+        assertEquals(
+                "2024-08-17 14:00:00.0",
+                column("DATE_TRUNC('hour', ts + INTERVAL '1' HOUR)", H2).get(0));
+        assertEquals(
+                "2024-08-17 00:00:00.0",
+                column("DATE_TRUNC('day', ts - INTERVAL '1' HOUR)", H2).get(0));
+    }
+
+    @Test
     void mysqlQuarterFormComputesTheQuarterStart() throws Exception {
         // The MySQL quarter expansion (a CASE over the year's start) evaluated on H2.
         assertEquals(List.of("2024-04-01", "2025-01-01", "2024-10-01"), column("DATE_TRUNC('quarter', d)", MYSQL));
