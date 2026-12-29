@@ -38,7 +38,8 @@ import org.apache.calcite.sql.type.SqlTypeName;
  *
  * <p>MySQL and MariaDB ({@code jdbc:mysql:}, {@code jdbc:mariadb:}) use {@link
  * OssieMysqlSqlDialect} for documents of every version: Calcite's MySQL dialect with string
- * literals escaped the way MySQL reads them (backslashes included), with MySQL's type system.
+ * literals escaped the way MySQL reads them (backslashes included) and {@code ||} written as
+ * {@code CONCAT}, with MySQL's type system.
  *
  * <p>The dialects built here also allow 38-digit DECIMAL casts ({@link OssieTypeSystem}): Calcite
  * caps every DECIMAL cast it unparses at the dialect's limit, 19 digits by default, so the widened

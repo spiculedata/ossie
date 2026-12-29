@@ -45,8 +45,8 @@ jobs:
         run: mvn -B verify -Dcalcite.version=1.41.0 -Davatica.version=1.27.0
 
   live-databases:
-    # Filter round-trip tests against real MySQL and PostgreSQL servers. These tests are skipped in
-    # the default build, which needs no server.
+    # Round-trip tests against real MySQL and PostgreSQL servers (every test class that calls
+    # LiveDatabase.require). These tests are skipped in the default build, which needs no server.
     runs-on: ubuntu-latest
     services:
       mysql:
@@ -88,15 +88,18 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: Filter round-trip tests on MySQL and PostgreSQL
+      - name: Round-trip tests on MySQL and PostgreSQL
         run: >-
           mvn -B -pl ossie-sql -am test
-          -Dtest='MySqlFilterRoundTripTest,PostgresFilterRoundTripTest'
+          -Dtest='MySql*RoundTripTest,Postgres*RoundTripTest'
           -Dsurefire.failIfNoSpecifiedTests=false
       - name: Check the live tests ran
         run: |
-          for t in MySqlFilterRoundTripTest PostgresFilterRoundTripTest; do
-            report=ossie-sql/target/surefire-reports/bi.saiku.ossie.sql.filters.$t.txt
+          live=$(cd ossie-sql/src/test/java && grep -rl 'LiveDatabase.require' --include='*RoundTripTest.java' . \
+            | sed 's#^\./##; s#\.java$##; s#/#.#g')
+          [ -n "$live" ] || { echo "no live test classes found"; exit 1; }
+          for t in $live; do
+            report=ossie-sql/target/surefire-reports/$t.txt
             grep -a 'Tests run:' "$report"
             grep -aq 'Tests run: [1-9]' "$report" || { echo "$t did not run"; exit 1; }
           done

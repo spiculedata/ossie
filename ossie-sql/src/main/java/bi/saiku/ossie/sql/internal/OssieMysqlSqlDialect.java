@@ -9,16 +9,24 @@ import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
+import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
+import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
+import org.apache.calcite.sql.fun.SqlLibraryOperators;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Calcite's MySQL dialect with string literals written the way MySQL reads them.
+ * Calcite's MySQL dialect with string literals and string concatenation written the way MySQL reads
+ * them.
  *
  * <p>Calcite's dialect only doubles single quotes. Unless the server runs with the {@code
  * NO_BACKSLASH_ESCAPES} sql_mode, MySQL and MariaDB also read a backslash inside a string literal
@@ -33,6 +41,11 @@ import org.slf4j.LoggerFactory;
  * <p>Escaping also assumes the JDBC connection's {@code characterEncoding} matches the server's
  * {@code character_set_client} (Connector/J keeps them in step by default), so the server reads
  * each escaped character as the one written.
+ *
+ * <p>String concatenation {@code a || b || c} is written as {@code CONCAT(a, b, c)}. Under MySQL's
+ * default sql_mode {@code ||} is logical OR (it concatenates only with {@code PIPES_AS_CONCAT} or
+ * {@code ANSI}), so the query would return 0 or 1; {@code CONCAT} concatenates in every sql_mode
+ * and, like standard {@code ||}, returns NULL when any operand is NULL.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -83,6 +96,30 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
                     e.getMessage());
             return true;
         }
+    }
+
+    @Override
+    public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+        if (call.getOperator() == SqlStdOperatorTable.CONCAT) {
+            SqlLibraryOperators.CONCAT_FUNCTION
+                    .createCall(call.getParserPosition(), concatOperands(call))
+                    .unparse(writer, leftPrec, rightPrec);
+            return;
+        }
+        super.unparseCall(writer, call, leftPrec, rightPrec);
+    }
+
+    /** The operands of a {@code ||} chain, nested {@code ||} calls flattened in order. */
+    private static List<SqlNode> concatOperands(SqlCall call) {
+        List<SqlNode> operands = new ArrayList<>();
+        for (SqlNode operand : call.getOperandList()) {
+            if (operand instanceof SqlCall nested && nested.getOperator() == SqlStdOperatorTable.CONCAT) {
+                operands.addAll(concatOperands(nested));
+            } else {
+                operands.add(operand);
+            }
+        }
+        return List.copyOf(operands);
     }
 
     @Override
