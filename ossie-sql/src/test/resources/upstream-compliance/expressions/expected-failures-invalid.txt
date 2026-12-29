@@ -1,0 +1,37 @@
+# Pinned mismatches with upstream invalid.txt (lines our pipeline accepts): one line per expression, a TAB, then the reason.
+# ExpressionComplianceTest fails if a line here starts passing or another line starts failing.
+DATE_ADD(d, INTERVAL 7 DAY)	Calcite parses INTERVAL literals; OSSIE_SQL_2026 excludes INTERVAL
+COUNT(*) OVER w	Calcite parses references to named windows; OSSIE_SQL_2026 has no WINDOW clause
+SUM(x) OVER W	Calcite parses references to named windows; OSSIE_SQL_2026 has no WINDOW clause
+SUM(x) OVER (w)	Calcite parses references to named windows; OSSIE_SQL_2026 has no WINDOW clause
+SUM(x) OVER (w ORDER BY x)	Calcite parses references to named windows; OSSIE_SQL_2026 has no WINDOW clause
+SUM(x) over (W order by x rows between 1 preceding and current row)	Calcite parses references to named windows; OSSIE_SQL_2026 has no WINDOW clause
+ROW_NUMBER() OVER w	Calcite parses references to named windows; OSSIE_SQL_2026 has no WINDOW clause
+SUM(x) OVER (ORDER BY x ROWS 2 PRECEDING EXCLUDE CURRENT ROW)	Calcite parses frame EXCLUDE; OSSIE_SQL_2026 does not define it
+SUM(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE GROUP)	Calcite parses frame EXCLUDE; OSSIE_SQL_2026 does not define it
+SUM(x) OVER (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES)	Calcite parses frame EXCLUDE; OSSIE_SQL_2026 does not define it
+SUM(x) OVER (ORDER BY x RANGE UNBOUNDED PRECEDING EXCLUDE NO OTHERS)	Calcite parses frame EXCLUDE; OSSIE_SQL_2026 does not define it
+a = b = c	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+FALSE = NULL IS NULL	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+FALSE = NULL IS NULL AND (NULL IS NULL)	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+x NOT IN (1, 2) = TRUE	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+x NOT BETWEEN 1 AND 2 = TRUE	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+x IS NOT NULL = TRUE	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+x = y NOT IN (1, 2)	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+x IN (a = b)	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+x IN (c, a = b)	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+x NOT IN (a IS NULL)	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+x = NOT a	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+x IN (NOT a)	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+x BETWEEN NOT a AND b	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+x LIKE NOT a	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+x IS DISTINCT FROM NOT a	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+x IS NOT DISTINCT FROM NOT a	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+1 + NOT a	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+- NOT a	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
++ NOT a	Calcite's expression grammar accepts boolean/comparison operands that the OSSIE_SQL_2026 grammar rejects
+?	Calcite parses dynamic parameter markers
+ARRAY[1, 2]	Calcite parses ARRAY constructors; OSSIE_SQL_2026 has no arrays
+x[1]	Calcite parses array element access; OSSIE_SQL_2026 has no arrays
+x LIKE 'a!%' ESCAPE '!'	Calcite parses LIKE ... ESCAPE; OSSIE_SQL_2026 does not define ESCAPE
+t.*	Calcite's expression parser accepts a qualified star

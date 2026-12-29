@@ -1,0 +1,12 @@
+# Pinned mismatches with upstream valid.txt (lines our pipeline rejects): one line per expression, a TAB, then the reason.
+# ExpressionComplianceTest fails if a line here starts passing or another line starts failing.
+TIMESTAMP_NTZ '2024-01-15 10:30:00'	Calcite's parser has no TIMESTAMP_NTZ typed literal
+DATEADD(day, 7, order_date)	DATEADD is not rewritten (only DATEDIFF is); Calcite rejects the keyword part argument
+DATEADD(month, -1, order_date)	DATEADD is not rewritten (only DATEDIFF is); Calcite rejects the keyword part argument
+x % 2	Calcite's default conformance rejects the % operator (MOD works)
+a <> b AND a != b AND a <= b AND a >= b	Calcite's default conformance rejects !=
+(a != b) = TRUE	Calcite's default conformance rejects !=
+date	DATE is a reserved word in Calcite, so a bare column named date must be quoted
+SUM(x) OVER (ORDER BY rows BETWEEN 1 AND 2)	ROWS is a reserved word in Calcite, so a column named rows must be quoted
+SUM(x) OVER (ORDER BY rows BETWEEN t.preceding AND t.following)	ROWS is a reserved word in Calcite, so a column named rows must be quoted
+SUM(x) OVER (ORDER BY rows BETWEEN 1 AND 2 ROWS UNBOUNDED PRECEDING)	ROWS is a reserved word in Calcite, so a column named rows must be quoted

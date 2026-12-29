@@ -6,9 +6,9 @@ package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.OssieYamlReader;
 import bi.saiku.ossie.model.OssieDocument;
+import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.Locale;
 import java.util.Map;
 import javax.sql.DataSource;
 import org.apache.calcite.adapter.jdbc.JdbcSchema;
@@ -16,8 +16,6 @@ import org.apache.calcite.schema.Schema;
 import org.apache.calcite.schema.SchemaFactory;
 import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.sql.SqlDialectFactory;
-import org.apache.calcite.sql.SqlDialectFactoryImpl;
-import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
 
 /**
  * Calcite entry point for the Ossie semantic layer.
@@ -148,11 +146,11 @@ public class OssieSchemaFactory implements SchemaFactory {
             // text-column filter fails at execution. DuckDB is Postgres-compatible on the wire and
             // Calcite's Postgres dialect omits the charset, so force it for quack/duckdb URLs and
             // leave every other warehouse on the default auto-detection.
-            String lowerUrl = jdbcUrl.toLowerCase(Locale.ROOT);
-            SqlDialectFactory dialectFactory = SqlDialectFactoryImpl.INSTANCE;
-            if (lowerUrl.startsWith("jdbc:quack") || lowerUrl.startsWith("jdbc:duckdb")) {
-                dialectFactory = metaData -> PostgresqlSqlDialect.DEFAULT;
-            }
+            // OssieSqlDialects keeps that and, for a 0.3.0.dev0 document (all OSSIE_SQL_2026),
+            // also describes DuckDB's and H2's native NULL ordering so Calcite emits explicit
+            // NULLS FIRST/LAST where Ossie's default placement differs, and allows the 38-digit
+            // DECIMAL casts that true division needs.
+            SqlDialectFactory dialectFactory = OssieSqlDialects.forJdbcUrl(jdbcUrl, doc.getVersion());
             // Register the JdbcSchema directly under the root using SchemaPlus.add so Calcite's
             // planner can find it by name when resolving ViewTable SQL that references it. Note
             // the JdbcSchema is registered with parent=null via SchemaPlus.add — Calcite fills
@@ -160,7 +158,8 @@ public class OssieSchemaFactory implements SchemaFactory {
             jdbc = JdbcSchema.create(parentSchema, hiddenName, ds, dialectFactory, null, null);
             parentSchema.add(hiddenName, jdbc);
         }
-        OssieSchema schema = new OssieSchema(chosen, jdbc, hiddenName, doc.getVersion());
+        OssieSchema schema =
+                new OssieSchema(chosen, jdbc, hiddenName, doc.getVersion(), TargetEngine.fromJdbcUrl(jdbcUrl));
         // Metric-view SQL qualifies dataset references as "<name>"."<dataset>" so Calcite's
         // parser resolves them across schemas. The factory's own name arg is the authoritative
         // source — Calcite hasn't installed the sub-schema yet at this point, so we can't read
