@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -50,6 +51,7 @@ class WideTableLoweringTest {
               metrics:
               - {name: total_amount, expression: {sql: SUM(amount)}}
               - {name: order_count, expression: {sql: COUNT(order_id)}}
+              - {name: distinct_customers, expression: {sql: COUNT(DISTINCT customer_id)}}
             - name: customers
               source: W_CUSTOMERS
               primary_key: [customer_id]
@@ -110,6 +112,8 @@ class WideTableLoweringTest {
               - {name: sdate, expression: {sql: SDATE}}
               metrics:
               - {name: total_revenue, expression: {sql: SUM(amount)}}
+              - {name: rev0, expression: {sql: "COALESCE(SUM(amount), 0)"}}
+              - {name: avg_amt, expression: {sql: "SUM(amount) / NULLIF(COUNT(*), 0)"}}
             - name: returns
               source: B_RETURNS
               primary_key: [return_id]
@@ -119,7 +123,7 @@ class WideTableLoweringTest {
               - {name: amount, expression: {sql: AMOUNT}}
               metrics:
               - {name: total_returns, expression: {sql: SUM(amount)}}
-              - {name: largest_return, expression: {sql: "COALESCE(MAX(amount), 0)"}}
+              - {name: ret0, expression: {sql: "COALESCE(SUM(amount), 0)"}}
             - name: visits
               source: B_VISITS
               primary_key: [visit_id]
@@ -153,6 +157,34 @@ class WideTableLoweringTest {
             metrics:
             - name: revenue_per_customer
               expression: {sql: SUM(orders.amount) / COUNT(DISTINCT customers.customer_id)}
+            - {name: net_agg, expression: {sql: 'AGG(orders.rev0) - AGG("returns".ret0)'}}
+            """;
+
+    /**
+     * A relationship declared ManyToOne from customers to orders whose data violates it: order id 1
+     * has two versions, so customer 1 matches two order rows with the same id.
+     */
+    static final String VIOLATED =
+            """
+            version: 0.3.0.dev0
+            name: Violated
+            datasets:
+            - name: customers
+              source: V_CUSTOMERS
+              primary_key: [id]
+              fields:
+              - {name: id, expression: {sql: ID}}
+              - {name: amount, expression: {sql: AMOUNT}}
+              metrics:
+              - {name: n, expression: {sql: COUNT(id)}}
+              - {name: total, expression: {sql: SUM(amount)}}
+            - name: orders
+              source: V_ORDERS
+              fields:
+              - {name: id, expression: {sql: ID}}
+              - {name: cust, expression: {sql: CUST}}
+            relationships:
+            - {name: c_o, from: customers, to: orders, from_columns: [id], to_columns: [cust]}
             """;
 
     private static Path warehouseDir;
@@ -187,6 +219,11 @@ class WideTableLoweringTest {
             st.execute("INSERT INTO B_VISITS VALUES ('V1','C4'),('V2','C4'),('V3','C3')");
             st.execute("INSERT INTO B_TICKETS VALUES ('T1'),('T2'),('T3')");
             st.execute("INSERT INTO B_DATES VALUES (1,2023),(2,2024)");
+
+            st.execute("CREATE TABLE V_CUSTOMERS (ID INT, AMOUNT INT)");
+            st.execute("CREATE TABLE V_ORDERS (ID INT, VER INT, CUST INT)");
+            st.execute("INSERT INTO V_CUSTOMERS VALUES (1,10),(2,20)");
+            st.execute("INSERT INTO V_ORDERS VALUES (1,1,1),(1,2,1),(2,1,2)");
         }
     }
 
@@ -325,17 +362,95 @@ class WideTableLoweringTest {
 
     @Test
     void aMissingBranchRowGivesTheEmptyInputValueOfAComputedComponent() throws Exception {
-        // COALESCE(MAX(amount), 0) over no rows is 0, not NULL. (COALESCE(SUM(..), 0) would do, but
-        // Calcite's ProjectAggregateMergeRule trips a type assertion on it when assertions are on.)
+        // COALESCE(SUM(amount), 0) over no rows is 0, not NULL (Section 5.2).
         assertRows(
                 APPENDIX,
-                appendix()
-                        .rows("customers", "region")
-                        .values("orders.total_revenue")
-                        .values("returns.largest_return"),
+                appendix().rows("customers", "region").values("orders.rev0").values("returns.total_returns"),
                 "EAST|350|25",
-                "WEST|300|0",
+                "WEST|300|null",
+                "NORTH|0|10");
+        // The specification's example SUM(revenue) / NULLIF(COUNT(*), 0) gives NULL over no rows.
+        assertRows(
+                APPENDIX,
+                appendix().rows("customers", "region").values("orders.avg_amt").values("returns.total_returns"),
+                "EAST|116.666667|25",
+                "WEST|300|null",
                 "NORTH|null|10");
+        // A model metric over two such components.
+        assertRows(
+                APPENDIX,
+                appendix().rows("customers", "region").values("net_agg"),
+                "EAST|325",
+                "WEST|300",
+                "NORTH|-10");
+    }
+
+    @Test
+    void aHomeRowCountsOnceInEachGroupWhenTheDataViolatesTheDeclaredCardinality() throws Exception {
+        // Section 4 / S2: customer 1 matches two order rows with id 1, but counts once in group 1.
+        assertRows(
+                VIOLATED,
+                OssieQuery.builder()
+                        .factDataset("customers")
+                        .rows("orders", "id")
+                        .values("customers.n")
+                        .values("customers.total"),
+                "1|1|10",
+                "2|1|20");
+    }
+
+    @Test
+    void aBranchJoiningOnlyOnDeclaredPrimaryKeysAggregatesTheJoinedRowsDirectly() throws Exception {
+        try (OssieEngine engine = engine(SHOP)) {
+            // orders -> customers matches customers' primary key, so no orders row can repeat.
+            String sql = engine.compile(
+                    shop().rows("customers", "region").values("revenue").build());
+            assertFalse(sql.contains("DISTINCT"), sql);
+        }
+        try (OssieEngine engine = engine(VIOLATED)) {
+            String sql = engine.compile(OssieQuery.builder()
+                    .factDataset("customers")
+                    .rows("orders", "id")
+                    .values("customers.n")
+                    .build());
+            assertTrue(sql.contains("SELECT DISTINCT"), sql);
+        }
+    }
+
+    @Test
+    void aMetricViewOverSeveralHomeDatasetsIsNotRegistered() throws Exception {
+        try (OssieEngine engine = engine(SHOP)) {
+            // Its components need separate branches, which a single-SELECT metric view cannot express.
+            assertThrows(
+                    java.sql.SQLException.class, () -> engine.executeSql("SELECT * FROM \"revenue_per_customer\""));
+            OssieResult r = engine.executeSql("SELECT * FROM \"revenue\"");
+            assertEquals(List.of("1657"), cells(r));
+        }
+    }
+
+    // --- Section 8: codes and their order -----------------------------------------------------
+
+    @Test
+    void namesAndPartsAreReportedWithTheirCodes() throws Exception {
+        assertCode(SHOP, shop(), "E_EMPTY_AGGREGATION_QUERY");
+        assertCode(SHOP, shop().values("no_such_metric"), "E_NAME_NOT_FOUND", "no_such_metric");
+        assertCode(SHOP, shop().rows("customers", "nope").values("revenue"), "E_NAME_NOT_FOUND", "nope");
+        assertCode(SHOP, shop().rows("nowhere", "region").values("revenue"), "E_NAME_NOT_FOUND", "nowhere");
+        assertCode(SHOP, shop().values("orders.amount"), "E_FIELD_IN_METRICS", "orders.amount");
+        assertCode(
+                SHOP,
+                shop().rows("orders", "total_amount").values("revenue"),
+                "E_METRIC_IN_DIMENSIONS",
+                "total_amount");
+        assertCode(SHOP, shop().values("revenue").filter(null, "AMOUNT", "EQ", "1"), "E_INVALID_QUERY", "AMOUNT");
+    }
+
+    @Test
+    void theFirstMatchingErrorIsRaised() throws Exception {
+        // A path error (Section 8 row 13) wins over an unsupported override (row 18).
+        assertCode(SHOP, shop().rows("order_lines", "product").values("revenue_per_customer", "AVG"), "E_NO_PATH");
+        // A name error (row 4) wins over a rejected model metric (row 10).
+        assertCode(SHOP, shop().values("unaggregated").values("no_such_metric"), "E_NAME_NOT_FOUND");
     }
 
     @Test
@@ -479,6 +594,9 @@ class WideTableLoweringTest {
     @Test
     void anAggregationOverrideOnASeveralComponentMetricIsRejected() throws Exception {
         assertCode(SHOP, shop().values("revenue_per_customer", "AVG"), "E_UNSUPPORTED_QUERY", "revenue_per_customer");
+        // SUM over COUNT(DISTINCT x) would become SUM(DISTINCT x).
+        assertCode(
+                SHOP, shop().values("orders.distinct_customers", "SUM"), "E_UNSUPPORTED_QUERY", "distinct_customers");
     }
 
     // --- helpers --------------------------------------------------------------------------

@@ -11,7 +11,11 @@ import bi.saiku.ossie.sql.internal.WideTableLowering.Dimension;
 import bi.saiku.ossie.sql.internal.WideTableLowering.Filter;
 import bi.saiku.ossie.sql.internal.WideTableLowering.QueriedMetric;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.IntFunction;
 import org.apache.calcite.sql.SqlNode;
 
@@ -32,10 +36,17 @@ import org.apache.calcite.sql.SqlNode;
  * others, then grouping by the dimensions. {@code GROUP BY} treats NULLs as equal, so the groups are
  * exactly the distinct keys of all branches, and since a branch has at most one row per key each
  * component's {@code MAX} is its value in that branch's row. A NULL presence flag marks a missing
- * branch row, whose components take their empty-input value: NULL needs nothing, 0 for a count, and
- * any other value is the component evaluated over no rows ({@code ... WHERE 1 = 0}). With no
- * dimensions every branch has one row and the result one row. This needs no NULL-safe join, which
- * not every warehouse supports.
+ * branch row, whose components take their empty-input value: NULL needs nothing, and 0 for a count.
+ * Any other component, such as {@code COALESCE(SUM(x), 0)}, is stacked as its aggregate calls and
+ * evaluated after the grouping, each aggregate at its own empty-input value when its branch row is
+ * missing (see {@link AggregateParts}). With no dimensions every branch has one row and the result
+ * one row. This needs no NULL-safe join, which not every warehouse supports.
+ *
+ * <p>A branch that joins other datasets to a home dataset with a primary key aggregates each home
+ * row once per group (Section 4): it groups {@code SELECT DISTINCT} of the home key, the dimensions
+ * and the home columns its components read, so data that breaks a declared to-one relationship
+ * (two rows on the "one" side for a key) does not count a home row twice. A branch whose every join
+ * matches the joined dataset's declared primary key cannot repeat a home row and skips this.
  */
 final class WideTableSql {
 
@@ -50,6 +61,8 @@ final class WideTableSql {
     private final List<Filter> filters;
     private final List<QueriedMetric> metrics;
     private final List<Component> components;
+    /** Per component: its aggregate calls when it is stacked as them, else null. */
+    private final List<AggregateParts> parts;
 
     WideTableSql(
             FieldNameResolver resolver, List<Dimension> dimensions, List<Filter> filters, List<QueriedMetric> metrics) {
@@ -60,13 +73,14 @@ final class WideTableSql {
         List<Component> all = new ArrayList<>();
         for (QueriedMetric m : metrics) all.addAll(m.split().components());
         this.components = List.copyOf(all);
+        List<AggregateParts> split = new ArrayList<>();
+        for (Component c : components) split.add(c.empty() == EmptyValue.COMPUTED ? AggregateParts.of(c.node()) : null);
+        this.parts = Collections.unmodifiableList(split);
     }
 
     /** Section 5.6: the anchor branch, grouped by the dimensions. */
     String dimensionsOnly(Branch anchor) {
-        List<String> select = new ArrayList<>();
-        for (Dimension d : dimensions) select.add(d.sql() + " AS " + quote(d.alias()));
-        return branchQuery(anchor, select);
+        return branchQuery(anchor, dimensionAliases(), List.of());
     }
 
     /** Sections 5.4 and 5.5: one branch per home dataset, combined when there are several. */
@@ -76,23 +90,26 @@ final class WideTableSql {
 
     private String singleBranch(Branch branch) {
         List<String> select = new ArrayList<>();
-        for (Dimension d : dimensions) select.add(d.sql() + " AS " + quote(d.alias()));
         int first = 0;
         for (QueriedMetric m : metrics) {
             int offset = first;
             select.add(metricSql(m, i -> components.get(offset + i).node()));
             first += m.split().components().size();
         }
-        return branchQuery(branch, select);
+        return branchQuery(branch, dimensionAliases(), select);
     }
 
     private String combined(List<Branch> branches) {
+        List<String> stackedDimensions = new ArrayList<>();
+        for (int d = 0; d < dimensions.size(); d++) stackedDimensions.add(dimensionColumn(d));
         List<String> stacked = new ArrayList<>();
         for (int b = 0; b < branches.size(); b++)
-            stacked.add(branchQuery(branches.get(b), stackedColumns(branches, b)));
+            stacked.add(branchQuery(branches.get(b), stackedDimensions, stackedColumns(branches, b)));
         List<String> grouped = new ArrayList<>();
         for (int d = 0; d < dimensions.size(); d++) grouped.add(quote(dimensionColumn(d)));
-        for (int k = 0; k < components.size(); k++) grouped.add(max(componentColumn(k)));
+        for (int k = 0; k < components.size(); k++) {
+            for (String column : componentColumns(k)) grouped.add(max(column));
+        }
         for (int b = 0; b < branches.size(); b++) grouped.add(max(presenceColumn(b)));
         StringBuilder sql = new StringBuilder("SELECT ");
         sql.append(String.join(", ", outerColumns(branches)));
@@ -103,9 +120,6 @@ final class WideTableSql {
                 .append(quote(STACKED));
         if (!dimensions.isEmpty()) sql.append(" GROUP BY ").append(String.join(", ", dimensionColumns()));
         sql.append(") AS ").append(quote(GROUPED));
-        for (int b = 0; b < branches.size(); b++) {
-            if (needsEmptyRow(branches.get(b))) sql.append(" CROSS JOIN ").append(emptyRow(branches.get(b), b));
-        }
         return sql.toString();
     }
 
@@ -113,17 +127,35 @@ final class WideTableSql {
     private List<String> stackedColumns(List<Branch> branches, int b) {
         Branch branch = branches.get(b);
         List<String> select = new ArrayList<>();
-        for (int d = 0; d < dimensions.size(); d++) {
-            select.add(dimensions.get(d).sql() + " AS " + quote(dimensionColumn(d)));
-        }
         for (int k = 0; k < components.size(); k++) {
-            String value = branch.components().contains(k) ? componentSql(k) : "NULL";
-            select.add(value + " AS " + quote(componentColumn(k)));
+            List<String> columns = componentColumns(k);
+            List<String> values = branch.components().contains(k) ? componentValues(k) : null;
+            for (int i = 0; i < columns.size(); i++) {
+                select.add((values == null ? "NULL" : values.get(i)) + " AS " + quote(columns.get(i)));
+            }
         }
         for (int other = 0; other < branches.size(); other++) {
             select.add((other == b ? "1" : "NULL") + " AS " + quote(presenceColumn(other)));
         }
         return select;
+    }
+
+    /** The stacked columns of component {@code k}: one, or one per aggregate call. */
+    private List<String> componentColumns(int k) {
+        AggregateParts p = parts.get(k);
+        if (p == null) return List.of(componentColumn(k));
+        List<String> columns = new ArrayList<>();
+        for (int i = 0; i < p.aggregates().size(); i++) columns.add(componentColumn(k) + "_" + i);
+        return columns;
+    }
+
+    /** The SQL of {@link #componentColumns}, in its branch. */
+    private List<String> componentValues(int k) {
+        AggregateParts p = parts.get(k);
+        if (p == null) return List.of(componentSql(k));
+        List<String> values = new ArrayList<>();
+        for (SqlNode aggregate : p.aggregates()) values.add(resolver.renderNode(aggregate));
+        return values;
     }
 
     private List<String> outerColumns(List<Branch> branches) {
@@ -143,17 +175,21 @@ final class WideTableSql {
 
     /** Component {@code k}'s value after combination: its branch's, or its empty-input value. */
     private SqlNode combinedValue(List<Branch> branches, int k) {
-        int b = branchOf(branches, k);
+        AggregateParts p = parts.get(k);
+        if (p != null) {
+            // Present: the aggregates' values. Missing: NULL, and a count's NULL read as 0.
+            return p.substitute(i -> {
+                String value = qualified(GROUPED, componentColumn(k) + "_" + i);
+                String sql = p.isCounting(i) ? "COALESCE(" + value + ", 0)" : value;
+                return FieldNameResolver.parse(sql, "combined component " + k);
+            });
+        }
         String value = qualified(GROUPED, componentColumn(k));
-        String missing = qualified(GROUPED, presenceColumn(b)) + " IS NULL";
-        String sql =
-                switch (components.get(k).empty()) {
-                    case NULL -> value;
-                    case ZERO -> "CASE WHEN " + missing + " THEN 0 ELSE " + value + " END";
-                    case COMPUTED ->
-                        "CASE WHEN " + missing + " THEN " + qualified(emptyAlias(b), componentColumn(k)) + " ELSE "
-                                + value + " END";
-                };
+        String missing = qualified(GROUPED, presenceColumn(branchOf(branches, k))) + " IS NULL";
+        // A computed component that reads a row outside its aggregates has no value over no rows.
+        String sql = components.get(k).empty() == EmptyValue.ZERO
+                ? "CASE WHEN " + missing + " THEN 0 ELSE " + value + " END"
+                : value;
         return FieldNameResolver.parse(sql, "combined component " + k);
     }
 
@@ -164,34 +200,85 @@ final class WideTableSql {
         throw new IllegalStateException("component " + k + " has no branch");
     }
 
-    private boolean needsEmptyRow(Branch branch) {
-        return branch.components().stream().anyMatch(k -> components.get(k).empty() == EmptyValue.COMPUTED);
-    }
-
-    /** One row holding the branch's components evaluated over no rows of its home dataset. */
-    private String emptyRow(Branch branch, int b) {
+    /**
+     * {@code SELECT <dimensions AS aliases>, <values> FROM <home> LEFT JOIN ... WHERE ... GROUP BY
+     * <dimensions>}, over the distinct home rows of each group when {@link #distinctHomeColumns}
+     * says so.
+     */
+    private String branchQuery(Branch branch, List<String> dimensionAliases, List<String> values) {
+        List<String> homeColumns = distinctHomeColumns(branch);
         List<String> select = new ArrayList<>();
-        for (int k : branch.components()) select.add(componentSql(k) + " AS " + quote(componentColumn(k)));
-        return "(SELECT " + String.join(", ", select) + " FROM " + quote(branch.home()) + " WHERE 1 = 0) AS "
-                + quote(emptyAlias(b));
+        List<String> groupBy = new ArrayList<>();
+        StringBuilder from = new StringBuilder();
+        if (homeColumns == null) {
+            for (int d = 0; d < dimensions.size(); d++) {
+                select.add(dimensions.get(d).sql() + " AS " + quote(dimensionAliases.get(d)));
+                groupBy.add(dimensions.get(d).sql());
+            }
+            from.append(joinedRows(branch));
+        } else {
+            List<String> distinct = new ArrayList<>();
+            for (String column : homeColumns) distinct.add(qualified(branch.home(), column));
+            for (int d = 0; d < dimensions.size(); d++) {
+                distinct.add(dimensions.get(d).sql() + " AS " + quote(distinctDimension(d)));
+                select.add(qualified(branch.home(), distinctDimension(d)) + " AS " + quote(dimensionAliases.get(d)));
+                groupBy.add(qualified(branch.home(), distinctDimension(d)));
+            }
+            from.append("(SELECT DISTINCT ")
+                    .append(String.join(", ", distinct))
+                    .append(joinedRows(branch))
+                    .append(") AS ")
+                    .append(quote(branch.home()));
+        }
+        select.addAll(values);
+        StringBuilder sql = new StringBuilder("SELECT ").append(String.join(", ", select));
+        if (homeColumns == null) sql.append(from);
+        else sql.append(" FROM ").append(from);
+        if (!groupBy.isEmpty()) sql.append(" GROUP BY ").append(String.join(", ", groupBy));
+        return sql.toString();
     }
 
-    /** {@code SELECT <select> FROM <home> LEFT JOIN ... WHERE ... GROUP BY <dimensions>}. */
-    private String branchQuery(Branch branch, List<String> select) {
-        StringBuilder sql = new StringBuilder("SELECT ").append(String.join(", ", select));
-        sql.append(" FROM ").append(quote(branch.home()));
+    /** {@code FROM <home> LEFT JOIN ... WHERE ...}. */
+    private String joinedRows(Branch branch) {
+        StringBuilder sql = new StringBuilder(" FROM ").append(quote(branch.home()));
         for (DirectedPaths.Step step : branch.joins()) sql.append(join(step));
         if (!filters.isEmpty()) {
             List<String> predicates = new ArrayList<>();
             for (Filter f : filters) predicates.add(filters.size() == 1 ? f.sql() : "(" + f.sql() + ")");
             sql.append(" WHERE ").append(String.join(" AND ", predicates));
         }
-        if (!dimensions.isEmpty()) {
-            List<String> groupBy = new ArrayList<>();
-            for (Dimension d : dimensions) groupBy.add(d.sql());
-            sql.append(" GROUP BY ").append(String.join(", ", groupBy));
-        }
         return sql.toString();
+    }
+
+    /**
+     * The home columns to take distinct rows of before aggregating: the home dataset's primary key
+     * and every column the branch's components read. Null, aggregating the joined rows directly,
+     * when no home row can repeat (the branch joins nothing, or joins each dataset on its declared
+     * primary key), the branch aggregates nothing, the home dataset declares no primary key of
+     * plain columns, or a component reads something other than a home column.
+     */
+    private List<String> distinctHomeColumns(Branch branch) {
+        if (branch.components().isEmpty() || branch.joins().stream().allMatch(this::joinsOnPrimaryKey)) return null;
+        List<String> key = resolver.primaryKeyColumns(branch.home());
+        if (key.isEmpty()) return null;
+        LinkedHashSet<String> columns = new LinkedHashSet<>(key);
+        for (int k : branch.components()) {
+            List<String> read = HomeColumns.of(components.get(k).node(), branch.home());
+            if (read == null) return null;
+            columns.addAll(read);
+        }
+        return List.copyOf(columns);
+    }
+
+    /** Whether {@code step} matches at most one row of its end, by the end's declared primary key. */
+    private boolean joinsOnPrimaryKey(DirectedPaths.Step step) {
+        List<String> key = resolver.primaryKeyColumns(step.end());
+        if (key.isEmpty() || key.size() != step.endKeys().size()) return false;
+        Set<String> joined = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (String field : step.endKeys()) joined.add(resolver.keyColumn(step.end(), field));
+        Set<String> declared = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        declared.addAll(key);
+        return joined.equals(declared);
     }
 
     /** {@code LEFT JOIN <end> ON <start>.<key> = <end>.<key> AND ...} over the relationship's keys. */
@@ -235,6 +322,12 @@ final class WideTableSql {
         return resolver.renderNode(components.get(k).node());
     }
 
+    private List<String> dimensionAliases() {
+        List<String> aliases = new ArrayList<>();
+        for (Dimension d : dimensions) aliases.add(d.alias());
+        return aliases;
+    }
+
     private List<String> dimensionColumns() {
         List<String> columns = new ArrayList<>();
         for (int d = 0; d < dimensions.size(); d++) columns.add(quote(dimensionColumn(d)));
@@ -257,8 +350,8 @@ final class WideTableSql {
         return "__p" + b;
     }
 
-    private static String emptyAlias(int b) {
-        return "__e" + b;
+    private static String distinctDimension(int d) {
+        return "__k" + d;
     }
 
     private static String qualified(String table, String column) {

@@ -42,8 +42,12 @@ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
  * <p>Engine extensions beyond the specification, which accepts at most one filter and no sorts or
  * limits: every filter applies in every branch and must be reachable from every metric; sorts and
  * the limit apply to the combined result; an aggregation override applies only to a metric that is
- * a single aggregate call. The fact dataset must be declared but chooses nothing: branches come
- * from the metrics' home datasets and the anchor from the dimensions.
+ * a single plain (not DISTINCT) aggregate call. The fact dataset is ignored: branches come from
+ * the metrics' home datasets and the anchor from the dimensions.
+ *
+ * <p>Errors follow the first matching row of Section 8: {@link QueryNames} (rows 1 to 6), then
+ * splitting (rows 10 to 12), reachability and paths (rows 13 to 17), and last what this engine
+ * declines (row 18: overrides, metrics with no aggregate, sorts on unselected columns).
  */
 final class WideTableLowering {
 
@@ -87,18 +91,20 @@ final class WideTableLowering {
 
     /** The SQL for {@code query}. */
     String lower(OssieQuery query) {
-        resolver.datasetName(query.getFactDataset());
+        QueryNames.check(resolver, query);
         List<Dimension> dimensions = dimensions(query);
-        List<Filter> filters = filters(query);
         List<QueriedMetric> metrics = metrics(query);
-        if (dimensions.isEmpty() && metrics.isEmpty()) {
-            throw new IllegalArgumentException("OssieQuery has no columns to select — add rows, columns, or values");
+        List<Filter> filters = filters(query);
+        if (metrics.isEmpty()) {
+            Branch anchor = branch(anchor(dimensions, filters), List.of(), dimensions, filters);
+            WideTableSql sql = new WideTableSql(resolver, dimensions, filters, metrics);
+            List<WideTableSql.Sort> sorts = sorts(query, dimensions, metrics);
+            return sql.dimensionsOnly(anchor) + sql.orderByAndLimit(sorts, query.getLimit());
         }
-        WideTableSql sql = new WideTableSql(resolver, dimensions, filters, metrics);
-        String body = metrics.isEmpty()
-                ? sql.dimensionsOnly(branch(anchor(dimensions, filters), List.of(), dimensions, filters))
-                : sql.withMetrics(branches(dimensions, filters, metrics));
-        return body + sql.orderByAndLimit(sorts(query, dimensions, metrics), query.getLimit());
+        List<Branch> branches = branches(dimensions, filters, metrics);
+        WideTableSql sql = new WideTableSql(resolver, dimensions, filters, evaluated(query, metrics));
+        List<WideTableSql.Sort> sorts = sorts(query, dimensions, metrics);
+        return sql.withMetrics(branches) + sql.orderByAndLimit(sorts, query.getLimit());
     }
 
     // --- query parts ------------------------------------------------------------------------
@@ -108,9 +114,6 @@ final class WideTableLowering {
         refs.addAll(query.getColumns());
         List<Dimension> dimensions = new ArrayList<>();
         for (OssieQuery.FieldRef f : refs) {
-            if (f.getDataset() == null || f.getField() == null) {
-                throw new IllegalArgumentException("FieldRef requires both dataset and field");
-            }
             dimensions.add(new Dimension(
                     resolver.datasetName(f.getDataset()),
                     resolver.field(f.getDataset(), f.getField()),
@@ -122,12 +125,6 @@ final class WideTableLowering {
     private List<Filter> filters(OssieQuery query) {
         List<Filter> filters = new ArrayList<>();
         for (OssieQuery.FilterExpr f : query.getFilters()) {
-            if (f.getDataset() == null || f.getDataset().isBlank()) {
-                throw new OssieQueryException(
-                        E_UNSUPPORTED,
-                        "Ossie query filter on '" + f.getField()
-                                + "' names no dataset; a filter on a 0.3.0.dev0 document reads a dataset field");
-            }
             filters.add(new Filter(
                     resolver.datasetName(f.getDataset()), filterSql.apply(f), f.getDataset() + "." + f.getField()));
         }
@@ -137,18 +134,30 @@ final class WideTableLowering {
     private List<QueriedMetric> metrics(OssieQuery query) {
         List<QueriedMetric> metrics = new ArrayList<>();
         for (OssieQuery.MetricRef ref : query.getValues()) {
-            MetricComponents split = resolver.components(ref.getMetric());
-            if (split.components().isEmpty()) {
-                throw new OssieQueryException(
-                        E_UNSUPPORTED,
-                        "Ossie query metric '" + ref.getMetric()
-                                + "' contains no aggregate, so it has no home dataset to evaluate it over");
-            }
-            String override = ref.getAggregationOverride();
-            if (override != null && !override.isBlank()) split = overridden(ref.getMetric(), split, override);
-            metrics.add(new QueriedMetric(ref.getMetric(), split));
+            metrics.add(new QueriedMetric(ref.getMetric(), resolver.components(ref.getMetric())));
         }
         return List.copyOf(metrics);
+    }
+
+    /**
+     * The metrics as evaluated, after the checks of Section 8 row 18: a metric with no aggregate is
+     * declined, and an aggregation override is applied or declined.
+     */
+    private static List<QueriedMetric> evaluated(OssieQuery query, List<QueriedMetric> metrics) {
+        List<QueriedMetric> evaluated = new ArrayList<>();
+        for (int i = 0; i < metrics.size(); i++) {
+            QueriedMetric m = metrics.get(i);
+            if (m.split().components().isEmpty()) {
+                throw new OssieQueryException(
+                        E_UNSUPPORTED,
+                        "Ossie query metric '" + m.alias()
+                                + "' contains no aggregate, so it has no home dataset to evaluate it over");
+            }
+            String override = query.getValues().get(i).getAggregationOverride();
+            boolean hasOverride = override != null && !override.isBlank();
+            evaluated.add(hasOverride ? new QueriedMetric(m.alias(), overridden(m.alias(), m.split(), override)) : m);
+        }
+        return List.copyOf(evaluated);
     }
 
     /**
@@ -161,13 +170,15 @@ final class WideTableLowering {
         boolean isPlainCall = split.isSingleComponent()
                 && only.node() instanceof SqlCall call
                 && call.getKind() != SqlKind.FILTER
+                && call.getFunctionQuantifier() == null
                 && OVERRIDES.containsKey(call.getOperator().getName().toUpperCase(Locale.ROOT));
         if (function == null || !isPlainCall) {
             throw new OssieQueryException(
                     E_UNSUPPORTED,
                     "Ossie query cannot apply aggregation override '" + override
                             + "' to metric '" + metric + "': an override (one of " + OVERRIDES.keySet()
-                            + ") applies only to a metric that is a single SUM, AVG, MIN, MAX or COUNT call");
+                            + ") applies only to a metric that is a single SUM, AVG, MIN, MAX or COUNT call, without"
+                            + " DISTINCT or FILTER");
         }
         SqlCall call = (SqlCall) only.node();
         boolean isStar = call.operandCount() == 1 && call.operand(0).toString().equals("*");

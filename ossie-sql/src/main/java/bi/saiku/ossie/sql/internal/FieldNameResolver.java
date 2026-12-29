@@ -185,6 +185,54 @@ final class FieldNameResolver implements ShelfExpressions {
     }
 
     /**
+     * The source columns of {@code datasetName}'s primary key, or an empty list when it declares
+     * none or a key field is not a bare source column.
+     */
+    List<String> primaryKeyColumns(String datasetName) {
+        Dataset ds = requireDataset(datasetName);
+        List<String> key = ds.getPrimaryKey();
+        if (key == null || key.isEmpty()) return List.of();
+        List<String> columns = new ArrayList<>();
+        for (String name : key) {
+            Field field = ds.findField(name);
+            if (field == null) return List.of();
+            if (isAbsent(field.getExpression())) {
+                columns.add(field.getName());
+                continue;
+            }
+            SqlNode node = parseExpression(field.getExpression(), fieldLabel(ds, field));
+            if (!(node instanceof SqlIdentifier id) || id.names.size() != 1 || id.isStar()) return List.of();
+            columns.add(id.names.get(0));
+        }
+        return List.copyOf(columns);
+    }
+
+    /** Whether the model declares a dataset named {@code name} (case-insensitive). */
+    boolean hasDataset(String name) {
+        return name != null && findDataset(name) != null;
+    }
+
+    /** Whether dataset {@code datasetName} declares field {@code fieldName}. */
+    boolean hasField(String datasetName, String fieldName) {
+        Dataset ds = datasetName == null ? null : findDataset(datasetName);
+        return ds != null && fieldName != null && ds.findField(fieldName) != null;
+    }
+
+    /** Whether dataset {@code datasetName} declares metric {@code metricName}. */
+    boolean hasDatasetMetric(String datasetName, String metricName) {
+        Dataset ds = datasetName == null ? null : findDataset(datasetName);
+        return ds != null && metricName != null && ds.findMetric(metricName) != null;
+    }
+
+    /** Whether {@code metricName} selects a metric: a model metric, or a dataset one as {@code dataset.metric}. */
+    boolean hasMetric(String metricName) {
+        if (metricName == null) return false;
+        if (findModelMetric(metricName) != null) return true;
+        int dot = metricName.indexOf('.');
+        return dot > 0 && hasDatasetMetric(metricName.substring(0, dot), metricName.substring(dot + 1));
+    }
+
+    /**
      * The source column a relationship or key field reads, for joins planned on raw table
      * columns. Only a field whose expression is a bare source column has one.
      *

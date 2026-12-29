@@ -348,7 +348,8 @@ The engine picks one of two modes from the document's `version`:
     customer, not only those with orders. Several branches are combined
     over the union of their dimension values; a branch with no row for a
     value gives its components their value over no rows (NULL for `SUM`,
-    0 for `COUNT`).
+    0 for `COUNT`, 0 for `COALESCE(SUM(x), 0)`, NULL for
+    `SUM(x) / NULLIF(COUNT(*), 0)`).
   - **Paths** follow relationships in their to-one direction only: from
     `from` to `to` for `ManyToOne`, the reverse for `OneToMany`, both for
     `OneToOne`. A dimension or filter on the many side of a metric's
@@ -366,6 +367,12 @@ The engine picks one of two modes from the document's `version`:
     a window function (`E_DEFERRED_WINDOWED_METRIC`) are rejected too.
     Metrics of unconnected datasets can still be selected together
     without dimensions.
+  - Errors follow the specification's order (Section 8, first matching
+    row): `E_INVALID_QUERY` (a reference or filter without its dataset or
+    field), `E_EMPTY_AGGREGATION_QUERY` (no dimensions and no metrics),
+    `E_NAME_NOT_FOUND`, `E_METRIC_IN_DIMENSIONS`, `E_FIELD_IN_METRICS`,
+    then the metric rejections above, then the path errors, then
+    `E_UNSUPPORTED_QUERY`.
   - A query with dimensions and no metrics returns the distinct
     dimension values from its *anchor*: the dimension dataset that
     reaches every other dimension dataset (`E_NO_ANCHOR` if none,
@@ -375,12 +382,21 @@ The engine picks one of two modes from the document's `version`:
     reachable from every metric), sorts (by a dimension or a selected
     metric) and the limit apply to the combined result, and an
     aggregation override applies only to a metric that is a single
-    `SUM`/`AVG`/`MIN`/`MAX`/`COUNT` call (otherwise
-    `E_UNSUPPORTED_QUERY`). `factDataset` must name a dataset but no
-    longer chooses the joins: branches come from the metrics.
-  - Known limit: when the data violates a relationship's declared
-    cardinality (a "many-to-one" key that matches several rows), a home
-    row is counted once per matching row, not once per group.
+    `SUM`/`AVG`/`MIN`/`MAX`/`COUNT` call without `DISTINCT` or `FILTER`
+    (otherwise `E_UNSUPPORTED_QUERY`). `factDataset` is ignored: branches
+    come from the metrics and the anchor from the dimensions.
+  - When the data violates a relationship's declared cardinality (a
+    "many-to-one" key that matches several rows), a branch still counts
+    each home row once per group if its home dataset declares a
+    `primary_key`: it aggregates the distinct home rows of each group.
+    A branch whose joins all match the joined dataset's `primary_key`
+    skips this, as no home row can repeat. Known limit: a home dataset
+    without a `primary_key` (or with a computed one) counts a home row
+    once per matching row.
+  - Known limit: several branches are combined with `MAX`, which
+    Postgres does not define for `BOOLEAN`, so a boolean-valued
+    component (e.g. `BOOL_AND(x)`) fails on Postgres when combined with
+    another branch; cast it to an integer in the metric instead.
   - `primary_key`, `from_columns` and `to_columns` name fields. The
     auto-join and the `<from>_JOIN_<to>` views join on the source
     column each key field reads. A key field must be a single source
@@ -393,7 +409,11 @@ The engine picks one of two modes from the document's `version`:
   - On the raw-SQL connection, a metric view or join view that doesn't
     resolve is skipped with a warning in the `OssieSchema` log, so the
     query fails with "Object not found"; `engine.compile(...)` on the
-    same metric reports the resolution error itself.
+    same metric reports the resolution error itself. A model metric
+    whose aggregates read several datasets (e.g.
+    `SUM(orders.amount) / COUNT(DISTINCT customers.id)`) has no metric
+    view either, as one `SELECT` over joined datasets would disagree
+    with the shelf query; query it through `OssieQuery`.
   - A structured `source: {kind: table, identifier: [...]}` reads the
     table named by the last identifier part; any other `kind` makes
     `OssieEngine.build()` throw.

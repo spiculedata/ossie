@@ -306,10 +306,12 @@ public class OssieSchema extends AbstractSchema {
     }
 
     /**
-     * Metric view for a {@code 0.3.0.dev0} model metric: its resolved expression over every
-     * dataset it references (joined by {@link OssieAutoJoinRule}). A metric that doesn't resolve
-     * is skipped with a warning rather than failing every connection; querying it through the
-     * engine reports the resolution error.
+     * Metric view for a {@code 0.3.0.dev0} model metric whose aggregates all read one dataset: its
+     * resolved expression over that dataset. A metric over several datasets has no view: the
+     * wide-table semantics evaluate each dataset's aggregates in their own branch, which one
+     * {@code SELECT} over joined datasets cannot express, so a view would disagree with the shelf
+     * query; it is skipped with a warning, as is a metric that doesn't resolve (querying it through
+     * the engine reports the error).
      */
     private OssieMetricViewTable buildResolvedMetricView(Metric metric) {
         ShelfExpressions.ResolvedSql resolved;
@@ -320,6 +322,14 @@ public class OssieSchema extends AbstractSchema {
             return null;
         }
         List<String> datasets = resolved.datasets();
+        if (datasets.size() > 1) {
+            log.warn(
+                    "Skipping metric view for Ossie metric '{}': it reads datasets {}; query it as a shelf"
+                            + " query, which evaluates each dataset's aggregates separately",
+                    metric.getName(),
+                    datasets);
+            return null;
+        }
         if (datasets.isEmpty() && !model.getDatasets().isEmpty()) {
             datasets = List.of(model.getDatasets().get(0).getName());
         }
