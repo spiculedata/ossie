@@ -19,10 +19,13 @@ import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
  *       resolved by {@link FieldNameResolver} and rewritten for the target engine there; {@code
  *       nonportable_dialects} are never executed. The Ossie pushdown dialects and type system
  *       ({@link #usesOssieSemantics}) apply to the whole connection.
- *   <li>{@code 0.2.0.dev0}: an {@code OSSIE_SQL_2026} entry (which ossie-core also copies into
- *       {@code sql}) is portable and preferred; it is rewritten by {@link OssieSql2026Rewriter}.
- *       Only the expression text is rewritten: the connection keeps the dialects and type system it
- *       had before, so default NULL placement and 38-digit DECIMALs are not guaranteed.
+ *   <li>{@code 0.2.0.dev0}: an expression with an {@code ANSI_SQL} entry runs that entry
+ *       verbatim, exactly as before OSSIE_SQL_2026 support (zero regressions: the connection keeps
+ *       the legacy 19-digit type system, under which a rewrite could fail). Only an expression with
+ *       no ANSI_SQL entry uses its {@code OSSIE_SQL_2026} entry (which ossie-core also copies into
+ *       {@code sql}), rewritten by {@link OssieSql2026Rewriter}; such expressions did not run at all
+ *       before. Only the text is rewritten: default NULL placement and 38-digit DECIMALs are not
+ *       guaranteed.
  *   <li>{@code 0.1.x} (and documents without a version): every dialect entry is opaque; the {@code
  *       ANSI_SQL} entry is used verbatim, exactly as before OSSIE_SQL_2026 support.
  * </ul>
@@ -45,17 +48,16 @@ public final class PortableExpressions {
     }
 
     /**
-     * For a legacy document: the portable text when the version allows one ({@code 0.2.0.dev0}),
-     * else the first non-blank ANSI_SQL entry, else null.
+     * For a legacy document: the first non-blank ANSI_SQL entry (verbatim), else the portable text
+     * when the version allows one ({@code 0.2.0.dev0}), else null.
      */
     public static Choice choose(Expression expr, String documentVersion) {
         if (expr == null) return null;
-        if (OssieVersions.V0_2_0_DEV0.equals(documentVersion)) {
-            String portable = portableText(expr);
-            if (portable != null) return new Choice(portable, true);
-        }
         String ansi = dialect(expr, DialectExpression.ANSI_SQL);
-        return ansi == null ? null : new Choice(ansi, false);
+        if (ansi != null) return new Choice(ansi, false);
+        if (!OssieVersions.V0_2_0_DEV0.equals(documentVersion)) return null;
+        String portable = portableText(expr);
+        return portable == null ? null : new Choice(portable, true);
     }
 
     /** SQL to hand to Calcite for {@code choice}: rewritten when portable, verbatim otherwise. */

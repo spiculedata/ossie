@@ -22,9 +22,9 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 /**
- * Every reader of a model expression (shelf queries, metric views reached through raw SQL, field
- * references) prefers an {@code OSSIE_SQL_2026} entry, rewritten for the engine, and falls back to
- * a legacy {@code ANSI_SQL} entry passed through verbatim.
+ * Every reader of a {@code 0.2.0.dev0} model expression (shelf queries, metric views reached
+ * through raw SQL, field references) uses an {@code ANSI_SQL} entry verbatim when there is one, and
+ * otherwise the {@code OSSIE_SQL_2026} entry, rewritten for the engine.
  *
  * <p>H2 truncates integer division, so {@code SUM(qty) / COUNT(*)} over 1, 2, 3, 4 is {@code 2.5}
  * with Ossie semantics and {@code 2} as legacy ANSI SQL.
@@ -49,7 +49,6 @@ class PortableExpressionReadersTest {
                 expression:
                   dialects:
                   - {dialect: OSSIE_SQL_2026, expression: 'SUM(qty) / COUNT(*)'}
-                  - {dialect: ANSI_SQL, expression: 'SUM(qty) / COUNT(*)'}
               - name: portable_only
                 expression: {dialects: [{dialect: OSSIE_SQL_2026, expression: 'SUM(qty) / 4'}]}
               - name: legacy_avg

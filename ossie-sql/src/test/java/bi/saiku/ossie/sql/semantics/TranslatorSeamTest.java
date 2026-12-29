@@ -34,7 +34,6 @@ class TranslatorSeamTest {
                 expression:
                   dialects:
                   - {dialect: OSSIE_SQL_2026, expression: 'ROUND(SUM(amount) / COUNT(*), 2)'}
-                  - {dialect: ANSI_SQL, expression: 'ROUND(SUM(amount) / COUNT(*), 2)'}
               - name: legacy_avg
                 expression:
                   dialects:

@@ -54,6 +54,8 @@ class DocumentVersionScopeTest {
                   dialects:
                   - {dialect: OSSIE_SQL_2026, expression: 'SUM(amount) / COUNT(*)'}
                   - {dialect: ANSI_SQL, expression: 'SUM(amount) / COUNT(*)'}
+              - name: portable_avg
+                expression: {dialects: [{dialect: OSSIE_SQL_2026, expression: 'SUM(amount) / COUNT(*)'}]}
             """;
 
     private static String compile(String version, OssieQuery query) throws Exception {
@@ -83,9 +85,21 @@ class DocumentVersionScopeTest {
     }
 
     @Test
-    void ossieSql2026EntryOf02Dev0DocumentIsPortable() throws Exception {
-        String sql = compile("0.2.0.dev0", avgByRegion());
+    void ossieSql2026OnlyExpressionOf02Dev0DocumentIsPortable() throws Exception {
+        String sql = compile(
+                "0.2.0.dev0",
+                OssieQuery.builder()
+                        .factDataset("orders")
+                        .values("portable_avg")
+                        .build());
         assertTrue(sql.contains("* 1.0"), sql);
+    }
+
+    @Test
+    void ansiEntryOf02Dev0DocumentWinsOverItsOssieSql2026Entry() throws Exception {
+        String sql = compile("0.2.0.dev0", avgByRegion());
+        assertTrue(sql.contains("SUM(amount) / COUNT(*) AS \"avg_amount\""), sql);
+        assertFalse(sql.contains("1.0"), sql);
     }
 
     // ---- (c) dialects and type system scoped by version --------------------------------------

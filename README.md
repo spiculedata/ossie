@@ -441,9 +441,11 @@ Which expressions are portable, and how far the semantics reach, depends on the 
   (rows, columns, filters, sorts), dataset and model metrics, and the metric views reached through
   raw SQL (`executeSql`, `openConnection`). `nonportable_dialects` entries are never executed. The
   engine-wide changes below always apply.
-- **`0.2.0.dev0` — `OSSIE_SQL_2026` entries only.** An `OSSIE_SQL_2026` entry in a field's or
-  metric's `dialects` list (which `ossie-core` also copies into `sql`) is preferred and rewritten;
-  otherwise the `ANSI_SQL` entry reaches Calcite verbatim. A portable field expression that is not a
+- **`0.2.0.dev0` — portable-only expressions.** An expression with an `ANSI_SQL` entry runs that
+  entry verbatim, exactly as before, even if it also has an `OSSIE_SQL_2026` entry, so no legacy
+  model that ran before changes behaviour. Only an expression whose `dialects` list has an
+  `OSSIE_SQL_2026` entry and no `ANSI_SQL` entry (`ossie-core` also copies it into `sql`) is
+  rewritten; such expressions did not run at all before. A portable field expression that is not a
   bare column has its unqualified columns qualified with its dataset (`UPPER(STATUS)` in `orders`
   becomes `UPPER("orders"."STATUS")`), so joined datasets sharing a column name are not ambiguous.
   Only the expression text is rewritten: the engine-wide changes below do **not** apply.
@@ -462,13 +464,13 @@ raw `executeSql` included:
   38-digit DECIMAL limit, keeping its syntax. True division of a BIGINT or wide DECIMAL, and the
   expanded `ROUND(a / b, 2)`, therefore push down no `DECIMAL(19, …)` cast that would overflow.
 
-**Trade-off for legacy documents.** Legacy documents (any version) keep the previous dialects and
-Calcite's default type system, so ANSI_SQL expressions and sorts push down exactly as before. The
-cost is that NULL ordering and decimal widening are guaranteed for `0.3.0.dev0` documents only: a
-`0.2.0.dev0` `OSSIE_SQL_2026` expression gets the expression rewrites, but its sorts use the
-warehouse's native NULL placement, and DECIMAL casts Calcite pushes down stay capped at 19 digits
-(true division of values at or above about 10^18, or an expanded `ROUND` of a quotient of large
-values, can overflow). Move the document to `0.3.0.dev0` for the full semantics.
+**Full OSSIE_SQL_2026 guarantees are for `0.3.0.dev0` documents.** Legacy documents (any version)
+keep the previous dialects and Calcite's default type system, so ANSI_SQL expressions and sorts
+push down exactly as before. In a `0.2.0.dev0` document a portable-only expression gets the text
+rewrites under that legacy type system: its sorts use the warehouse's native NULL placement, and
+DECIMAL casts Calcite pushes down stay capped at 19 digits, so true division of values from about
+10^18, and the expanded `ROUND` of a quotient from about 10^10, can overflow (known gap). Move the
+document to `0.3.0.dev0` for the full semantics.
 
 **Known gaps.**
 
@@ -476,7 +478,9 @@ values, can overflow). Move the document to `0.3.0.dev0` for the full semantics.
   engine-specific; NULL placement is whatever Calcite's auto-detected dialect assumes. The
   38-digit DECIMAL limit assumes the warehouse accepts `DECIMAL(38, s)` (engines capped lower,
   such as DB2 at 31 digits, reject the cast); a dialect class that cannot be rebuilt fails the
-  connection rather than pushing down 19-digit casts.
+  connection rather than pushing down 19-digit casts. A rebuilt dialect that ignores the type
+  system it is given (BigQuery's still reports 19 digits) is used as is; BigQuery prints a bare
+  `NUMERIC` cast, so this does not cap its casts.
 - `DATE_PART` parts other than year, quarter, month, day, hour, minute, second, dayofyear and
   dayofweek (for example `week`, `millisecond`) are passed through unchanged.
 - NULL placement assumes the warehouse's default session settings (H2 `DEFAULT_NULL_ORDERING`,
