@@ -4,6 +4,8 @@
  */
 package bi.saiku.ossie.sql;
 
+import bi.saiku.ossie.OssieDocumentChecks;
+import bi.saiku.ossie.OssieWarning;
 import bi.saiku.ossie.OssieYamlReader;
 import bi.saiku.ossie.model.OssieDocument;
 import bi.saiku.ossie.model.SemanticModel;
@@ -31,6 +33,8 @@ import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Execute {@link OssieQuery} shelf-state queries — or raw SQL — against an OSI semantic model
@@ -69,6 +73,8 @@ import java.util.stream.Collectors;
  */
 public final class OssieEngine implements AutoCloseable {
 
+    private static final Logger log = LoggerFactory.getLogger(OssieEngine.class);
+
     private final OssieDocument document;
     private final SemanticModel semantic;
     private final String jdbcUrl;
@@ -81,6 +87,7 @@ public final class OssieEngine implements AutoCloseable {
 
     private OssieEngine(Builder b) {
         this.document = Objects.requireNonNull(b.document, "semanticModel is required");
+        checkDocument(document);
         SemanticModel resolved = null;
         for (SemanticModel m : document.getEffectiveSemanticModels()) {
             if (b.modelName == null || b.modelName.equalsIgnoreCase(m.getName())) {
@@ -108,6 +115,26 @@ public final class OssieEngine implements AutoCloseable {
 
         this.connections =
                 new OssieConnections(resolved, document.getVersion(), jdbcUrl, b.jdbcUsername, b.jdbcPassword);
+    }
+
+    /**
+     * Apply the reader's document checks ({@link OssieDocumentChecks#checkBuiltDocument}), so a
+     * document built in code meets the same rules as one read from YAML. Problems that are only
+     * warnings (legacy documents) are logged at WARN, unless the reader already recorded them as read
+     * warnings of the document.
+     *
+     * @throws IllegalArgumentException when the document breaks a rule it must meet
+     */
+    private static void checkDocument(OssieDocument doc) {
+        List<OssieWarning> problems;
+        try {
+            problems = OssieDocumentChecks.checkBuiltDocument(doc);
+        } catch (IOException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        }
+        for (OssieWarning w : problems) {
+            if (!doc.getReadWarnings().contains(w)) log.warn("Ossie document: {}", w);
+        }
     }
 
     /**
