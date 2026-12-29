@@ -72,6 +72,7 @@ public class OssieSchemaFactory implements SchemaFactory {
         org.apache.calcite.runtime.Hook.PLANNER.add((java.util.function.Consumer<Object>) planner -> {
             if (planner instanceof org.apache.calcite.plan.RelOptPlanner) {
                 ((org.apache.calcite.plan.RelOptPlanner) planner).addRule(OssieAutoJoinRule.INSTANCE);
+                WindowRuleWorkaround.apply((org.apache.calcite.plan.RelOptPlanner) planner);
             }
         });
     }
