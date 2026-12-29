@@ -44,6 +44,8 @@ public class OssieDocument {
     @JsonIgnore
     private List<bi.saiku.ossie.OssieWarning> readWarnings = new ArrayList<>();
 
+    private Boolean readInLegacyShape;
+
     private String version = OSSIE_SPEC_VERSION;
 
     /**
@@ -117,6 +119,21 @@ public class OssieDocument {
     public void setModel(SemanticModel model) {
         this.semanticModel = new ArrayList<>();
         if (model != null) this.semanticModel.add(model);
+    }
+
+    /**
+     * The shape the document was read in: true for the legacy {@code semantic_model} wrapper,
+     * false for a single model at the root, null when it was built in code. The writer uses it
+     * only for a version this library does not list, so such a document keeps its shape.
+     */
+    @JsonIgnore
+    public Boolean getReadInLegacyShape() {
+        return readInLegacyShape;
+    }
+
+    @JsonIgnore
+    public void setReadInLegacyShape(Boolean v) {
+        this.readInLegacyShape = v;
     }
 
     /** What the reader changed, dropped or could not map while reading this document. */

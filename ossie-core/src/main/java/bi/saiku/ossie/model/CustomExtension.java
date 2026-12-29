@@ -42,7 +42,8 @@ public class CustomExtension {
      */
     public static final String LEGACY_DATA_STRING_PROPERTY = "x-ossie-legacy-data-string";
 
-    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final ObjectMapper JSON =
+            new ObjectMapper().enable(com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
 
     private String vendorName;
     private JsonNode data;

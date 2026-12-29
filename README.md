@@ -160,10 +160,15 @@ model. Legacy names map to the current ones: `custom_extensions` entries
 appear in `getCustomExtensions()` / `getNonportableExtensions()` with
 the string parsed into `getDataNode()` (the original string is still
 returned by `getData()`); `dialects` become `getNonportableDialects()`
-(`getDialects()` is a deprecated alias of the same list). An
-`OSSIE_SQL_2026` dialect entry in a *legacy* document moves into
-`getSql()`; `ANSI_SQL` and every other dialect stay opaque — they are
-never promoted to the portable form. Nothing is dropped silently:
+(`getDialects()` is a deprecated alias of the same list). In a
+`0.2.0.dev0` document (the only legacy version that defined one) the
+first `OSSIE_SQL_2026` dialect entry is *copied* into `getSql()`; the
+entry stays in the dialect list, so code that reads `getDialects()` sees
+what it saw before and a `0.2.0.dev0` write gives the list back
+unchanged. `ANSI_SQL` and every other dialect stay opaque — they are
+never promoted to the portable form. A `0.3.0.dev0` expression that has
+only `sql` has an empty `getDialects()`: callers that looked for an
+`ANSI_SQL` entry should read `getSql()` first. Nothing is dropped silently:
 everything the reader changed, every property the model has no place
 for, and every payload it could not map is listed in
 `doc.getReadWarnings()`.
@@ -188,7 +193,11 @@ blocks (upstream moved those to separate ontology and mapping documents,
 which this library does not write yet) instead of dropping them.
 Writing a legacy version reports, as warnings, constructs that legacy
 consumers may ignore (dataset metrics, cardinality, extended metadata,
-structured sources that can't become a dotted string).
+structured sources that can't become a dotted string). When a legacy
+target already has a different `ANSI_SQL` entry, the portable `sql` is
+written as an `OSSIE_SQL_2026` entry rather than dropped. A document
+whose `version` this library does not list (read with strict checking
+off) is written back in the shape it was read in.
 
 `OssieYamlReader.SUPPORTED_VERSIONS` names the versions the reader
 knows; `setStrictVersion(true)` rejects others.

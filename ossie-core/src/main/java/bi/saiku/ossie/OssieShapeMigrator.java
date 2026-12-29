@@ -43,7 +43,8 @@ final class OssieShapeMigrator {
     static final List<String> MODEL_KEYS = List.of(
             "name", "description", "ai_context", "datasets", "relationships", "metrics", NONPORTABLE_EXTENSIONS);
 
-    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final ObjectMapper JSON =
+            new ObjectMapper().enable(com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
     private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
 
     /**
@@ -55,9 +56,12 @@ final class OssieShapeMigrator {
 
     private final List<OssieWarning> warnings = new ArrayList<>();
     private final boolean legacyInput;
+    /** True when legacy {@code OSSIE_SQL_2026} dialect entries are the portable form (0.2.0.dev0 only). */
+    private final boolean promotesOssieSqlEntries;
 
-    private OssieShapeMigrator(boolean legacyInput) {
+    private OssieShapeMigrator(boolean legacyInput, boolean promotesOssieSqlEntries) {
         this.legacyInput = legacyInput;
+        this.promotesOssieSqlEntries = promotesOssieSqlEntries;
     }
 
     // ---------------------------------------------------------------- reading: any shape -> canonical
@@ -69,10 +73,20 @@ final class OssieShapeMigrator {
         }
         ObjectNode in = (ObjectNode) input;
         String version = in.hasNonNull("version") ? in.get("version").asText() : null;
-        OssieShapeMigrator m = new OssieShapeMigrator(OssieVersions.isLegacy(version));
+        boolean legacyShape = readsAsLegacy(version, in);
+        OssieShapeMigrator m = new OssieShapeMigrator(legacyShape, OssieVersions.V0_2_0_DEV0.equals(version));
         ObjectNode tree = m.readRoot(in, version);
         boolean flatRoot = !in.has(SEMANTIC_MODEL) && tree.path(SEMANTIC_MODEL).size() == 1;
         return new Result(tree, List.copyOf(m.warnings), flatRoot);
+    }
+
+    /**
+     * A listed version decides the shape; for a version this library does not know (read with
+     * strict checking off) the document's own shape decides, so it is written back the way it came.
+     */
+    static boolean readsAsLegacy(String version, ObjectNode in) {
+        if (version == null || OssieVersions.SUPPORTED.contains(version)) return OssieVersions.isLegacy(version);
+        return in.has(SEMANTIC_MODEL);
     }
 
     private ObjectNode readRoot(ObjectNode in, String version) {
@@ -167,6 +181,7 @@ final class OssieShapeMigrator {
         readExtensions(model, path);
         forEachObject(model, "datasets", path, (ds, dsPath) -> {
             readExtensions(ds, dsPath);
+            checkSourceKind(ds, dsPath);
             forEachObject(ds, "fields", dsPath, (f, fPath) -> {
                 readExtensions(f, fPath);
                 readExpression(f, fPath);
@@ -183,10 +198,23 @@ final class OssieShapeMigrator {
         });
     }
 
+    private void checkSourceKind(ObjectNode ds, String path) {
+        if (!(ds.get("source") instanceof ObjectNode source)) return;
+        String kind = source.path("kind").asText(null);
+        if (!bi.saiku.ossie.model.DatasetSource.KIND_TABLE.equals(kind)) {
+            warn(
+                    "UNSUPPORTED_SOURCE_KIND",
+                    path + "/source",
+                    "source kind '" + kind + "' is not supported; consumers must reject this dataset");
+        }
+    }
+
     private void readExtensions(ObjectNode owner, String path) {
         JsonNode legacy = owner.remove(CUSTOM_EXTENSIONS);
         JsonNode current = owner.get(NONPORTABLE_EXTENSIONS);
         if (legacy == null && current == null) return;
+        warnIfNotList(legacy, path + "/" + CUSTOM_EXTENSIONS);
+        warnIfNotList(current, path + "/" + NONPORTABLE_EXTENSIONS);
         ArrayNode merged = NODES.arrayNode();
         if (current != null && current.isArray()) merged.addAll((ArrayNode) current);
         if (legacy != null) {
@@ -207,6 +235,12 @@ final class OssieShapeMigrator {
         }
         for (int i = 0; i < merged.size(); i++) {
             if (!(merged.get(i) instanceof ObjectNode entry)) continue;
+            if (entry.remove(CustomExtension.LEGACY_DATA_STRING_PROPERTY) != null) {
+                warn(
+                        "RESERVED_PROPERTY_DROPPED",
+                        path + "/" + NONPORTABLE_EXTENSIONS + "/" + i,
+                        CustomExtension.LEGACY_DATA_STRING_PROPERTY + " is internal to this library; dropped");
+            }
             JsonNode data = entry.get("data");
             if (data != null && data.isTextual()) {
                 readStringData(entry, data.asText(), path + "/" + NONPORTABLE_EXTENSIONS + "/" + i);
@@ -232,10 +266,18 @@ final class OssieShapeMigrator {
                 "extension data is a string that is not a JSON object;" + " kept verbatim as text");
     }
 
+    private void warnIfNotList(JsonNode value, String path) {
+        if (value != null && !value.isNull() && !value.isArray()) {
+            warn("INVALID_CONTAINER", path, "expected a list, got " + value.getNodeType() + "; dropped");
+        }
+    }
+
     private void readExpression(ObjectNode owner, String path) {
         if (!(owner.get("expression") instanceof ObjectNode expr)) return;
         String exprPath = path + "/expression";
         JsonNode legacy = expr.remove(DIALECTS);
+        warnIfNotList(legacy, exprPath + "/" + DIALECTS);
+        warnIfNotList(expr.get(NONPORTABLE_DIALECTS), exprPath + "/" + NONPORTABLE_DIALECTS);
         boolean fromLegacyKey = legacy != null;
         if (legacy != null) {
             if (!legacyInput) {
@@ -256,33 +298,36 @@ final class OssieShapeMigrator {
             if (legacy.isArray()) merged.addAll((ArrayNode) legacy);
             expr.set(NONPORTABLE_DIALECTS, merged);
         }
-        if ((legacyInput || fromLegacyKey) && expr.get(NONPORTABLE_DIALECTS) instanceof ArrayNode dialects) {
+        boolean promotes = promotesOssieSqlEntries || (!legacyInput && fromLegacyKey);
+        if (promotes && expr.get(NONPORTABLE_DIALECTS) instanceof ArrayNode dialects) {
             promoteOssieSqlEntry(expr, dialects, exprPath);
+        }
+        if (expr.has(NONPORTABLE_DIALECTS) && !(expr.get(NONPORTABLE_DIALECTS) instanceof ArrayNode)) {
+            expr.remove(NONPORTABLE_DIALECTS);
         }
         if (expr.get(NONPORTABLE_DIALECTS) instanceof ArrayNode d && d.isEmpty()) expr.remove(NONPORTABLE_DIALECTS);
     }
 
     /**
-     * In legacy documents an {@code OSSIE_SQL_2026} dialect entry was the portable form. Move its
-     * text into {@code sql}, as upstream's migration guidance says (#868). When {@code sql} is
-     * already there it was authoritative (#617): a duplicate entry is dropped, a different one kept
-     * as an opaque entry.
+     * In a {@code 0.2.0.dev0} document an {@code OSSIE_SQL_2026} dialect entry was the portable
+     * form. Copy the first one into {@code sql}, as upstream's migration guidance says (#868). The
+     * entry itself stays where it was, so legacy readers of the dialect list see what they saw
+     * before and a {@code 0.2.0.dev0} write gives back the same list. When {@code sql} is already
+     * there it is authoritative (#617) and a different entry is reported.
      */
     private void promoteOssieSqlEntry(ObjectNode expr, ArrayNode dialects, String path) {
-        for (int i = dialects.size() - 1; i >= 0; i--) {
-            JsonNode entry = dialects.get(i);
+        for (JsonNode entry : dialects) {
             if (!DialectExpression.OSSIE_SQL_2026.equalsIgnoreCase(
                     entry.path("dialect").asText())) continue;
             String text = entry.path("expression").asText(null);
             String sql = expr.hasNonNull("sql") ? expr.get("sql").asText() : null;
             if (sql == null && text != null) {
                 expr.put("sql", text);
-                dialects.remove(i);
-                warn("OSSIE_SQL_ENTRY_PROMOTED", path, "legacy OSSIE_SQL_2026 dialect entry moved into sql");
-            } else if (text != null && text.equals(sql)) {
-                dialects.remove(i);
-                warn("OSSIE_SQL_ENTRY_DUPLICATE", path, "OSSIE_SQL_2026 dialect entry repeated sql; dropped");
-            } else {
+                warn(
+                        "OSSIE_SQL_ENTRY_PROMOTED",
+                        path,
+                        "legacy OSSIE_SQL_2026 dialect entry copied into sql; the entry is kept");
+            } else if (text != null && !text.equals(sql)) {
                 warn(
                         "OSSIE_SQL_ENTRY_CONFLICT",
                         path,
@@ -302,8 +347,12 @@ final class OssieShapeMigrator {
      * @throws OssieWriteException when the document cannot be represented in the target shape
      */
     static Result fromCanonical(ObjectNode canonical, String targetVersion) {
-        boolean legacyTarget = targetVersion == null || OssieVersions.isLegacy(targetVersion);
-        OssieShapeMigrator m = new OssieShapeMigrator(legacyTarget);
+        return fromCanonical(canonical, targetVersion, targetVersion == null || OssieVersions.isLegacy(targetVersion));
+    }
+
+    /** As {@link #fromCanonical(ObjectNode, String)} with the shape chosen by the caller. */
+    static Result fromCanonical(ObjectNode canonical, String targetVersion, boolean legacyTarget) {
+        OssieShapeMigrator m = new OssieShapeMigrator(legacyTarget, false);
         ObjectNode out =
                 legacyTarget ? m.writeLegacy(canonical, targetVersion) : m.writeCurrent(canonical, targetVersion);
         return new Result(out, List.copyOf(m.warnings), !legacyTarget);
@@ -477,35 +526,38 @@ final class OssieShapeMigrator {
     }
 
     private void writeLegacySql(ArrayNode dialects, String sql, String path, String targetVersion) {
+        if (hasEntry(dialects, DialectExpression.OSSIE_SQL_2026, sql)) return;
         if (OssieVersions.V0_2_0_DEV0.equals(targetVersion)) {
-            for (JsonNode d : dialects) {
-                if (DialectExpression.OSSIE_SQL_2026.equalsIgnoreCase(
-                                d.path("dialect").asText())
-                        && sql.equals(d.path("expression").asText())) {
-                    return;
-                }
-            }
             dialects.insert(0, dialectEntry(DialectExpression.OSSIE_SQL_2026, sql));
             return;
         }
+        String version = targetVersion == null ? "(none)" : targetVersion;
         for (JsonNode d : dialects) {
-            if (DialectExpression.ANSI_SQL.equalsIgnoreCase(d.path("dialect").asText())) {
-                if (!sql.equals(d.path("expression").asText())) {
-                    warn(
-                            "PORTABLE_SQL_DROPPED",
-                            path,
-                            "version " + targetVersion + " has no portable sql form and"
-                                    + " an ANSI_SQL entry already exists; the portable sql is not written");
-                }
-                return;
-            }
+            if (!DialectExpression.ANSI_SQL.equalsIgnoreCase(d.path("dialect").asText())) continue;
+            if (sql.equals(d.path("expression").asText())) return;
+            dialects.insert(0, dialectEntry(DialectExpression.OSSIE_SQL_2026, sql));
+            warn(
+                    "PORTABLE_SQL_AS_OSSIE_ENTRY",
+                    path,
+                    "version " + version + " has no portable sql form and a different ANSI_SQL entry"
+                            + " exists; the portable sql is written as an OSSIE_SQL_2026 dialect entry");
+            return;
         }
         dialects.insert(0, dialectEntry(DialectExpression.ANSI_SQL, sql));
         warn(
                 "PORTABLE_SQL_AS_ANSI",
                 path,
-                "version " + (targetVersion == null ? "(none)" : targetVersion)
-                        + " has no portable sql form; written as an ANSI_SQL dialect entry");
+                "version " + version + " has no portable sql form; written as an ANSI_SQL dialect entry");
+    }
+
+    private static boolean hasEntry(ArrayNode dialects, String dialect, String expression) {
+        for (JsonNode d : dialects) {
+            if (dialect.equalsIgnoreCase(d.path("dialect").asText())
+                    && expression.equals(d.path("expression").asText())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // ---------------------------------------------------------------- helpers

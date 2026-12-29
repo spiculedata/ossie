@@ -42,6 +42,7 @@ public final class OssieYamlWriter {
                 .enable(YAMLGenerator.Feature.MINIMIZE_QUOTES);
         this.yaml = new ObjectMapper(factory);
         this.yaml.enable(SerializationFeature.INDENT_OUTPUT);
+        this.yaml.enable(com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
     }
 
     /** The text written and what could not be represented in the target shape. */
@@ -75,6 +76,10 @@ public final class OssieYamlWriter {
 
     private OssieShapeMigrator.Result shape(OssieDocument doc, String targetVersion) {
         ObjectNode canonical = yaml.valueToTree(doc);
-        return OssieShapeMigrator.fromCanonical(canonical, targetVersion);
+        boolean listed = targetVersion == null || OssieVersions.SUPPORTED.contains(targetVersion);
+        boolean legacyShape = listed
+                ? targetVersion == null || OssieVersions.isLegacy(targetVersion)
+                : !Boolean.FALSE.equals(doc.getReadInLegacyShape());
+        return OssieShapeMigrator.fromCanonical(canonical, targetVersion, legacyShape);
     }
 }

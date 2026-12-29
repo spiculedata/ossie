@@ -12,6 +12,7 @@ import com.fasterxml.jackson.databind.JsonDeserializer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.deser.DeserializationProblemHandler;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import java.io.IOException;
 import java.io.InputStream;
@@ -57,6 +58,7 @@ public final class OssieYamlReader {
     public OssieYamlReader() {
         this.yaml = new ObjectMapper(new YAMLFactory());
         this.yaml.disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        this.yaml.enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
     }
 
     /**
@@ -108,6 +110,8 @@ public final class OssieYamlReader {
                     .readValue(parser);
         }
         doc.setReadWarnings(warnings);
+        String version = tree.hasNonNull("version") ? tree.get("version").asText() : null;
+        doc.setReadInLegacyShape(OssieShapeMigrator.readsAsLegacy(version, (ObjectNode) tree));
         return doc;
     }
 

@@ -50,11 +50,9 @@ public class AiContext {
         while (it.hasNext()) {
             Map.Entry<String, JsonNode> e = it.next();
             switch (e.getKey()) {
-                case "instructions" ->
-                    ctx.instructions =
-                            e.getValue().isNull() ? null : e.getValue().asText();
-                case "synonyms" -> ctx.synonyms = strings(e.getValue());
-                case "examples" -> ctx.examples = strings(e.getValue());
+                case "instructions" -> ctx.instructions = text(e.getValue(), "ai_context.instructions");
+                case "synonyms" -> ctx.synonyms = strings(e.getValue(), "ai_context.synonyms");
+                case "examples" -> ctx.examples = strings(e.getValue(), "ai_context.examples");
                 default -> ctx.additionalProperties.put(e.getKey(), e.getValue());
             }
         }
@@ -75,9 +73,22 @@ public class AiContext {
         return out;
     }
 
-    private static List<String> strings(JsonNode node) {
+    private static String text(JsonNode node, String what) {
+        if (node == null || node.isNull()) return null;
+        if (!node.isValueNode()) {
+            throw new IllegalArgumentException(what + " must be a string, got " + node.getNodeType());
+        }
+        return node.asText();
+    }
+
+    /** A list of strings; anything else fails the read rather than losing data. */
+    private static List<String> strings(JsonNode node, String what) {
         List<String> out = new ArrayList<>();
-        if (node != null && node.isArray()) node.forEach(n -> out.add(n.asText()));
+        if (node == null || node.isNull()) return out;
+        if (!node.isArray()) {
+            throw new IllegalArgumentException(what + " must be a list of strings, got " + node.getNodeType());
+        }
+        for (JsonNode n : node) out.add(text(n, what + "[]"));
         return out;
     }
 

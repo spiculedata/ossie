@@ -201,7 +201,7 @@ class LegacyShapeTest {
     }
 
     @Test
-    void ossieSqlDialectEntriesInLegacyDocumentsMoveIntoSql() throws Exception {
+    void ossieSqlDialectEntriesInLegacyDocumentsAreCopiedIntoSql() throws Exception {
         String yaml =
                 """
                 version: 0.2.0.dev0
@@ -229,8 +229,9 @@ class LegacyShapeTest {
         SemanticModel m = doc.getModel();
 
         assertEquals("SUM(t.x)", m.getMetrics().get(0).getExpression().getSql());
+        // The entry is copied, not moved: legacy readers of the dialect list still see it.
         assertEquals(
-                1,
+                2,
                 m.getMetrics().get(0).getExpression().getNonportableDialects().size());
         // sql was authoritative; the differing entry stays as an opaque dialect, with a warning.
         assertEquals("SUM(t.y)", m.getMetrics().get(1).getExpression().getSql());
