@@ -5,8 +5,11 @@
 package bi.saiku.ossie.sql.internal;
 
 import org.apache.calcite.rel.type.DelegatingTypeSystem;
+import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 
 /**
  * Calcite type system of an {@code OssieEngine} connection: Calcite's defaults, except that DECIMAL
@@ -39,12 +42,38 @@ public final class OssieTypeSystem extends DelegatingTypeSystem {
     /** Largest DECIMAL precision. */
     static final int MAX_DECIMAL_PRECISION = 38;
 
+    /** Fewest decimal places of the mean of an exact numeric ({@link #deriveAvgAggType}). */
+    static final int MIN_AVG_SCALE = 6;
+
     /** Whether a DECIMAL without a precision gets the widened maximum (as Calcite's default does). */
     private final boolean wideDefaultPrecision;
 
     private OssieTypeSystem(RelDataTypeSystem base, boolean wideDefaultPrecision) {
         super(base);
         this.wideDefaultPrecision = wideDefaultPrecision;
+    }
+
+    /**
+     * {@code AVG} of an exact numeric (integer or DECIMAL) argument is a DECIMAL with the widest
+     * precision and at least {@value #MIN_AVG_SCALE} decimal places, so the mean keeps its
+     * fractional part: {@code AVG} of the integers 1, 2 and 5 is {@code 2.666667}, not {@code 2}.
+     * Calcite's default is the argument type, which truncates the warehouse's mean. The rule is SQL
+     * Server's ({@code DECIMAL(38, max(s, 6))}); the SQL standard leaves the scale to the
+     * implementation. The added places never take integer digits from the argument: a mean of a
+     * {@code DECIMAL(p, s)} keeps at least {@code p - s} integer digits, because Calcite casts the
+     * sum to the mean's type before dividing ({@code DECIMAL(38, 0)} keeps scale 0, {@code
+     * DECIMAL(36, 0)} gets scale 2). Approximate (REAL, FLOAT, DOUBLE) and other arguments keep
+     * Calcite's default.
+     */
+    @Override
+    public RelDataType deriveAvgAggType(RelDataTypeFactory typeFactory, RelDataType argumentType) {
+        if (!SqlTypeUtil.isExactNumeric(argumentType)) return super.deriveAvgAggType(typeFactory, argumentType);
+        int maxPrecision = getMaxPrecision(SqlTypeName.DECIMAL);
+        int integerDigits = argumentType.getPrecision() - argumentType.getScale();
+        int addedScale = Math.min(MIN_AVG_SCALE, Math.max(0, maxPrecision - integerDigits));
+        int scale = Math.max(argumentType.getScale(), addedScale);
+        RelDataType mean = typeFactory.createSqlType(SqlTypeName.DECIMAL, maxPrecision, scale);
+        return typeFactory.createTypeWithNullability(mean, argumentType.isNullable());
     }
 
     /**

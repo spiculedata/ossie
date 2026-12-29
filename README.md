@@ -463,10 +463,29 @@ raw `executeSql` included:
   engines (Snowflake, Redshift, SQL Server, Oracle…) Calcite's auto-detected dialect rebuilt with a
   38-digit DECIMAL limit, keeping its syntax. True division of a BIGINT or wide DECIMAL, and the
   expanded `ROUND(a / b, 2)`, therefore push down no `DECIMAL(19, …)` cast that would overflow.
+- *`AVG` keeps its fraction* (`OssieTypeSystem`): the mean of an integer or DECIMAL argument is a
+  `DECIMAL(38, max(s, 6))`, so `AVG` of the integers 1, 2 and 5 is `2.666667`, not `2`. Calcite's
+  default types the mean as its argument and casts the warehouse's result back to it. The added
+  places never take integer digits from the argument: for a `DECIMAL(p, s)` that Calcite types
+  with `p` digits (for example through a `CAST`), `DECIMAL(38, 0)` keeps scale 0 and
+  `DECIMAL(36, 0)` gets 2, because Calcite casts the sum to the mean's type before dividing.
+  Warehouse columns wider than 19 digits currently reach Calcite as `DECIMAL(19, s)`, a
+  pre-existing limit of the JDBC schema's column metadata, so a mean of such a column has 32
+  integer digits (19 before this change).
+  `AVG` of a floating-point argument stays floating-point. `STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`
+  and `VAR_SAMP`, which Calcite computes from the same mean, keep their fractions too
+  (`STDDEV_POP` of 1, 2, 2, 2 is `0.433013`). DuckDB divides the DECIMAL sum by the count in
+  `DOUBLE`, so there a mean of large BIGINTs or wide DECIMALs is good to about 16 significant
+  digits. The same applies to variance and standard deviation, which Calcite computes as sums of
+  squares, so on DuckDB they lose precision when the values are large and close together
+  (`VAR_POP` of 3000000000 … 3000000003 gives `0`, not `1.25`). A Calcite connection you open yourself over
+  `OssieSchemaFactory` (your own `model.json`) gets this, and the 38-digit DECIMALs, only with the
+  connection property `typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE`.
 
 **Full OSSIE_SQL_2026 guarantees are for `0.3.0.dev0` documents.** Legacy documents (any version)
 keep the previous dialects and Calcite's default type system, so ANSI_SQL expressions and sorts
-push down exactly as before. In a `0.2.0.dev0` document a portable-only expression gets the text
+push down exactly as before; that includes `AVG` of an integer or DECIMAL column, which Calcite
+returns in the column's type (an integer mean is truncated). In a `0.2.0.dev0` document a portable-only expression gets the text
 rewrites under that legacy type system: its sorts use the warehouse's native NULL placement, and
 DECIMAL casts Calcite pushes down stay capped at 19 digits, so true division of values from about
 10^18, and the expanded `ROUND` of a quotient from about 10^10, can overflow (known gap). Move the
