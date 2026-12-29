@@ -14,10 +14,11 @@ import org.apache.calcite.sql.SqlNode;
 /**
  * {@code DATE_TRUNC(part, d)} (core-spec/expression_language.md, "Date Truncation") as Calcite's
  * {@code FLOOR(d TO unit)}, which every pushdown dialect unparses as the warehouse's own truncation:
- * {@code DATE_TRUNC} on Postgres and DuckDB, {@code DATE_FORMAT} on MySQL, and {@code DATE_TRUNC}
- * on H2 through {@link OssieSqlDialects#H2}. Weeks start on Monday: Postgres and DuckDB truncate to
- * the ISO week, MySQL's form uses the ISO year and week ({@code %x%v}), and H2 gets {@code
- * ISO_WEEK}.
+ * {@code DATE_TRUNC} on Postgres, {@code DATE_FORMAT} on MySQL, and through {@link
+ * DatetimeFloorUnparse} {@code time_bucket} on DuckDB ({@link OssieSqlDialects#DUCKDB}, keeping the
+ * operand's type) and {@code DATE_TRUNC} on H2 ({@link OssieSqlDialects#H2}). Weeks start on
+ * Monday: Postgres truncates to the ISO week, DuckDB's buckets start on a Monday, MySQL's form uses
+ * the ISO year and week ({@code %x%v}), and H2 gets {@code ISO_WEEK}.
  *
  * <ul>
  *   <li>MySQL has no quarter truncation, so a quarter is the year's start plus 0, 3, 6 or 9

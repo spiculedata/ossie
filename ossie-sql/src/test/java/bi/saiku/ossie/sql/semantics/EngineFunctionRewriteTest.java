@@ -108,7 +108,7 @@ class EngineFunctionRewriteTest {
     // ---- DATE_TRUNC(part, d) -------------------------------------------------------------------
 
     @Test
-    void dateTruncPushesDownAsDateTruncOnPostgresAndDuckDb() {
+    void dateTruncPushesDownAsDateTruncOnPostgresAndTimeBucketOnDuckDb() {
         assertEquals(
                 "SELECT DATE_TRUNC('MONTH', \"D1\") AS \"R\" FROM \"T\"",
                 pushed("DATE_TRUNC('month', D1)", POSTGRES, PG));
@@ -116,10 +116,10 @@ class EngineFunctionRewriteTest {
                 "SELECT DATE_TRUNC('WEEK', \"D1\") AS \"R\" FROM \"T\"",
                 pushed("DATE_TRUNC('week', D1)", POSTGRES, PG));
         assertEquals(
-                "SELECT DATE_TRUNC('QUARTER', \"D1\") AS \"R\" FROM \"T\"",
+                "SELECT TIME_BUCKET(INTERVAL '3 months', \"D1\") AS \"R\" FROM \"T\"",
                 pushed("DATE_TRUNC('QUARTER', D1)", DUCKDB, DUCK));
         assertEquals(
-                "SELECT DATE_TRUNC('HOUR', \"TS1\") AS \"R\" FROM \"T\"",
+                "SELECT TIME_BUCKET(INTERVAL '1 hour', \"TS1\") AS \"R\" FROM \"T\"",
                 pushed("DATE_TRUNC('hour', TS1)", DUCKDB, DUCK));
     }
 

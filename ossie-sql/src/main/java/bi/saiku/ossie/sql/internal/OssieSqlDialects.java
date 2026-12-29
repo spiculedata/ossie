@@ -55,10 +55,20 @@ public final class OssieSqlDialects {
     private static final RelDataTypeSystem POSTGRES_TYPES =
             OssieTypeSystem.wideDecimals(PostgresqlSqlDialect.POSTGRESQL_TYPE_SYSTEM);
 
-    /** DuckDB: Postgres syntax (no CHARACTER SET on casts), NULLs last in both directions. */
-    public static final SqlDialect DUCKDB = new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT
-            .withNullCollation(NullCollation.LAST)
-            .withDataTypeSystem(POSTGRES_TYPES));
+    /**
+     * DuckDB: Postgres syntax (no CHARACTER SET on casts), NULLs last in both directions; {@code
+     * FLOOR(d TO unit)} as {@code time_bucket}, which keeps the operand's type.
+     */
+    public static final SqlDialect DUCKDB =
+            new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT
+                    .withNullCollation(NullCollation.LAST)
+                    .withDataTypeSystem(POSTGRES_TYPES)) {
+                @Override
+                public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                    if (!DatetimeFloorUnparse.duckDb(writer, call))
+                        super.unparseCall(writer, call, leftPrec, rightPrec);
+                }
+            };
 
     /** H2 with its default DEFAULT_NULL_ORDERING=LOW; {@code FLOOR(d TO unit)} as H2's DATE_TRUNC. */
     public static final SqlDialect H2 =
@@ -67,7 +77,7 @@ public final class OssieSqlDialects {
                     .withDataTypeSystem(OssieTypeSystem.INSTANCE)) {
                 @Override
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-                    if (!H2DateTrunc.unparse(writer, call)) super.unparseCall(writer, call, leftPrec, rightPrec);
+                    if (!DatetimeFloorUnparse.h2(writer, call)) super.unparseCall(writer, call, leftPrec, rightPrec);
                 }
             };
 
