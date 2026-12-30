@@ -50,6 +50,13 @@ final class DecimalCastGuard {
             SqlTypeName.INTEGER, new long[] {Integer.MIN_VALUE, Integer.MAX_VALUE},
             SqlTypeName.BIGINT, new long[] {Long.MIN_VALUE, Long.MAX_VALUE});
 
+    /**
+     * The largest DECIMAL precision of the type system Calcite's JDBC schema types columns with: a
+     * wider column (DECIMAL(25, 2)) is typed DECIMAL(19, 2), so a DECIMAL that wide is not taken to
+     * fit anything.
+     */
+    private static final int JDBC_MAX_PRECISION = 19;
+
     private DecimalCastGuard() {}
 
     /** {@code call} guarded when it is a MySQL cast of a number to a type it may not fit. */
@@ -78,7 +85,7 @@ final class DecimalCastGuard {
                         REX.makeCall(SqlStdOperatorTable.IS_NULL, value),
                         REX.makeNullLiteral(target),
                         fits,
-                        REX.makeCall(target, GUARDED_CAST, List.of(value)),
+                        REX.makeCall(target, GUARDED_CAST, List.of(NumericTruncation.operand(value, target, engine))),
                         error));
     }
 
@@ -131,6 +138,7 @@ final class DecimalCastGuard {
         if (!SqlTypeUtil.isExactNumeric(source)) return false;
         Integer digits = INTEGER_DIGITS.get(source.getSqlTypeName());
         if (digits != null) return digits <= targetDigits;
+        if (source.getPrecision() == JDBC_MAX_PRECISION) return false;
         int sourceDigits = source.getPrecision() - Math.max(source.getScale(), 0);
         return integerTarget ? sourceDigits < targetDigits : sourceDigits <= targetDigits;
     }

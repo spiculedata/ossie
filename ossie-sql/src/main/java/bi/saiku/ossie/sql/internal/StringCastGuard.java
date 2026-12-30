@@ -146,7 +146,7 @@ final class StringCastGuard {
         RelDataType target = call.getType();
         Check check = check(target.getSqlTypeName(), engine);
         if (check == null) return rex;
-        RexNode cast = REX.makeCall(target, GUARDED_CAST, List.of(value));
+        RexNode cast = REX.makeCall(target, GUARDED_CAST, List.of(NumericTruncation.operand(value, target, engine)));
         RexNode isNull = REX.makeCall(SqlStdOperatorTable.IS_NULL, value);
         RexNode nullValue = REX.makeNullLiteral(target);
         RexNode error = error(MESSAGE, target, value, engine);

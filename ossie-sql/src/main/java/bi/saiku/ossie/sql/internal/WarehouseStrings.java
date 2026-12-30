@@ -19,6 +19,8 @@ import org.apache.calcite.sql.SqlWriter;
  *       MySQL ({@link SubstringUnparse}); Postgres follows the standard.
  *   <li>The trailing pad of CHAR(n) values inside expressions, on every warehouse, and DuckDB's
  *       {@code CAST(x AS CHAR(n))} ({@link CharPadding}).
+ *   <li>Casts that drop decimal places, which H2, Postgres, MySQL and DuckDB round where Calcite
+ *       truncates ({@link NumericTruncation}).
  *   <li>Trailing spaces in comparisons of strings on MySQL and MariaDB, whose PAD SPACE collations
  *       ignore them ({@link PadSpaceComparison}).
  *   <li>A cast of an invalid character string to a number or a date, which MySQL and DuckDB answer
@@ -47,7 +49,8 @@ final class WarehouseStrings {
     /** The dialect's {@code prepareUnparse} step for {@code engine}: {@code rex} as it is to be written. */
     static RexNode prepare(RexNode rex, TargetEngine engine) {
         if (engine == TargetEngine.OTHER) return rex;
-        RexNode prepared = StringCastGuard.prepare(CharPadding.prepare(CharComparison.prepare(rex)), engine);
+        RexNode guarded = StringCastGuard.prepare(CharPadding.prepare(CharComparison.prepare(rex)), engine);
+        RexNode prepared = NumericTruncation.prepare(guarded, engine);
         return engine == TargetEngine.MYSQL ? PadSpaceComparison.prepare(prepared) : prepared;
     }
 }
