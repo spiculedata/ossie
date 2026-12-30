@@ -725,6 +725,15 @@ DATE into a TIMESTAMP, so the DuckDB pushdown picks its form by the operand's ty
 Adding the zero interval `d - d` turns a DATE result back into a TIMESTAMP and leaves a TIMESTAMPTZ
 (and NULL) as it is. `time_bucket` would truncate a TIMESTAMPTZ in UTC, not the session zone.
 
+A DuckDB `TIMESTAMPTZ` value comes back as an `OffsetDateTime` for the instant DuckDB stores, on
+every path (shelf queries, `executeSql`, `openConnection` and `OssieSchemaFactory` connections over
+`jdbc:duckdb:`). DuckDB's JDBC driver in versions after 1.1.3 (seen with 2.0.1) converts the value to the
+JVM's default time zone and takes the offset at the wrong instant, so near a daylight-saving
+transition it returns another instant (Europe/London: `2024-10-27 00:30Z` read as `01:30Z`). Ossie
+computes the value from the stored microseconds instead and keeps the offset the driver gives
+(UTC from older drivers; the JVM zone's offset at that instant from newer ones). Over the Quack
+driver (`jdbc:quack:`) values are read as that driver returns them.
+
 Which expressions are portable, and how far the semantics reach, depends on the document
 `version` (this builds on the name resolution in "How field and metric names are resolved"):
 
