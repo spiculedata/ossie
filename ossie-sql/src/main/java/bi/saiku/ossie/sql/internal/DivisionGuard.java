@@ -98,6 +98,8 @@ final class DivisionGuard {
     private static final Set<SqlTypeName> SIGNED_INTEGERS =
             Set.of(SqlTypeName.TINYINT, SqlTypeName.SMALLINT, SqlTypeName.INTEGER, SqlTypeName.BIGINT);
 
+    private static final GuardedQuotient DUCKDB_GUARDED_QUOTIENT = new GuardedQuotient(DUCKDB_ERROR);
+
     private DivisionGuard() {}
 
     /**
@@ -132,6 +134,23 @@ final class DivisionGuard {
         String operator = modulo ? MOD : integer ? integerOperator : "/";
         String error = mysql ? mysqlError(mysqlErrorType(call.getType())) : DUCKDB_ERROR;
         return new DivisionCall(call.getType(), new GuardedDivision(operator, error), operands);
+    }
+
+    /**
+     * For DuckDB: {@code quotient}, a form of {@code divide} that is NULL exactly when the dividend
+     * or the divisor is NULL or the divisor is zero (NumericUnparse's exact DECIMAL quotient), guarded
+     * as {@link #prepare} guards a division: {@code COALESCE(quotient, CASE WHEN x IS NOT NULL AND
+     * ... THEN <error> END)}. A non-zero literal divisor needs no guard.
+     */
+    static RexNode guardQuotient(RexCall divide, RexNode quotient) {
+        RexNode divisor = divide.getOperands().get(1);
+        if (isNonZeroLiteral(divisor)) return quotient;
+        Set<RexNode> leaves = new LinkedHashSet<>();
+        addNullableLeaves(divide.getOperands().get(0), leaves);
+        addNullableLeaves(divisor, leaves);
+        List<RexNode> operands = new ArrayList<>(List.of(quotient));
+        operands.addAll(leaves);
+        return new DivisionCall(divide.getType(), DUCKDB_GUARDED_QUOTIENT, operands);
     }
 
     private static final RelDataTypeFactory TYPES = new SqlTypeFactoryImpl(OssieTypeSystem.INSTANCE);
@@ -365,6 +384,37 @@ final class DivisionGuard {
             } else {
                 writer.endList(outer);
             }
+        }
+    }
+
+    /** Operands: a quotient that is NULL for a zero divisor, then the leaves to test as above. */
+    private static final class GuardedQuotient extends SqlSpecialOperator {
+        private final String error;
+
+        GuardedQuotient(String error) {
+            super("GUARDED_QUOTIENT", SqlKind.OTHER, 100);
+            this.error = error;
+        }
+
+        @Override
+        public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+            SqlWriter.Frame coalesce = writer.startFunCall("COALESCE");
+            call.operand(0).unparse(writer, 0, 0);
+            writer.sep(",", true);
+            if (call.operandCount() == 1) {
+                writer.literal(error);
+            } else {
+                writer.keyword("CASE WHEN");
+                for (int k = 1; k < call.operandCount(); k++) {
+                    if (k > 1) writer.keyword("AND");
+                    parenthesized(writer, call.operand(k));
+                    writer.keyword("IS NOT NULL");
+                }
+                writer.keyword("THEN");
+                writer.literal(error);
+                writer.keyword("END");
+            }
+            writer.endFunCall(coalesce);
         }
     }
 

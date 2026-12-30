@@ -4,6 +4,8 @@
  */
 package bi.saiku.ossie.sql.internal;
 
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Set;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
@@ -130,8 +132,13 @@ final class ExactDecimalResidue {
         });
     }
 
+    /** The casts of the windowed variances seen so far, by identity; calls are visited from the top. */
+    private final Set<RexNode> varianceCasts = Collections.newSetFromMap(new IdentityHashMap<>());
+
     private void checkCall(RelNode node, RexCall call) {
+        varianceCasts.addAll(WindowVarianceCasts.of(call));
         if (ExactDecimalForms.narrows(node.getCluster().getRexBuilder(), call)
+                && !varianceCasts.contains(call)
                 && !guarded.contains(call)
                 && !GuardReads.reads(node, ExactDecimalForms.operand(call))) {
             throw notExact(call);

@@ -74,6 +74,9 @@ import org.slf4j.LoggerFactory;
  * Calcite computes; MySQL's own {@code EXTRACT(WEEK)} starts weeks on Sunday and counts from 0
  * ({@link DatePartUnparse}).
  *
+ * <p>DECIMAL quotients keep their scale and {@code ROUND} of a DOUBLE breaks ties half away from
+ * zero ({@link NumericUnparse}).
+ *
  * <p>{@code ^}, integer division and division by zero are written as {@link ArithmeticUnparse}
  * describes: XOR as a signed {@code ^}, integer division as {@code DIV}, and a divisor that may be
  * zero guarded so that the query fails instead of returning NULL.
@@ -164,11 +167,11 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
      */
     @Override
     public RexNode prepareUnparse(RexNode rex) {
+        RexNode numeric = NumericUnparse.mysqlPrepare(super.prepareUnparse(rex));
         return withoutBooleanCasts(ArithmeticUnparse.prepare(
                 MysqlIntegerCasts.prepare(WarehouseStrings.prepare(
                         WeekStart.prepare(
-                                TargetEngine.MYSQL,
-                                MillisecondTruncation.prepare(TargetEngine.MYSQL, super.prepareUnparse(rex))),
+                                TargetEngine.MYSQL, MillisecondTruncation.prepare(TargetEngine.MYSQL, numeric)),
                         TargetEngine.MYSQL)),
                 ArithmeticUnparse.Style.MYSQL));
     }

@@ -9,6 +9,7 @@ import bi.saiku.ossie.sql.internal.ArithmeticUnparse.Style;
 import java.sql.DatabaseMetaData;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.UnaryOperator;
 import org.apache.calcite.config.NullCollation;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
@@ -70,7 +71,8 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * PortableExpressions#usesOssieSemantics}), where every expression is OSSIE_SQL_2026. A legacy
  * document of any version keeps the dialects it had before (Calcite's Postgres dialect for DuckDB,
  * Calcite's auto-detection otherwise) and its SQL pushes down unchanged, MySQL's string literals,
- * {@code LIKE} and the string operations of {@link WarehouseStrings} apart, except that their
+ * {@code LIKE}, the string operations of {@link WarehouseStrings} and the numeric forms of {@link
+ * NumericUnparse} apart, except that their
  * DECIMAL casts allow 38 digits, as the {@link OssieTypeSystem} every connection uses derives them
  * (an AVG is cast to a 38-digit DECIMAL), so a warehouse DECIMAL column wider than 19 digits is
  * never cast narrower than its type ({@link WarehouseDecimals}).
@@ -119,11 +121,12 @@ public final class OssieSqlDialects {
                     .withDataTypeSystem(POSTGRES_TYPES)) {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
-                    RexNode prepared = DatetimeFloorUnparse.duckDbWeekPrepare(WeekStart.prepare(
-                            TargetEngine.DUCKDB,
-                            MillisecondTruncation.prepare(TargetEngine.DUCKDB, super.prepareUnparse(rex))));
-                    return ArithmeticUnparse.prepare(
-                            WarehouseStrings.prepare(prepared, TargetEngine.DUCKDB), Style.DUCKDB);
+                    return duckDbNumeric(super.prepareUnparse(rex), other -> {
+                        RexNode prepared = DatetimeFloorUnparse.duckDbWeekPrepare(WeekStart.prepare(
+                                TargetEngine.DUCKDB, MillisecondTruncation.prepare(TargetEngine.DUCKDB, other)));
+                        return ArithmeticUnparse.prepare(
+                                WarehouseStrings.prepare(prepared, TargetEngine.DUCKDB), Style.DUCKDB);
+                    });
                 }
 
                 @Override
@@ -154,11 +157,12 @@ public final class OssieSqlDialects {
                     .withDataTypeSystem(POSTGRES_TYPES)) {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
-                    RexNode prepared = DatetimeFloorUnparse.duckDbPrepare(WeekStart.prepare(
-                            TargetEngine.DUCKDB,
-                            MillisecondTruncation.prepare(TargetEngine.DUCKDB, super.prepareUnparse(rex))));
-                    return ArithmeticUnparse.prepare(
-                            WarehouseStrings.prepare(prepared, TargetEngine.DUCKDB), Style.DUCKDB);
+                    return duckDbNumeric(super.prepareUnparse(rex), other -> {
+                        RexNode prepared = DatetimeFloorUnparse.duckDbPrepare(WeekStart.prepare(
+                                TargetEngine.DUCKDB, MillisecondTruncation.prepare(TargetEngine.DUCKDB, other)));
+                        return ArithmeticUnparse.prepare(
+                                WarehouseStrings.prepare(prepared, TargetEngine.DUCKDB), Style.DUCKDB);
+                    });
                 }
 
                 @Override
@@ -190,7 +194,9 @@ public final class OssieSqlDialects {
 
     /**
      * H2 with its default DEFAULT_NULL_ORDERING=LOW; {@code FLOOR(d TO unit)} as H2's DATE_TRUNC; a
-     * bind parameter in a select list cast to VARCHAR ({@link #castSelectedParameter}).
+     * bind parameter in a select list cast to VARCHAR ({@link #castSelectedParameter}); window
+     * functions run on H2 (Calcite's stock H2 dialect evaluates them itself, and its casts of the
+     * DECIMAL rows H2 returns drop places: a windowed {@code SUM(d / 3)} of 0.02 was 0.0066666666666).
      */
     public static final SqlDialect H2 =
             new H2SqlDialect(H2SqlDialect.DEFAULT_CONTEXT
@@ -202,7 +208,9 @@ public final class OssieSqlDialects {
                             WarehouseStrings.prepare(
                                     WeekStart.prepare(
                                             TargetEngine.H2,
-                                            MillisecondTruncation.prepare(TargetEngine.H2, super.prepareUnparse(rex))),
+                                            MillisecondTruncation.prepare(
+                                                    TargetEngine.H2,
+                                                    NumericUnparse.h2Prepare(super.prepareUnparse(rex)))),
                                     TargetEngine.H2),
                             Style.H2);
                 }
@@ -210,6 +218,11 @@ public final class OssieSqlDialects {
                 @Override
                 public boolean supportsImplicitTypeCoercion(RexCall call) {
                     return !keepsCast(call) && WarehouseStrings.allowsImplicitCoercion(call);
+                }
+
+                @Override
+                public boolean supportsWindowFunctions() {
+                    return true;
                 }
 
                 @Override
@@ -234,6 +247,18 @@ public final class OssieSqlDialects {
      */
     static boolean keepsCast(RexCall call) {
         return SqlTypeUtil.isDatetime(call.getType());
+    }
+
+    /**
+     * {@code rest} with DuckDB's numeric forms ({@link NumericUnparse}) before it. A DECIMAL quotient is
+     * computed exactly, NULL for a zero divisor, and is guarded against division by zero ({@link
+     * DivisionGuard#guardQuotient}); a call that has no numeric form goes on to {@code rest}.
+     */
+    private static RexNode duckDbNumeric(RexNode original, UnaryOperator<RexNode> rest) {
+        RexNode rex = DuckDbWorkingScale.widen(WindowAverage.unrounded(original));
+        RexNode numeric = NumericUnparse.duckDbPrepare(rex);
+        if (numeric == rex) return rest.apply(rex);
+        return rex.getKind() == SqlKind.DIVIDE ? DivisionGuard.guardQuotient((RexCall) rex, numeric) : numeric;
     }
 
     /**
@@ -304,8 +329,9 @@ public final class OssieSqlDialects {
     }
 
     /**
-     * What Calcite's auto-detection builds for Postgres, with 38-digit DECIMAL casts and {@code LIKE}
-     * written without a default escape ({@link LikeEscapeUnparse}).
+     * What Calcite's auto-detection builds for Postgres, with 38-digit DECIMAL casts, {@code LIKE}
+     * written without a default escape ({@link LikeEscapeUnparse}) and the numeric forms of {@link
+     * NumericUnparse}.
      */
     public static SqlDialect postgres(DatabaseMetaData metaData) {
         return postgresNoLikeEscape(SqlDialects.createContext(metaData).withDataTypeSystem(POSTGRES_TYPES));
@@ -330,7 +356,8 @@ public final class OssieSqlDialects {
             public RexNode prepareUnparse(RexNode rex) {
                 return ArithmeticUnparse.prepare(
                         WarehouseStrings.prepare(
-                                MillisecondTruncation.prepare(TargetEngine.H2, super.prepareUnparse(rex)),
+                                MillisecondTruncation.prepare(
+                                        TargetEngine.H2, NumericUnparse.h2Prepare(super.prepareUnparse(rex))),
                                 TargetEngine.H2),
                         Style.H2);
             }
@@ -338,6 +365,11 @@ public final class OssieSqlDialects {
             @Override
             public boolean supportsImplicitTypeCoercion(RexCall call) {
                 return !keepsCast(call) && WarehouseStrings.allowsImplicitCoercion(call);
+            }
+
+            @Override
+            public boolean supportsWindowFunctions() {
+                return true;
             }
 
             @Override
@@ -358,7 +390,9 @@ public final class OssieSqlDialects {
                 return WarehouseStrings.prepare(
                         WeekStart.prepare(
                                 TargetEngine.POSTGRES,
-                                MillisecondTruncation.prepare(TargetEngine.POSTGRES, super.prepareUnparse(rex))),
+                                MillisecondTruncation.prepare(
+                                        TargetEngine.POSTGRES,
+                                        NumericUnparse.postgresPrepare(super.prepareUnparse(rex)))),
                         TargetEngine.POSTGRES);
             }
 

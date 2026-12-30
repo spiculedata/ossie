@@ -18,6 +18,7 @@ import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import bi.saiku.ossie.sql.internal.OssieMysqlSqlDialect;
 import bi.saiku.ossie.sql.internal.OssieSqlDialects;
 import java.sql.DatabaseMetaData;
+import java.util.List;
 import org.apache.calcite.config.NullCollation;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialectFactoryImpl;
@@ -45,37 +46,79 @@ class OssieSql2026PushdownTest {
     // ---- ROUND: half away from zero -----------------------------------------------------------
 
     @Test
-    void roundIsExpandedOnPostgresBecauseDoubleRoundIsHalfEvenAndHasNoScaleForm() {
-        String sql = pushed("ROUND(X, 2)", POSTGRES, PG);
-        assertFalse(sql.contains("ROUND("), sql);
-        assertTrue(sql.contains("SIGN(\"X\")"), sql);
-        assertTrue(sql.contains("FLOOR(ABS(\"X\") * 100)"), sql);
-        assertTrue(sql.contains(">= 0.5") || sql.contains(">= 5E-1"), sql);
+    void roundIsKeptForKnownEnginesWhoseDialectsRoundHalfAwayFromZero() {
+        for (TargetEngine engine : List.of(POSTGRES, MYSQL, DUCKDB, H2)) {
+            String rewritten = OssieSql2026Rewriter.rewrite("ROUND(X, 2)", engine);
+            assertTrue(rewritten.startsWith("ROUND(") && !rewritten.contains("SIGN("), engine + ": " + rewritten);
+        }
     }
 
     @Test
-    void roundIsExpandedOnMysqlBecauseApproximateRoundFollowsTheCLibrary() {
-        String sql = pushed("ROUND(DX, 1)", MYSQL, MY);
-        assertFalse(sql.contains("ROUND("), sql);
-        assertTrue(sql.contains("SIGN(`DX`)"), sql);
-    }
-
-    @Test
-    void roundWithoutScaleUsesFactorOne() {
-        String sql = pushed("ROUND(X)", POSTGRES, PG);
-        assertFalse(sql.contains("ROUND("), sql);
-        assertTrue(sql.contains("FLOOR(ABS(\"X\")"), sql);
+    void roundIsExpandedOnOtherEngines() {
+        String rewritten = OssieSql2026Rewriter.rewrite("ROUND(X, 2)", TargetEngine.OTHER);
+        assertFalse(rewritten.contains("ROUND("), rewritten);
+        assertTrue(rewritten.contains("SIGN(\"X\")"), rewritten);
+        String unscaled = OssieSql2026Rewriter.rewrite("ROUND(X)", TargetEngine.OTHER);
+        assertTrue(unscaled.contains("FLOOR(ABS(\"X\") * 1)"), unscaled);
     }
 
     @Test
     void negativeScaleUsesAnExactFractionalFactor() {
-        String rewritten = OssieSql2026Rewriter.rewrite("ROUND(X, -2)", POSTGRES);
+        String rewritten = OssieSql2026Rewriter.rewrite("ROUND(X, -2)", TargetEngine.OTHER);
         assertTrue(rewritten.contains("0.01"), rewritten);
     }
 
+    /** Postgres rounds the DOUBLE's shortest decimal text as a numeric, written once (NumericUnparse). */
     @Test
-    void roundIsNativeOnDuckDbAndH2WhichAlreadyRoundHalfAwayFromZero() {
-        assertEquals("SELECT ROUND(\"X\", 2) AS \"R\" FROM \"T\"", pushed("ROUND(X, 2)", DUCKDB, DUCK));
+    void postgresRoundsADoubleAsNumeric() {
+        SqlDialect pg = OssieSqlDialects.postgres(PostgresMetaData.create());
+        assertEquals(
+                "SELECT CAST(ROUND(CAST(CAST(\"X\" AS TEXT) AS NUMERIC), 2) AS DOUBLE PRECISION) AS \"R\" FROM \"T\"",
+                pushed("ROUND(X, 2)", POSTGRES, pg));
+        assertEquals(
+                "SELECT CAST(ROUND(CAST(CAST(\"X\" AS TEXT) AS NUMERIC)) AS DOUBLE PRECISION) AS \"R\" FROM \"T\"",
+                pushed("ROUND(X)", POSTGRES, pg));
+        // a DECIMAL already rounds half away from zero
+        assertEquals("SELECT ROUND(\"DX\", 1) AS \"R\" FROM \"T\"", pushed("ROUND(DX, 1)", POSTGRES, pg));
+    }
+
+    /**
+     * MySQL rounds a DOUBLE column as DECIMAL(65, 30), testing the ranges that cast cannot hold; a
+     * compound operand is written once, failing where it cannot be exact (MySqlRound).
+     */
+    @Test
+    void mysqlRoundsADoubleAsDecimal() {
+        SqlDialect my = OssieSqlDialects.forJdbcUrl("jdbc:mysql://h/db", "0.3.0.dev0")
+                .create(PostgresMetaData.forProduct("MySQL"));
+        assertEquals(
+                "SELECT CASE WHEN ABS(\"X\") >= 1E14 THEN \"X\" ELSE ROUND(CAST(\"X\" AS DECIMAL(65, 30)), 2) END AS \"R\""
+                        + " FROM \"T\"",
+                pushed("ROUND(X, 2)", MYSQL, my));
+        String compound = pushed("ROUND(X * 2, 2)", MYSQL, my);
+        assertTrue(compound.contains(" AS DECIMAL(65, 30)), 2) * POWER(2, 908) / POWER(2, 908) AS "), compound);
+        // no exact form past 12 places for a compound operand: an expression that fails, with that message
+        String tooMany = pushed("ROUND(X * 2, 13)", MYSQL, my);
+        assertTrue(
+                tooMany.contains("IF(~0 + CHAR_LENGTH(CONCAT('ROUND of a DOUBLE to more than 12 decimal places"),
+                tooMany);
+    }
+
+    /**
+     * DuckDB rounds a DOUBLE with its own ROUND where that is exact, and otherwise as a DECIMAL
+     * that holds it exactly; a compound operand is named in a lambda, so it is written once.
+     */
+    @Test
+    void duckDbRoundsADoubleAsDecimal() {
+        String sql = pushed("ROUND(X, 2)", DUCKDB, DUCK);
+        assertTrue(sql.startsWith("SELECT CASE WHEN \"X\" IS NULL THEN \"X\" WHEN ABS(\"X\") * 1E2 < 1E15"), sql);
+        assertTrue(sql.contains("THEN ROUND(\"X\", 2) + 0E0 "), sql);
+        assertTrue(
+                sql.contains(
+                        "CAST(CAST(ROUND(CAST(CAST(\"X\" AS VARCHAR) AS DECIMAL(38, 20)), 2) AS VARCHAR) AS DOUBLE)"),
+                sql);
+        String compound = pushed("ROUND(X * 2, 2)", DUCKDB, DUCK);
+        assertTrue(compound.startsWith("SELECT list_transform([\"X\" * 2"), compound);
+        assertEquals(compound.indexOf("\"X\""), compound.lastIndexOf("\"X\""), compound);
         assertTrue(OssieSql2026Rewriter.rewrite("ROUND(X, 2)", H2).startsWith("ROUND("));
     }
 
@@ -86,22 +129,24 @@ class OssieSql2026PushdownTest {
         assertEquals("SELECT CAST(\"A\" AS DECIMAL(12, 1)) / \"B\" AS \"R\" FROM \"T\"", pushed("A / B", POSTGRES, PG));
         // MySQL: a scale-6 dividend, for its div_precision_increment (EngineFunctionRewriteTest).
         assertEquals("SELECT CAST(`A` AS DECIMAL(17, 6)) / `B` AS `R` FROM `T`", pushed("A / B", MYSQL, MY));
-        // DuckDB divides by zero without an error, so the divisor is guarded (ArithmeticUnparse)
-        assertEquals(
-                "SELECT COALESCE((CAST(\"A\" AS DECIMAL(12, 1))) / NULLIF((\"B\"), 0), CASE WHEN (\"A\") IS NOT NULL"
-                        + " AND (\"B\") IS NOT NULL THEN error('Division by zero') END) AS \"R\" FROM \"T\"",
-                pushed("A / B", DUCKDB, DUCK));
+        // DuckDB: an exact HUGEINT quotient, as it divides DECIMALs in DOUBLE (NumericUnparse)
+        EngineFunctionRewriteTest.assertExactDuckDbQuotient(
+                pushed("A / B", DUCKDB, DUCK), "CAST(\"A\" AS DECIMAL(12, 1))");
     }
 
     @Test
     void bigintDividendWidensWithoutOverflowUnderTheEngineTypeSystem() {
         String expected = "SELECT CAST(\"BI\" AS DECIMAL(21, 1)) / \"B\" AS \"R\" FROM \"T\"";
+        EngineFunctionRewriteTest.assertExactDuckDbQuotient(
+                pushed("BI / B", DUCKDB, DUCK), "CAST(\"BI\" AS DECIMAL(21, 1))");
+        // Postgres: the dividend gets the quotient's scale, so the quotient keeps it (NumericUnparse)
         assertEquals(
-                "SELECT COALESCE((CAST(\"BI\" AS DECIMAL(21, 1))) / NULLIF((\"B\"), 0), CASE WHEN (\"BI\") IS NOT NULL"
-                        + " AND (\"B\") IS NOT NULL THEN error('Division by zero') END) AS \"R\" FROM \"T\"",
-                pushed("BI / B", DUCKDB, DUCK));
-        assertEquals(expected, pushed("BI / B", POSTGRES, OssieSqlDialects.postgres(PostgresMetaData.create())));
-        assertEquals(expected, pushed("BI / B", H2, OssieSqlDialects.H2));
+                "SELECT CAST(\"BI\" AS DECIMAL(21, 1)) * 1.000000000000 / \"B\" AS \"R\" FROM \"T\"",
+                pushed("BI / B", POSTGRES, OssieSqlDialects.postgres(PostgresMetaData.create())));
+        // H2: as Postgres, as H2 gives a quotient only a few more places than its dividend
+        assertEquals(
+                "SELECT CAST(\"BI\" AS DECIMAL(21, 1)) * 1.000000000000 / \"B\" AS \"R\" FROM \"T\"",
+                pushed("BI / B", H2, OssieSqlDialects.H2));
     }
 
     @Test

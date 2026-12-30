@@ -29,11 +29,11 @@ import org.apache.calcite.sql.SqlNode;
  *       {@code 1.000000}, so quotients keep at least ten places. An {@code OssieEngine} connection allows
  *       38-digit DECIMALs ({@code OssieTypeSystem}) so the widened dividend of a BIGINT or wide
  *       DECIMAL does not overflow.
- *   <li>{@code ROUND(x[, d])} breaks ties half away from zero. On Postgres (whose
- *       {@code round(double precision)} breaks ties to even and has no scale form), MySQL (whose
- *       approximate-value {@code ROUND} follows the C library) and unknown engines it becomes the
+ *   <li>{@code ROUND(x[, d])} breaks ties half away from zero. On unknown engines it becomes the
  *       spec's equivalent {@code SIGN(x) * (FLOOR(y) + CASE WHEN y - FLOOR(y) >= 0.5 THEN 1 ELSE 0
- *       END) / f}. DuckDB and H2 already round half away from zero and keep {@code ROUND}.
+ *       END) / f}. The pushdown dialects of Postgres, MySQL and DuckDB write a {@code ROUND} of a
+ *       DOUBLE that way themselves, with its argument written once ({@code NumericUnparse}), and H2
+ *       already rounds half away from zero, so on those engines {@code ROUND} is kept.
  *   <li>{@code GREATEST}/{@code LEAST} return NULL if any argument is NULL (SQL:2023 T054), as a
  *       {@code CASE} on every engine.
  *   <li>{@code DAYOFWEEK(d)}, {@code EXTRACT(DAYOFWEEK FROM d)} and {@code DATE_PART('dayofweek', d)} are the ISO day
