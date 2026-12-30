@@ -20,6 +20,7 @@ import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialectFactoryImpl;
 import org.apache.calcite.sql.dialect.H2SqlDialect;
 import org.apache.calcite.sql.dialect.SnowflakeSqlDialect;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -122,7 +123,8 @@ class DocumentVersionScopeTest {
                     OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", legacy).create(h2);
             assertTrue(dialect instanceof H2SqlDialect, legacy);
             assertEquals(stock.getNullCollation(), dialect.getNullCollation(), legacy);
-            assertSame(stock.getTypeSystem(), dialect.getTypeSystem(), legacy);
+            // DECIMAL casts allow 38 digits, as the legacy connection's type system does
+            assertEquals(38, dialect.getTypeSystem().getMaxPrecision(SqlTypeName.DECIMAL), legacy);
         }
     }
 

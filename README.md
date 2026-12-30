@@ -712,11 +712,11 @@ raw `executeSql` included:
 keep the previous pushdown dialects, so ANSI_SQL expressions and sorts push down as before, but
 since 0.2.0 they share the Ossie type system: `AVG` of an integer or DECIMAL column keeps its
 fraction (`AVG` of 5 and 6 is `5.5`; before 0.2.0 it was `5` on Postgres and H2 and `6` on MySQL
-and DuckDB). In a `0.2.0.dev0` document a portable-only expression gets the text
-rewrites with the previous dialects: its sorts use the warehouse's native NULL placement, and
-DECIMAL casts Calcite pushes down stay capped at 19 digits, so true division of values from about
-10^18, and the expanded `ROUND` of a quotient from about 10^10, can overflow (known gap). Move the
-document to `0.3.0.dev0` for the full semantics.
+and DuckDB). The previous dialects push down DECIMAL casts of up to 38 digits, as that type system
+derives them, so the mean of a column whose sum passes 10^13 (epoch milliseconds, say) is not
+cast into a 19-digit DECIMAL that overflows. In a `0.2.0.dev0` document a portable-only expression
+gets the text rewrites with the previous dialects: its sorts use the warehouse's native NULL
+placement. Move the document to `0.3.0.dev0` for the full semantics.
 
 **Known gaps.**
 
