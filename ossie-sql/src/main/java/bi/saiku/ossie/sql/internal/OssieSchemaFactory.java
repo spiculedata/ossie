@@ -52,7 +52,10 @@ import org.apache.calcite.sql.SqlDialectFactory;
  *   <li>{@code modelName} (optional) — which {@code semantic_model[]} entry to expose when the
  *       document carries multiple; defaults to the first one.
  *   <li>{@code jdbcUrl} / {@code jdbcUser} / {@code jdbcPassword} (optional but strongly
- *       encouraged) — where the actual data lives. Without them, the Ossie datasets surface as
+ *       encouraged) — where the actual data lives. There is no operand for warehouse driver
+ *       properties (the counterpart of {@link bi.saiku.ossie.sql.OssieEngine.Builder#jdbcProperties}):
+ *       put driver settings, such as a default schema or SSL options, in {@code jdbcUrl}.
+ *       Without them, the Ossie datasets surface as
  *       queryable virtual tables with no rows — useful only for schema-introspection tests.
  * </ul>
  *
