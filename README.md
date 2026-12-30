@@ -617,6 +617,15 @@ of every version:
   joins a `VARCHAR(5)` key holding the same text, and `UPPER(c) = 'AB'`
   is true. Trailing spaces in a `VARCHAR` value do count: `c = v` is false
   when `v` holds `'ab '`, as on Postgres, MySQL and DuckDB.
+- Trailing spaces in a `VARCHAR` value also count on MySQL and MariaDB
+  where the column's collation pads with spaces (every MariaDB default,
+  MySQL's `utf8mb4_bin`): comparisons of two strings (`=`, `<>`, `<`,
+  `IN`, `BETWEEN`, `IS DISTINCT FROM`) are written with their
+  `CHAR_LENGTH` as a tie-break, so `v = 'abc'` no longer matches
+  `'abc  '` there, and `v < 'abc '` holds for `'abc'`. `GROUP BY`,
+  `DISTINCT` and `UNION` evaluated by the warehouse still use the
+  collation's equality and put `'abc'` and `'abc  '` in one group, as
+  they put `'abc'` and `'ABC'` in one under a case-insensitive collation.
 
 MySQL strips the pad when it reads a `CHAR` column and DuckDB has no `CHAR`
 type, so there `c || '|'` is `'ab|'`. Value changes for existing 0.1 / 0.2

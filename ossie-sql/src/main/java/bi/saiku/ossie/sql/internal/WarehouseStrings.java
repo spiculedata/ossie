@@ -19,6 +19,8 @@ import org.apache.calcite.sql.SqlWriter;
  *       MySQL ({@link SubstringUnparse}); Postgres follows the standard.
  *   <li>The trailing pad of CHAR(n) values inside expressions, on every warehouse, and DuckDB's
  *       {@code CAST(x AS CHAR(n))} ({@link CharPadding}).
+ *   <li>Trailing spaces in comparisons of strings on MySQL and MariaDB, whose PAD SPACE collations
+ *       ignore them ({@link PadSpaceComparison}).
  * </ul>
  */
 final class WarehouseStrings {
@@ -42,6 +44,8 @@ final class WarehouseStrings {
 
     /** The dialect's {@code prepareUnparse} step for {@code engine}: {@code rex} as it is to be written. */
     static RexNode prepare(RexNode rex, TargetEngine engine) {
-        return engine == TargetEngine.OTHER ? rex : CharPadding.prepare(CharComparison.prepare(rex));
+        if (engine == TargetEngine.OTHER) return rex;
+        RexNode prepared = CharPadding.prepare(CharComparison.prepare(rex));
+        return engine == TargetEngine.MYSQL ? PadSpaceComparison.prepare(prepared) : prepared;
     }
 }
