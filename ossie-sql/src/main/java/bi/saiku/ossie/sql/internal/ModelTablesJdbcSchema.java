@@ -36,6 +36,10 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
     private final boolean requiresOssieTypeSystem;
     private final boolean charAsVarchar;
     private final boolean castsClampDecimals;
+
+    /** Declared DECIMAL column types of the warehouse's tables, read once per table. */
+    private final WarehouseDecimals.Cache declaredDecimals = new WarehouseDecimals.Cache();
+
     private final Lookup<Table> tables = new ModelTablesLookup();
 
     private ModelTablesJdbcSchema(
@@ -112,7 +116,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             if (!isModelTable(name)) return null;
             Table table = ModelTablesJdbcSchema.super.tables().get(name);
             return table instanceof TranslatableTable jdbcTable
-                    ? new WarehouseTable(jdbcTable, requiresOssieTypeSystem, charAsVarchar, castsClampDecimals)
+                    ? new WarehouseTable(
+                            jdbcTable, requiresOssieTypeSystem, charAsVarchar, castsClampDecimals, declaredDecimals)
                     : table;
         }
 

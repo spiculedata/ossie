@@ -8,8 +8,12 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import org.apache.calcite.adapter.jdbc.JdbcTable;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -33,8 +37,9 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * (only those; other tables cost no extra catalog call), and each gets {@code DECIMAL(p, s)} with
  * the warehouse's precision and scale when the connection's type system allows {@code p} digits
  * (38 with {@link OssieTypeSystem}, 19 with Calcite's default type system). A column the connection cannot type
- * exactly is rejected with an error naming it, where pushing it down narrowed would change values
- * without an error:
+ * exactly keeps Calcite's capped type, and a query that reads it fails while it is planned, with an
+ * error naming it ({@link #untyped}, {@link UntypedGuard}), where pushing it down narrowed would
+ * change values without an error; queries that do not read it are unaffected:
  *
  * <ul>
  *   <li>a column without a declared precision (Postgres {@code numeric}), whose values have any
@@ -69,45 +74,72 @@ final class WarehouseDecimals {
      * {@code rowType}, Calcite's row type of {@code table}, with each DECIMAL column that Calcite
      * typed with 19 digits typed as the warehouse declares it.
      *
+     * A column the connection cannot type exactly keeps its capped type ({@link #untyped}).
+     *
      * @param castsClamp whether the warehouse's {@code CAST} to a narrower DECIMAL clamps instead of
      *     failing (MySQL, MariaDB)
-     * @throws IllegalStateException for a column the connection cannot type exactly (see class docs)
      */
-    static RelDataType exact(RelDataType rowType, JdbcTable table, RelDataTypeFactory typeFactory, boolean castsClamp) {
+    static RelDataType exact(
+            RelDataType rowType, JdbcTable table, RelDataTypeFactory typeFactory, boolean castsClamp, Cache cache) {
         if (rowType.getFieldList().stream().noneMatch(f -> isCapped(f.getType()))) return rowType;
-        Map<String, Declared> declared = declaredDecimals(table);
+        Map<String, Declared> declared = cache.declared(table);
         RelDataTypeFactory.Builder builder = typeFactory.builder();
         for (RelDataTypeField field : rowType.getFieldList()) {
             RelDataType type = field.getType();
             Declared column = declared.get(field.getName());
             builder.add(
                     field.getName(),
-                    isCapped(type) && column != null
-                            ? retyped(type, column, table, field.getName(), typeFactory, castsClamp)
-                            : type);
+                    isCapped(type) && column != null ? retyped(type, column, typeFactory, castsClamp) : type);
         }
         return builder.build();
+    }
+
+    /**
+     * The columns of {@code rowType} (as {@link #exact} gives it) that the connection cannot type
+     * exactly, each with the error a query reading it gets; empty for most tables, at no catalog
+     * call when no column was capped.
+     */
+    static Map<String, String> untyped(
+            RelDataType rowType, JdbcTable table, RelDataTypeFactory typeFactory, boolean castsClamp, Cache cache) {
+        Map<String, String> untyped = new LinkedHashMap<>();
+        if (rowType.getFieldList().stream().noneMatch(f -> isCapped(f.getType()))) return untyped;
+        int max = maxPrecision(typeFactory);
+        Map<String, Declared> declared = cache.declared(table);
+        for (RelDataTypeField field : rowType.getFieldList()) {
+            Declared column = declared.get(field.getName());
+            String reason = column == null || !isCapped(field.getType()) ? null : reason(column, max, castsClamp);
+            if (reason != null) untyped.put(field.getName(), unrepresentable(table, field.getName(), reason, max));
+        }
+        return untyped;
+    }
+
+    /** Why the connection cannot type {@code column} exactly, or null when it can. */
+    private static String reason(Declared column, int max, boolean castsClamp) {
+        if (column.precision() <= 0 || !column.hasScale()) {
+            return column.typeName() + " without a declared precision and scale";
+        }
+        if (column.scale() > max || (castsClamp && column.precision() > max)) {
+            // DuckDB's type name already carries the precision and scale
+            return column.typeName().contains("(")
+                    ? column.typeName()
+                    : column.typeName() + "(" + column.precision() + ", " + column.scale() + ")";
+        }
+        return null;
+    }
+
+    private static int maxPrecision(RelDataTypeFactory typeFactory) {
+        return typeFactory.getTypeSystem().getMaxPrecision(SqlTypeName.DECIMAL);
     }
 
     private static boolean isCapped(RelDataType type) {
         return type.getSqlTypeName() == SqlTypeName.DECIMAL && type.getPrecision() == CALCITE_JDBC_CAP;
     }
 
+    /** {@code column} as the connection types it: exactly, or the capped type when it cannot. */
     static RelDataType retyped(
-            RelDataType capped,
-            Declared column,
-            JdbcTable table,
-            String name,
-            RelDataTypeFactory typeFactory,
-            boolean castsClamp) {
-        int max = typeFactory.getTypeSystem().getMaxPrecision(SqlTypeName.DECIMAL);
-        if (column.precision() <= 0 || !column.hasScale()) {
-            throw unrepresentable(table, name, column.typeName() + " without a declared precision and scale", max);
-        }
-        if (column.scale() > max || (castsClamp && column.precision() > max)) {
-            throw unrepresentable(
-                    table, name, column.typeName() + "(" + column.precision() + ", " + column.scale() + ")", max);
-        }
+            RelDataType capped, Declared column, RelDataTypeFactory typeFactory, boolean castsClamp) {
+        int max = maxPrecision(typeFactory);
+        if (reason(column, max, castsClamp) != null) return capped;
         int precision = Math.min(column.precision(), max);
         RelDataType exact = typeFactory.createSqlType(SqlTypeName.DECIMAL, precision, column.scale());
         return typeFactory.createTypeWithNullability(exact, capped.isNullable());
@@ -118,13 +150,14 @@ final class WarehouseDecimals {
      * column without a declared precision when it has one (Calcite 1.41 rejects such a column
      * itself, with a message that names no column); otherwise {@code failure} unchanged.
      */
-    static RuntimeException explain(RuntimeException failure, JdbcTable table, RelDataTypeFactory typeFactory) {
-        int max = typeFactory.getTypeSystem().getMaxPrecision(SqlTypeName.DECIMAL);
-        for (Map.Entry<String, Declared> column : declaredDecimals(table).entrySet()) {
+    static RuntimeException explain(
+            RuntimeException failure, JdbcTable table, RelDataTypeFactory typeFactory, Cache cache) {
+        int max = maxPrecision(typeFactory);
+        for (Map.Entry<String, Declared> column : cache.declared(table).entrySet()) {
             Declared declared = column.getValue();
             if (declared.precision() <= 0 || !declared.hasScale()) {
-                IllegalStateException e = unrepresentable(
-                        table, column.getKey(), declared.typeName() + " without a declared precision and scale", max);
+                IllegalStateException e = new IllegalStateException(unrepresentable(
+                        table, column.getKey(), declared.typeName() + " without a declared precision and scale", max));
                 e.initCause(failure);
                 return e;
             }
@@ -132,16 +165,29 @@ final class WarehouseDecimals {
         return failure;
     }
 
-    private static IllegalStateException unrepresentable(JdbcTable table, String column, String type, int max) {
+    private static String unrepresentable(JdbcTable table, String column, String type, int max) {
         String advice = max < OssieTypeSystem.MAX_DECIMAL_PRECISION
                 ? "; a connection with " + OssieSchemaFactory.TYPE_SYSTEM_PROPERTY + "="
                         + OssieSchemaFactory.TYPE_SYSTEM + " allows " + OssieTypeSystem.MAX_DECIMAL_PRECISION
                         + " digits"
                 : "";
-        return new IllegalStateException("Column " + column + " of warehouse table " + table.jdbcTableName + " is "
-                + type + ", which this connection cannot type exactly (DECIMAL has at most " + max
+        return "Column " + column + " of warehouse table " + table.jdbcTableName + " is " + type
+                + ", which this connection cannot type exactly (DECIMAL has at most " + max
                 + " digits here), so its values could change without an error; declare the column as DECIMAL(p, s)"
-                + " with p <= " + max + ", or read it through a view that casts it" + advice);
+                + " with p <= " + max + ", or read it through a view that casts it" + advice;
+    }
+
+    /**
+     * The declared DECIMAL columns of a schema's tables, read from the warehouse's metadata once per
+     * table: typing a table and planning a query over it need them several times.
+     */
+    static final class Cache {
+        private final Map<List<String>, Map<String, Declared>> tables = new ConcurrentHashMap<>();
+
+        Map<String, Declared> declared(JdbcTable table) {
+            List<String> key = Arrays.asList(table.jdbcCatalogName, table.jdbcSchemaName, table.jdbcTableName);
+            return tables.computeIfAbsent(key, k -> declaredDecimals(table));
+        }
     }
 
     /** The DECIMAL and NUMERIC columns of {@code table}, by name, from the warehouse's metadata. */
@@ -160,7 +206,7 @@ final class WarehouseDecimals {
                 columns.put(
                         rs.getString(COLUMN_NAME), new Declared(rs.getString(TYPE_NAME), precision, scale, hasScale));
             }
-            return columns;
+            return Map.copyOf(columns);
         } catch (SQLException e) {
             throw new IllegalStateException(
                     "Cannot read the column types of warehouse table " + table.jdbcTableName + ": " + e.getMessage(),
