@@ -1,0 +1,221 @@
+/*
+ *   Copyright 2026 Spicule Ltd
+ *   Apache License, Version 2.0.
+ */
+package bi.saiku.ossie.sql.pushdown;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import bi.saiku.ossie.OssieYamlReader;
+import bi.saiku.ossie.sql.OssieEngine;
+import bi.saiku.ossie.sql.OssieQuery;
+import bi.saiku.ossie.sql.OssieResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/**
+ * A {@code LIKE} without an {@code ESCAPE} clause has no escape character: {@code %} and {@code _}
+ * are the only special characters, and a backslash in the pattern matches a backslash (Calcite's
+ * semantics, and core-spec/expression_language.md, "Pattern Matching"). MySQL, PostgreSQL and H2
+ * read a backslash as an escape by default, so the pushed-down pattern must say there is none. Each
+ * case runs through raw SQL ({@link OssieEngine#executeSql}, and an {@code OssieSchemaFactory}
+ * connection) and through a computed field, and must match the same rows on every warehouse.
+ */
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+public abstract class LikeRoundTripContract {
+
+    /** Stored one per row in {@code like_vals.v}; row id = index + 1. */
+    private static final List<String> VALUES =
+            List.of("a_b", "a\\b", "axb", "a\\_b", "a\\xb", "100%", "100\\%", "C:\\Users\\x", "C:Users\\x");
+
+    /** {@code [pattern, ids it matches]}: the pattern as written in SQL text (quotes not doubled). */
+    private static final Object[][] CASES = {
+        {"a\\_b", List.of(4, 5)},
+        {"a\\b", List.of(2)},
+        {"a_b", List.of(1, 2, 3)},
+        {"100\\%", List.of(7)},
+        {"C:\\Users\\%", List.of(8)},
+        {"%\\%", List.of(2, 4, 5, 7, 8, 9)},
+        {"a%b", List.of(1, 2, 3, 4, 5)},
+    };
+
+    private static final String CURRENT_DOC =
+            """
+            version: 0.3.0.dev0
+            name: Likes
+            datasets:
+            - name: like_vals
+              source: like_vals
+              primary_key: [id]
+              fields:
+              - {name: id, expression: {sql: "id"}}
+              - {name: v, expression: {sql: "v"}}
+              - {name: is_a_any_b, expression: {sql: "CASE WHEN v LIKE 'a\\\\_b' THEN 1 ELSE 0 END"}}
+            """;
+
+    private static final String LEGACY_DOC =
+            """
+            version: 0.2.0.dev0
+            semantic_model:
+            - name: Likes
+              datasets:
+              - name: like_vals
+                source: like_vals
+                primary_key: [id]
+                fields:
+                - name: id
+                  expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
+                - name: v
+                  expression: {dialects: [{dialect: ANSI_SQL, expression: v}]}
+            """;
+
+    @TempDir
+    Path modelDir;
+
+    /** JDBC URL of the warehouse under test. */
+    protected abstract String jdbcUrl();
+
+    protected String user() {
+        return null;
+    }
+
+    protected String password() {
+        return null;
+    }
+
+    /** Column type for the text column; must compare exactly (case, accents, padding). */
+    protected String textColumnType() {
+        return "VARCHAR(64)";
+    }
+
+    @BeforeAll
+    void seed() throws SQLException {
+        try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password())) {
+            try (Statement st = c.createStatement()) {
+                st.execute("DROP TABLE IF EXISTS like_vals");
+                st.execute("CREATE TABLE like_vals (id INT, v " + textColumnType() + ")");
+            }
+            try (PreparedStatement ps = c.prepareStatement("INSERT INTO like_vals VALUES (?, ?)")) {
+                for (int i = 0; i < VALUES.size(); i++) {
+                    ps.setInt(1, i + 1);
+                    ps.setString(2, VALUES.get(i));
+                    ps.executeUpdate();
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void rawSqlLikeHasNoDefaultEscape(String version) throws Exception {
+        String doc = version.equals("0.3.0.dev0") ? CURRENT_DOC : LEGACY_DOC;
+        try (OssieEngine engine = engine(doc);
+                Connection factory = DriverManager.getConnection(factoryUrl(doc))) {
+            for (Object[] c : CASES) {
+                String pattern = (String) c[0];
+                List<Integer> expected = ids((List<?>) c[1]);
+                String like = "SELECT \"t\".\"id\" FROM \"like_vals\" AS \"t\" WHERE \"t\".\"v\" LIKE '" + pattern
+                        + "' ORDER BY \"t\".\"id\"";
+                assertEquals(expected, ids(engine.executeSql(like)), "executeSql LIKE " + pattern);
+                assertEquals(expected, ids(factory, like), "OssieSchemaFactory LIKE " + pattern);
+                String notLike = like.replace(" LIKE ", " NOT LIKE ");
+                assertEquals(complement(expected), ids(engine.executeSql(notLike)), "NOT LIKE " + pattern);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void explicitEscapeIsKept(String version) throws Exception {
+        try (OssieEngine engine = engine(version.equals("0.3.0.dev0") ? CURRENT_DOC : LEGACY_DOC)) {
+            String sql = "SELECT \"id\" FROM \"like_vals\" WHERE \"v\" LIKE 'a!_b' ESCAPE '!' ORDER BY \"id\"";
+            assertEquals(List.of(1), ids(engine.executeSql(sql)));
+        }
+    }
+
+    @Test
+    void computedFieldLikeHasNoDefaultEscape() throws Exception {
+        try (OssieEngine engine = engine(CURRENT_DOC)) {
+            OssieResult result = engine.execute(OssieQuery.builder()
+                    .factDataset("like_vals")
+                    .rows("like_vals", "id")
+                    .rows("like_vals", "is_a_any_b")
+                    .sortByField("like_vals", "id", "ASC")
+                    .build());
+            List<Integer> matched = new ArrayList<>();
+            for (Map<String, Object> r : result.getRecords()) {
+                if (((Number) r.get("like_vals.is_a_any_b")).intValue() == 1) {
+                    matched.add(((Number) r.get("like_vals.id")).intValue());
+                }
+            }
+            assertEquals(List.of(4, 5), matched);
+        }
+    }
+
+    private OssieEngine engine(String doc) throws Exception {
+        return OssieEngine.builder()
+                .semanticModelYaml(doc)
+                .jdbcUrl(jdbcUrl())
+                .credentials(user(), password())
+                .build();
+    }
+
+    /** A {@code jdbc:calcite:model=} URL whose schema is built by {@code OssieSchemaFactory}. */
+    private String factoryUrl(String doc) throws Exception {
+        Path yaml = Files.writeString(Files.createTempFile(modelDir, "likes-", ".yaml"), doc);
+        String credentials =
+                user() == null ? "" : ",\"jdbcUser\":\"" + user() + "\",\"jdbcPassword\":\"" + password() + "\"";
+        String model = "{\"version\":\"1.0\",\"defaultSchema\":\"Likes\",\"schemas\":[{\"name\":\"Likes\","
+                + "\"type\":\"custom\",\"factory\":\"bi.saiku.ossie.sql.internal.OssieSchemaFactory\","
+                + "\"operand\":{\"ossieYaml\":\"" + yaml + "\",\"jdbcUrl\":\"" + jdbcUrl() + "\"" + credentials
+                + "}}]}";
+        Path json = Files.writeString(Files.createTempFile(modelDir, "likes-", ".json"), model);
+        // 0.3 documents need the Ossie type system on the connection, as OssieEngine sets it
+        String typeSystem =
+                "0.3.0.dev0".equals(new OssieYamlReader().readString(doc).getVersion())
+                        ? ";typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE"
+                        : "";
+        return "jdbc:calcite:model=" + json + ";caseSensitive=false" + typeSystem;
+    }
+
+    private static List<Integer> complement(List<Integer> ids) {
+        List<Integer> rest = new ArrayList<>();
+        for (int id = 1; id <= VALUES.size(); id++) if (!ids.contains(id)) rest.add(id);
+        return rest;
+    }
+
+    private static List<Integer> ids(List<?> values) {
+        return values.stream().map(v -> (Integer) v).toList();
+    }
+
+    private static List<Integer> ids(OssieResult result) {
+        List<Integer> ids = new ArrayList<>();
+        for (Map<String, Object> r : result.getRecords())
+            ids.add(((Number) r.values().iterator().next()).intValue());
+        return ids;
+    }
+
+    private static List<Integer> ids(Connection c, String sql) throws SQLException {
+        try (Statement st = c.createStatement();
+                ResultSet rs = st.executeQuery(sql)) {
+            List<Integer> ids = new ArrayList<>();
+            while (rs.next()) ids.add(rs.getInt(1));
+            return ids;
+        }
+    }
+}

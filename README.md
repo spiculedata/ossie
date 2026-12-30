@@ -615,6 +615,12 @@ H2 with lists of up to 3001 values. A pushed-down list is not split for
 warehouses that cap its length: Oracle rejects more than 1000 values in one
 IN list (ORA-01795).
 
+A `LIKE` without `ESCAPE` has no escape character (only `%` and `_` are
+special). On Postgres, H2 and MySQL / MariaDB, which read a backslash in
+a pattern as an escape by default, it is pushed down as
+`LIKE pattern ESCAPE ''`, for documents of every version (on MySQL with
+`NO_BACKSLASH_ESCAPES`, which has no default escape, it is left as is).
+
 ---
 
 ## OSSIE_SQL_2026 semantics

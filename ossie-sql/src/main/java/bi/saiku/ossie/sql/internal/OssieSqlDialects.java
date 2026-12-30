@@ -64,7 +64,12 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * PortableExpressions#usesOssieSemantics}), where every expression is OSSIE_SQL_2026. A legacy
  * document of any version keeps the dialects it had before (Calcite's Postgres dialect for DuckDB,
  * Calcite's auto-detection otherwise) and its SQL pushes down unchanged, MySQL's string literals
- * apart.
+ * and {@code LIKE} apart.
+ *
+ * <p>On Postgres, H2 and MySQL, for documents of every version, a {@code LIKE} without {@code
+ * ESCAPE} is written with {@code ESCAPE ''} ({@link LikeEscapeUnparse}): those warehouses read a
+ * backslash in the pattern as an escape by default, where Calcite's {@code LIKE} has no escape
+ * character. DuckDB has none by default either.
  */
 public final class OssieSqlDialects {
 
@@ -98,6 +103,7 @@ public final class OssieSqlDialects {
                 @Override
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                     if (DatetimeFloorUnparse.h2(writer, call)) return;
+                    if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
                     super.unparseCall(writer, castSelectedParameter(call), leftPrec, rightPrec);
                 }
             };
@@ -114,7 +120,9 @@ public final class OssieSqlDialects {
             return switch (engine) {
                 case DUCKDB -> metaData -> PostgresqlSqlDialect.DEFAULT;
                 case MYSQL -> OssieMysqlSqlDialect::create;
-                default -> SqlDialectFactoryImpl.INSTANCE;
+                case POSTGRES -> OssieSqlDialects::legacyPostgres;
+                case H2 -> OssieSqlDialects::legacyH2;
+                case OTHER -> SqlDialectFactoryImpl.INSTANCE;
             };
         }
         return switch (engine) {
@@ -169,8 +177,44 @@ public final class OssieSqlDialects {
         return call.getOperator().createCall(call.getFunctionQuantifier(), call.getParserPosition(), operands);
     }
 
-    /** What Calcite's auto-detection builds for Postgres, with 38-digit DECIMAL casts. */
+    /**
+     * What Calcite's auto-detection builds for Postgres, with 38-digit DECIMAL casts and {@code LIKE}
+     * written without a default escape ({@link LikeEscapeUnparse}).
+     */
     public static SqlDialect postgres(DatabaseMetaData metaData) {
-        return new PostgresqlSqlDialect(SqlDialects.createContext(metaData).withDataTypeSystem(POSTGRES_TYPES));
+        return postgresNoLikeEscape(SqlDialects.createContext(metaData).withDataTypeSystem(POSTGRES_TYPES));
+    }
+
+    /**
+     * Legacy documents on Postgres: what Calcite's auto-detection builds ({@link
+     * SqlDialectFactoryImpl}), with {@code LIKE} written without a default escape.
+     */
+    static SqlDialect legacyPostgres(DatabaseMetaData metaData) {
+        return postgresNoLikeEscape(
+                SqlDialects.createContext(metaData).withDataTypeSystem(PostgresqlSqlDialect.POSTGRESQL_TYPE_SYSTEM));
+    }
+
+    /**
+     * Legacy documents on H2: what Calcite's auto-detection builds ({@link SqlDialectFactoryImpl}),
+     * with {@code LIKE} written without a default escape.
+     */
+    static SqlDialect legacyH2(DatabaseMetaData metaData) {
+        return new H2SqlDialect(SqlDialects.createContext(metaData)) {
+            @Override
+            public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))
+                    super.unparseCall(writer, call, leftPrec, rightPrec);
+            }
+        };
+    }
+
+    private static SqlDialect postgresNoLikeEscape(SqlDialect.Context context) {
+        return new PostgresqlSqlDialect(context) {
+            @Override
+            public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))
+                    super.unparseCall(writer, call, leftPrec, rightPrec);
+            }
+        };
     }
 }

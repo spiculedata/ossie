@@ -15,8 +15,10 @@ import bi.saiku.ossie.sql.OssieSql2026Rewriter;
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import bi.saiku.ossie.sql.internal.OssieSqlDialects;
 import bi.saiku.ossie.sql.internal.PortableExpressions;
+import java.sql.DatabaseMetaData;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialectFactoryImpl;
+import org.apache.calcite.sql.dialect.H2SqlDialect;
 import org.apache.calcite.sql.dialect.SnowflakeSqlDialect;
 import org.junit.jupiter.api.Test;
 
@@ -113,8 +115,15 @@ class DocumentVersionScopeTest {
         assertSame(
                 OssieSqlDialects.H2,
                 OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", "0.3.0.dev0").create(null));
-        assertSame(SqlDialectFactoryImpl.INSTANCE, OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", "0.2.0.dev0"));
-        assertSame(SqlDialectFactoryImpl.INSTANCE, OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", "0.1.0"));
+        for (String legacy : new String[] {"0.2.0.dev0", "0.1.0"}) {
+            DatabaseMetaData h2 = PostgresMetaData.forProduct("H2");
+            SqlDialect stock = SqlDialectFactoryImpl.INSTANCE.create(h2);
+            SqlDialect dialect =
+                    OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", legacy).create(h2);
+            assertTrue(dialect instanceof H2SqlDialect, legacy);
+            assertEquals(stock.getNullCollation(), dialect.getNullCollation(), legacy);
+            assertSame(stock.getTypeSystem(), dialect.getTypeSystem(), legacy);
+        }
     }
 
     // ---- (d) unrecognised engines keep 38-digit DECIMAL casts --------------------------------

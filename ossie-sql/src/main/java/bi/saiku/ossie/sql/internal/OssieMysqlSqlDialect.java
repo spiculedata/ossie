@@ -46,6 +46,11 @@ import org.slf4j.LoggerFactory;
  * default sql_mode {@code ||} is logical OR (it concatenates only with {@code PIPES_AS_CONCAT} or
  * {@code ANSI}), so the query would return 0 or 1; {@code CONCAT} concatenates in every sql_mode
  * and, like standard {@code ||}, returns NULL when any operand is NULL.
+ *
+ * <p>For the same reason a {@code LIKE} without {@code ESCAPE} is written with {@code ESCAPE ''}
+ * ({@link LikeEscapeUnparse}): MySQL's default {@code LIKE} escape is a backslash. With {@code
+ * NO_BACKSLASH_ESCAPES} it has none (and rejects {@code ESCAPE ''}), so the {@code LIKE} is left as
+ * is.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -106,6 +111,7 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
                     .unparse(writer, leftPrec, rightPrec);
             return;
         }
+        if (backslashEscapes && LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
         super.unparseCall(writer, call, leftPrec, rightPrec);
     }
 
