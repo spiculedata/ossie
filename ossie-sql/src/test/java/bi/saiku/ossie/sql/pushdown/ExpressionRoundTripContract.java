@@ -157,7 +157,7 @@ public abstract class ExpressionRoundTripContract {
         assertNoFailures(failures);
     }
 
-    private String currentDoc() {
+    protected String currentDoc() {
         StringBuilder doc =
                 new StringBuilder("version: 0.3.0.dev0\nname: Exprs\ndatasets:\n- name: " + table() + "\n  source: "
                         + table() + "\n  primary_key: [id]\n  fields:\n  - {name: id, expression: {sql: \"id\"}}\n");
@@ -225,7 +225,7 @@ public abstract class ExpressionRoundTripContract {
         return out.toString();
     }
 
-    private OssieEngine engine(String doc) throws Exception {
+    protected OssieEngine engine(String doc) throws Exception {
         return OssieEngine.builder()
                 .semanticModelYaml(doc)
                 .jdbcUrl(jdbcUrl())
@@ -233,7 +233,7 @@ public abstract class ExpressionRoundTripContract {
                 .build();
     }
 
-    private String factoryUrl(String doc, String version) throws Exception {
+    protected String factoryUrl(String doc, String version) throws Exception {
         Path yaml = Files.writeString(Files.createTempFile(modelDir, "exprs-", ".yaml"), doc);
         String credentials =
                 user() == null ? "" : ",\"jdbcUser\":\"" + user() + "\",\"jdbcPassword\":\"" + password() + "\"";

@@ -34,11 +34,17 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *       rounds at its 30th digit, DuckDB's DECIMAL(38, s) at its scale), so they cast the string's
  *       start up to its scale-th fractional digit, which needs no rounding; their pattern rejects
  *       an exponent and a value with too many integer digits.
- *   <li>Calcite reads a time or timestamp to milliseconds, rounding up when the fourth fractional
- *       digit is 5 or more, and keeps them whatever the target's precision; the warehouses round to
- *       the target's precision (TIMESTAMP is TIMESTAMP(0)), MariaDB truncates, Postgres rounds a
- *       time before 1970 down. The string's start up to its third fractional digit is cast to
- *       TIME(3) or TIMESTAMP(3), exactly, and a millisecond added when Calcite rounds up.
+ *   <li>A TIME(3) or TIMESTAMP(3): Calcite reads a time or timestamp to milliseconds, rounding up
+ *       when the fourth fractional digit is 5 or more; the warehouses round to the target's
+ *       precision, MariaDB truncates, Postgres rounds a time before 1970 down. The string's start up
+ *       to its third fractional digit is cast to TIME(3) or TIMESTAMP(3), exactly, and a millisecond
+ *       added when Calcite rounds up.
+ *   <li>A TIME(p) or TIMESTAMP(p) with p below 3 (TIME and TIMESTAMP are precision 0): Ossie
+ *       truncates to p digits, as it truncates a narrowing cast of a time or timestamp. Calcite's
+ *       runtime keeps the milliseconds under the narrower type, where a wider value compared with
+ *       it sees them ({@code CAST(s AS TIMESTAMP(0)) = TIMESTAMP '... 10:00:00.1'} would match
+ *       '10:00:00.123' on some warehouses and not on others). The string's start up to its p-th
+ *       fractional digit is cast, exactly.
  * </ul>
  */
 final class CastConversions {
@@ -61,8 +67,7 @@ final class CastConversions {
                 RexNode decimal = truncatedDecimal(rex, value, target, engine, castOperator);
                 yield new Conversion(decimal, decimal);
             }
-            case TIME -> toMillis(rex, value, target, engine, castOperator, CastFormats.TIME_TO_MILLIS);
-            case TIMESTAMP -> toMillis(rex, value, target, engine, castOperator, CastFormats.TIMESTAMP_TO_MILLIS);
+            case TIME, TIMESTAMP -> toMillis(rex, value, target, engine, castOperator);
             default -> null;
         };
     }
@@ -87,23 +92,27 @@ final class CastConversions {
         return rex.makeCall(target, castOperator, List.of(exact));
     }
 
+    /** The fractional digits Ossie keeps of a string cast to {@code target}, a TIME or TIMESTAMP. */
+    static int keptDigits(RelDataType target) {
+        return Math.min(Math.max(target.getPrecision(), 0), MILLIS_DIGITS);
+    }
+
     private static Conversion toMillis(
-            RexBuilder rex,
-            RexNode value,
-            RelDataType target,
-            TargetEngine engine,
-            SqlOperator castOperator,
-            CastFormats.Format toMillis) {
+            RexBuilder rex, RexNode value, RelDataType target, TargetEngine engine, SqlOperator castOperator) {
+        int digits = keptDigits(target);
+        boolean isTime = target.getSqlTypeName() == SqlTypeName.TIME;
+        CastFormats.Format prefix = isTime ? CastFormats.timeToDigits(digits) : CastFormats.timestampToDigits(digits);
         RelDataType millis = rex.getTypeFactory()
                 .createTypeWithNullability(
                         rex.getTypeFactory().createSqlType(target.getSqlTypeName(), MILLIS_DIGITS),
                         target.isNullable());
         // MySQL's dialect writes TIMESTAMP(3) as DATETIME, which rounds to seconds
         SqlOperator castToMillis = engine == TargetEngine.MYSQL
-                ? castAs(
-                        (target.getSqlTypeName() == SqlTypeName.TIME ? "TIME" : "DATETIME") + "(" + MILLIS_DIGITS + ")")
+                ? castAs((isTime ? "TIME" : "DATETIME") + "(" + MILLIS_DIGITS + ")")
                 : castOperator;
-        RexNode cast = rex.makeCall(millis, castToMillis, List.of(extract(rex, value, toMillis, engine)));
+        RexNode cast = rex.makeCall(millis, castToMillis, List.of(extract(rex, value, prefix, engine)));
+        // below precision 3 the digits past p are dropped, not rounded
+        if (digits < MILLIS_DIGITS) return new Conversion(cast, cast);
         RexNode roundsUp = rex.makeCall(
                 rex.getTypeFactory().createSqlType(SqlTypeName.BOOLEAN),
                 CastFormats.matcher(engine),

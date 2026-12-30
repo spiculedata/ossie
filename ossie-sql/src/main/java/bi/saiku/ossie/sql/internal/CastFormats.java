@@ -93,11 +93,19 @@ final class CastFormats {
 
     static final Format TIMESTAMP = new Format(CALENDAR_DAY + "(" + CLOCK + FRACTION + ")?", false);
 
-    /** The start of a {@link #TIME} up to its milliseconds. */
-    static final Format TIME_TO_MILLIS = new Format(TIME_OF_DAY + "(:[0-5]?[0-9]([.][0-9]{1,3})?)?", false);
+    /** The start of a {@link #TIME} up to its {@code digits}-th fractional digit (0 to 3). */
+    static Format timeToDigits(int digits) {
+        return new Format(TIME_OF_DAY + "(:[0-5]?[0-9]" + fractionTo(digits) + ")?", false);
+    }
 
-    /** The start of a {@link #TIMESTAMP} up to its milliseconds. */
-    static final Format TIMESTAMP_TO_MILLIS = new Format(CALENDAR_DAY + "(" + CLOCK + "([.][0-9]{1,3})?)?", false);
+    /** The start of a {@link #TIMESTAMP} up to its {@code digits}-th fractional digit (0 to 3). */
+    static Format timestampToDigits(int digits) {
+        return new Format(CALENDAR_DAY + "(" + CLOCK + fractionTo(digits) + ")?", false);
+    }
+
+    private static String fractionTo(int digits) {
+        return digits > 0 ? "([.][0-9]{1," + digits + "})?" : "";
+    }
 
     /** A fraction of a second whose fourth digit rounds the milliseconds up, as Calcite does. */
     static final String ROUNDS_UP = "[.][0-9]{3}[5-9]";

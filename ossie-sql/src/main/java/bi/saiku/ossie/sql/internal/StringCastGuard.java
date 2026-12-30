@@ -154,7 +154,7 @@ final class StringCastGuard {
             case FINITE -> conditions.add(below(cast, REX.makeApproxLiteral(LARGEST_DOUBLE)));
             default -> {}
         }
-        CastFormats.Format carry = carry(target.getSqlTypeName(), engine);
+        CastFormats.Format carry = carry(target, engine);
         if (carry != null) {
             RexNode carries = matches(value, CastFormats.prefix(carry, engine), engine);
             conditions.add(REX.makeCall(SqlStdOperatorTable.NOT, carries));
@@ -259,8 +259,14 @@ final class StringCastGuard {
         };
     }
 
-    /** The values of {@code type} that fail because of the millisecond Calcite rounds up, or null. */
-    private static CastFormats.@Nullable Format carry(SqlTypeName type, TargetEngine engine) {
+    /**
+     * The values of {@code target} that fail because of the millisecond Calcite rounds up, or null;
+     * none below precision 3, which truncates ({@link CastConversions}).
+     */
+    private static CastFormats.@Nullable Format carry(RelDataType target, TargetEngine engine) {
+        SqlTypeName type = target.getSqlTypeName();
+        boolean isTemporal = type == SqlTypeName.TIME || type == SqlTypeName.TIMESTAMP;
+        if (isTemporal && CastConversions.keptDigits(target) < 3) return null;
         if (type == SqlTypeName.TIME) return TIME_CARRY;
         return type == SqlTypeName.TIMESTAMP && engine == TargetEngine.MYSQL ? TIMESTAMP_CARRY : null;
     }

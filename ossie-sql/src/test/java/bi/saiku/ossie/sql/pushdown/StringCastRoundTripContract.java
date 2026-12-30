@@ -4,11 +4,19 @@
  */
 package bi.saiku.ossie.sql.pushdown;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import bi.saiku.ossie.sql.OssieEngine;
+import java.sql.Connection;
 import java.sql.Date;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.List;
+import org.junit.jupiter.api.Test;
 
 /**
  * A cast of a character string to a number or a date fails when the string is not a valid value of
@@ -156,7 +164,11 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
                 new Column("ptm1234", "VARCHAR(60)", "'10:00:00.1234'"),
                 new Column("ptm1235", "VARCHAR(60)", "'10:00:00.1235'"),
                 new Column("ptm0005", "VARCHAR(60)", "'00:00:00.0005'"),
-                new Column("ptm9995", "VARCHAR(60)", "'10:00:00.9995'"));
+                new Column("ptm9995", "VARCHAR(60)", "'10:00:00.9995'"),
+                new Column("ptm1239", "VARCHAR(60)", "'10:00:00.1239'"),
+                new Column("pr123", "VARCHAR(60)", "'2024-01-01 10:00:00.123'"),
+                new Column("pr1", "VARCHAR(60)", "'2024-01-01 10:00:00.1'"),
+                new Column("ptr123", "VARCHAR(60)", "'10:00:00.123'"));
     }
 
     private List<Case> precisionCases() {
@@ -176,55 +188,77 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
                 new Case("CAST(pexp AS DECIMAL(3, 1))", exponent),
                 new Case("CAST(p100 AS DECIMAL(3, 1))", ERROR),
                 new Case("CAST(p9996 AS DECIMAL(10, 1)) = 99.9", true),
-                new Case("CAST(ptime AS TIME) = TIME '10:11:12.789'", true),
+                new Case("CAST(ptime AS TIME) = TIME '10:11:12'", true),
+                new Case("CAST(ptime AS TIME) = TIME '10:11:12.789'", false),
                 new Case("CAST(ptime AS TIME(3)) = TIME '10:11:12.789'", true),
-                new Case("CAST(ptimeup AS TIME) = TIME '10:11:12.789'", true),
+                new Case("CAST(ptimeup AS TIME) = TIME '10:11:12'", true),
+                new Case("CAST(ptimeup AS TIME(3)) = TIME '10:11:12.789'", true),
                 new Case("CAST(ptimedot AS TIME) = TIME '10:11:12'", true),
-                new Case("CAST(ptimecarry AS TIME)", ERROR),
-                new Case("CAST(pts AS TIMESTAMP)", Timestamp.valueOf("2023-02-03 10:11:12.79")),
+                new Case("CAST(ptimecarry AS TIME) = TIME '23:59:59'", true),
+                new Case("CAST(ptimecarry AS TIME(3))", ERROR),
+                new Case("CAST(pts AS TIMESTAMP)", Timestamp.valueOf("2023-02-03 10:11:12")),
                 new Case("CAST(pts AS TIMESTAMP(3))", Timestamp.valueOf("2023-02-03 10:11:12.79")),
-                new Case("CAST(ptshalf AS TIMESTAMP)", Timestamp.valueOf("2023-02-03 10:11:12.789")),
-                new Case("CAST(ptsold AS TIMESTAMP)", Timestamp.valueOf("1960-02-03 10:11:12.789")),
-                new Case("CAST(ptscarry AS TIMESTAMP)", Timestamp.valueOf("2024-01-01 00:00:00")),
+                new Case("CAST(ptshalf AS TIMESTAMP(3))", Timestamp.valueOf("2023-02-03 10:11:12.789")),
+                new Case("CAST(ptsold AS TIMESTAMP(3))", Timestamp.valueOf("1960-02-03 10:11:12.789")),
+                new Case("CAST(ptsold AS TIMESTAMP)", Timestamp.valueOf("1960-02-03 10:11:12")),
+                new Case("CAST(ptscarry AS TIMESTAMP(3))", Timestamp.valueOf("2024-01-01 00:00:00")),
+                new Case("CAST(ptscarry AS TIMESTAMP)", Timestamp.valueOf("2023-12-31 23:59:59")),
                 new Case("EXTRACT(SECOND FROM CAST(ptsfive AS TIMESTAMP))", 12L),
-                new Case("CAST(ptsfive AS TIMESTAMP) > TIMESTAMP '2023-02-03 10:11:12'", true));
+                new Case("CAST(ptsfive AS TIMESTAMP) = TIMESTAMP '2023-02-03 10:11:12'", true),
+                new Case("CAST(ptsfive AS TIMESTAMP(3)) > TIMESTAMP '2023-02-03 10:11:12'", true));
     }
 
     /**
-     * Calcite's milliseconds for text with more fractional digits (Avatica keeps the first three and
-     * adds one when the fourth is 5 or more, carrying into the next second; Calcite 1.41 and 1.42
-     * agree), at every precision: a column's text cast to TIMESTAMP(0), TIMESTAMP(2), TIME(0) or
-     * TIME(2) keeps them (COUNT(DISTINCT CAST(s AS TIMESTAMP(2))) counts .123 and .124 apart), a
-     * literal's is cut to whole seconds when Calcite folds it. And Calcite's text for a TIME or
-     * TIMESTAMP: whole seconds, the milliseconds dropped.
+     * Text with more fractional digits cast to a TIME or TIMESTAMP. At precision 3, Calcite's
+     * milliseconds: Avatica keeps the first three and adds one when the fourth is 5 or more, carrying
+     * into the next second (Calcite 1.41 and 1.42 agree). Below precision 3 (TIMESTAMP and TIME are
+     * precision 0), Ossie truncates to the precision, as it does a narrowing cast of a time or
+     * timestamp: Calcite's runtime kept the milliseconds under a narrower type, which a wider literal
+     * compared with then saw. And Calcite's text for a TIME or TIMESTAMP: whole seconds, the
+     * milliseconds dropped.
      */
     private static List<Case> millisecondCases() {
         List<Case> cases = new ArrayList<>();
+        // {column, TIMESTAMP(3) (Calcite: round at the 4th digit), truncated to 2 digits, to whole seconds}
         String[][] timestamps = {
-            {"pms1234", "2024-01-01 10:00:00.123"},
-            {"pms1235", "2024-01-01 10:00:00.124"},
-            {"pms1239", "2024-01-01 10:00:00.124"},
-            {"pms9995", "2024-01-01 10:00:01"},
-            {"ppre1235", "1969-12-31 23:59:59.124"},
-            {"ppre9995", "1970-01-01 00:00:00"},
-            {"p1900", "1900-01-01 00:00:00.001"}
+            {"pms1234", "2024-01-01 10:00:00.123", "2024-01-01 10:00:00.12", "2024-01-01 10:00:00"},
+            {"pms1235", "2024-01-01 10:00:00.124", "2024-01-01 10:00:00.12", "2024-01-01 10:00:00"},
+            {"pms1239", "2024-01-01 10:00:00.124", "2024-01-01 10:00:00.12", "2024-01-01 10:00:00"},
+            {"pms9995", "2024-01-01 10:00:01", "2024-01-01 10:00:00.99", "2024-01-01 10:00:00"},
+            {"ppre1235", "1969-12-31 23:59:59.124", "1969-12-31 23:59:59.12", "1969-12-31 23:59:59"},
+            {"ppre9995", "1970-01-01 00:00:00", "1969-12-31 23:59:59.99", "1969-12-31 23:59:59"},
+            {"p1900", "1900-01-01 00:00:00.001", "1900-01-01 00:00:00", "1900-01-01 00:00:00"}
         };
         for (String[] t : timestamps) {
-            for (String type : new String[] {"TIMESTAMP", "TIMESTAMP(0)", "TIMESTAMP(2)", "TIMESTAMP(3)"}) {
-                cases.add(new Case("CAST(" + t[0] + " AS " + type + ")", Timestamp.valueOf(t[1])));
-            }
+            cases.add(new Case("CAST(" + t[0] + " AS TIMESTAMP(3))", Timestamp.valueOf(t[1])));
+            cases.add(new Case("CAST(" + t[0] + " AS TIMESTAMP(2))", Timestamp.valueOf(t[2])));
+            cases.add(new Case("CAST(" + t[0] + " AS TIMESTAMP(0))", Timestamp.valueOf(t[3])));
+            cases.add(new Case("CAST(" + t[0] + " AS TIMESTAMP)", Timestamp.valueOf(t[3])));
         }
         String[][] times = {
-            {"ptm1234", "10:00:00.123"},
-            {"ptm1235", "10:00:00.124"},
-            {"ptm0005", "00:00:00.001"},
-            {"ptm9995", "10:00:01"}
+            {"ptm1234", "10:00:00.123", "10:00:00.12", "10:00:00"},
+            {"ptm1235", "10:00:00.124", "10:00:00.12", "10:00:00"},
+            {"ptm1239", "10:00:00.124", "10:00:00.12", "10:00:00"},
+            {"ptm0005", "00:00:00.001", "00:00:00", "00:00:00"},
+            {"ptm9995", "10:00:01", "10:00:00.99", "10:00:00"}
         };
         for (String[] t : times) {
-            for (String type : new String[] {"TIME", "TIME(0)", "TIME(2)", "TIME(3)"}) {
-                cases.add(new Case("CAST(" + t[0] + " AS " + type + ") = TIME '" + t[1] + "'", true));
-            }
+            cases.add(new Case("CAST(" + t[0] + " AS TIME(3)) = TIME '" + t[1] + "'", true));
+            cases.add(new Case("CAST(" + t[0] + " AS TIME(2)) = TIME '" + t[2] + "'", true));
+            cases.add(new Case("CAST(" + t[0] + " AS TIME(0)) = TIME '" + t[3] + "'", true));
+            cases.add(new Case("CAST(" + t[0] + " AS TIME) = TIME '" + t[3] + "'", true));
         }
+        // A narrowing cast compared with a wider literal: no hidden milliseconds (#40 + #51 gave [1, 3])
+        cases.add(new Case("CAST(pr123 AS TIMESTAMP(0)) = TIMESTAMP '2024-01-01 10:00:00.1'", false));
+        cases.add(new Case("CAST(pr1 AS TIMESTAMP(0)) = TIMESTAMP '2024-01-01 10:00:00.1'", false));
+        cases.add(new Case("CAST(pr123 AS TIMESTAMP(0)) = TIMESTAMP '2024-01-01 10:00:00.12'", false));
+        cases.add(new Case("CAST(pr123 AS TIMESTAMP(0)) = TIMESTAMP '2024-01-01 10:00:00'", true));
+        cases.add(new Case("CAST(pr123 AS TIMESTAMP(1)) = TIMESTAMP '2024-01-01 10:00:00.1'", true));
+        cases.add(new Case("CAST(pr123 AS TIMESTAMP(1)) = TIMESTAMP '2024-01-01 10:00:00.12'", false));
+        cases.add(new Case("CAST(pr123 AS TIMESTAMP) = TIMESTAMP '2024-01-01 10:00:00.12'", false));
+        cases.add(new Case("CAST(ptr123 AS TIME(0)) = TIME '10:00:00.1'", false));
+        cases.add(new Case("CAST(ptr123 AS TIME(0)) = TIME '10:00:00'", true));
+        cases.add(new Case("CAST(ptr123 AS TIME) = TIME '10:00:00.1'", false));
         cases.add(new Case(
                 "CAST('2024-01-01 10:00:00.1239' AS TIMESTAMP(3))", Timestamp.valueOf("2024-01-01 10:00:00.124")));
         cases.add(new Case("CAST('2024-01-01 10:00:00.1239' AS TIMESTAMP)", Timestamp.valueOf("2024-01-01 10:00:00")));
@@ -419,5 +453,57 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
         List<Case> all = new ArrayList<>(commonCases());
         all.addAll(more);
         return List.copyOf(all);
+    }
+
+    /** {bound text, condition on the cast of it, rows of the one-row table it keeps}. */
+    private static final String[][] BOUND_CASTS = {
+        {
+            "2024-01-01 10:00:00.123",
+            "CAST(CAST(? AS VARCHAR(30)) AS TIMESTAMP(0)) = TIMESTAMP '2024-01-01 10:00:00.1'",
+            "0"
+        },
+        {
+            "2024-01-01 10:00:00.123",
+            "CAST(CAST(? AS VARCHAR(30)) AS TIMESTAMP(0)) = TIMESTAMP '2024-01-01 10:00:00'",
+            "1"
+        },
+        {
+            "2024-01-01 10:00:00.129",
+            "CAST(CAST(? AS VARCHAR(30)) AS TIMESTAMP(1)) = TIMESTAMP '2024-01-01 10:00:00.1'",
+            "1"
+        },
+        {
+            "2024-01-01 10:00:00.1239",
+            "CAST(CAST(? AS VARCHAR(30)) AS TIMESTAMP(3)) = TIMESTAMP '2024-01-01 10:00:00.124'",
+            "1"
+        },
+        {"10:00:00.123", "CAST(CAST(? AS VARCHAR(30)) AS TIME(0)) = TIME '10:00:00.1'", "0"},
+        {"10:00:00.123", "CAST(CAST(? AS VARCHAR(30)) AS TIME(0)) = TIME '10:00:00'", "1"},
+        {"10:00:00.1239", "CAST(CAST(? AS VARCHAR(30)) AS TIME(3)) = TIME '10:00:00.124'", "1"}
+    };
+
+    /** A bound string cast to a time or timestamp follows the same rule as a column's text. */
+    @Test
+    void boundTextCastToTimeFollowsTheColumnRule() throws Exception {
+        String doc = currentDoc();
+        try (OssieEngine engine = engine(doc);
+                Connection open = engine.openConnection();
+                Connection factory = DriverManager.getConnection(factoryUrl(doc, "0.3.0.dev0"))) {
+            for (String[] bound : BOUND_CASTS) {
+                String sql = "SELECT COUNT(*) FROM \"" + table() + "\" WHERE " + bound[1];
+                assertEquals(Long.parseLong(bound[2]), count(open, sql, bound[0]), "openConnection: " + bound[1]);
+                assertEquals(Long.parseLong(bound[2]), count(factory, sql, bound[0]), "factory: " + bound[1]);
+            }
+        }
+    }
+
+    private static long count(Connection connection, String sql, String text) throws Exception {
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, text);
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getLong(1);
+            }
+        }
     }
 }
