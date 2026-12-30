@@ -105,6 +105,25 @@ public abstract class SourceSchemaContract {
         return true;
     }
 
+    /**
+     * Creates tables {@code "sq_tu"} (total 1) and {@code "SQ_TU"} (total 2) in the default schema,
+     * and {@code "sq_tq"} (total 3) and {@code "SQ_TQ"} (total 4) in {@link #otherSchema()}, and
+     * returns true; false where table names cannot differ only in case.
+     */
+    protected boolean createCaseTwinTables(Statement st) throws SQLException {
+        String q = st.getConnection().getMetaData().getIdentifierQuoteString().trim();
+        String[][] twins = {
+            {"", "sq_tu", "1"}, {"", "SQ_TU", "2"}, {otherSchema() + ".", "sq_tq", "3"}, {otherSchema() + ".", "SQ_TQ", "4"}
+        };
+        for (String[] twin : twins) {
+            String table = twin[0] + q + twin[1] + q;
+            st.execute("DROP TABLE IF EXISTS " + table);
+            st.execute("CREATE TABLE " + table + " (v INT)");
+            st.execute("INSERT INTO " + table + " VALUES (" + twin[2] + ")");
+        }
+        return true;
+    }
+
     @BeforeAll
     void seed() throws SQLException {
         try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
@@ -175,6 +194,47 @@ public abstract class SourceSchemaContract {
         try (Connection c = factoryConnection(doc, version)) {
             assertCaseError(() -> total(c));
         }
+    }
+
+    /**
+     * Two tables whose names differ only in case, unqualified and in a named schema: a source that
+     * matches one exactly reads it, and one that matches neither exactly is an error rather than a
+     * guess between them.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void aSourceMatchingTwoTablesOnlyIgnoringCaseIsAnError(String version) throws Exception {
+        boolean created;
+        try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
+                Statement st = c.createStatement()) {
+            created = createCaseTwinTables(st);
+        }
+        org.junit.jupiter.api.Assumptions.assumeTrue(created, "table names cannot differ only in case here");
+        assertTotals(doc(version, "sq_tu"), version, 1);
+        assertTotals(doc(version, "SQ_TU"), version, 2);
+        assertTotals(doc(version, otherSchema() + ".sq_tq"), version, 3);
+        assertTotals(doc(version, otherSchema() + ".SQ_TQ"), version, 4);
+        assertTableCaseError(doc(version, "Sq_Tu"), version, "Sq_Tu", "sq_tu", "SQ_TU");
+        assertTableCaseError(doc(version, otherSchema() + ".Sq_Tq"), version, "Sq_Tq", "sq_tq", "SQ_TQ");
+    }
+
+    private void assertTableCaseError(String doc, String version, String... names) throws Exception {
+        try (OssieEngine engine = engine(doc)) {
+            assertNamed(() -> shelfTotal(engine, version), names);
+            assertNamed(() -> engine.executeSql("SELECT SUM(\"v\") FROM \"d\""), names);
+        }
+        try (Connection c = factoryConnection(doc, version)) {
+            assertNamed(() -> total(c), names);
+        }
+    }
+
+    private static void assertNamed(Executable query, String... names) {
+        Throwable e = assertThrows(Exception.class, query);
+        StringBuilder messages = new StringBuilder();
+        for (Throwable t = e; t != null; t = t.getCause())
+            messages.append(t.getMessage()).append('\n');
+        String text = messages.toString();
+        for (String name : names) assertTrue(text.contains(name), name + " in " + text);
     }
 
     private static void assertCaseError(Executable query) {

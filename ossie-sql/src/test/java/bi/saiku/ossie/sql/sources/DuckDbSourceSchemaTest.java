@@ -28,4 +28,10 @@ class DuckDbSourceSchemaTest extends SourceSchemaContract {
     protected boolean createCaseTwinSchemas(Statement st) {
         return false;
     }
+
+    /** Table names here cannot differ only in case. */
+    @Override
+    protected boolean createCaseTwinTables(Statement st) {
+        return false;
+    }
 }

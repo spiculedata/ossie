@@ -175,7 +175,6 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
         }
     }
 
-    /** The value of {@code column} equal to {@code name}, else the one equal ignoring case; null if none. */
     /**
      * The value of {@code column} in {@code rows} equal to {@code name}, else the one equal to it
      * ignoring case, else null.
