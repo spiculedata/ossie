@@ -17,6 +17,7 @@ import org.apache.calcite.sql.parser.SqlParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SimilarToUnparseTest {
 
@@ -52,12 +53,40 @@ class SimilarToUnparseTest {
 
     /** Constructs whose meaning could differ between Calcite and the warehouse fail. */
     @ParameterizedTest
-    @CsvSource(
-            delimiter = '|',
-            value = {"[[:ALPHA:]]", "[\\d]", "[a&&b]", "(?i)a", "a]", "[ab", "a{", "*a"})
+    @ValueSource(
+            strings = {
+                "[[:ALPHA:]]",
+                "[\\d]",
+                "[a&&b]",
+                "(?i)a",
+                "a]",
+                "[ab",
+                "a{",
+                "*a",
+                // Calcite rejects these inside brackets ("Invalid regular expression")
+                "[a|b]",
+                "[a*]",
+                "[a%]",
+                "[x_y]",
+                "[(]",
+                "[)]",
+                "[a+]",
+                "[a?]",
+                "[{]",
+                "[}]",
+                "[^]"
+            })
     void rejectsPatternsWithoutAnExactTranslation(String pattern) {
         assertThrows(UnsupportedOperationException.class, () -> SimilarToUnparse.regex(pattern, null, Flavor.RE2));
         assertThrows(UnsupportedOperationException.class, () -> SimilarToUnparse.regex(pattern, null, Flavor.POSTGRES));
+    }
+
+    /** A '^' that is not first in brackets, and '-', '.', '$', are ordinary there, as in Calcite. */
+    @Test
+    void keepsBracketCharactersCalciteAccepts() {
+        assertEquals("[a^]", SimilarToUnparse.regex("[a^]", null, Flavor.RE2));
+        assertEquals("[^^]", SimilarToUnparse.regex("[^^]", null, Flavor.POSTGRES));
+        assertEquals("[a-c.$]", SimilarToUnparse.regex("[a-c.$]", null, Flavor.RE2));
     }
 
     /** The RE2 translation, read as a Java pattern, matches as Calcite does. */

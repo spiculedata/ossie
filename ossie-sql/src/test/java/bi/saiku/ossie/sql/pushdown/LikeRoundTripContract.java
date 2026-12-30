@@ -212,11 +212,16 @@ public abstract class LikeRoundTripContract {
             } catch (Exception e) {
                 failures.add("SIMILAR TO 'a!_b' ESCAPE '!' failed: " + rootMessage(e));
             }
-            String column = "SELECT \"id\" FROM \"like_vals\" WHERE \"v\" SIMILAR TO \"v\"";
-            try {
-                failures.add("SIMILAR TO a column -> " + ids(engine.executeSql(column)) + ", expected an error");
-            } catch (Exception expected) {
-                // A pattern that is not a literal is not pushed down with another meaning.
+            // A pattern that is not a literal, or that Calcite rejects ("Invalid regular expression"
+            // for these characters in brackets), is not pushed down with another meaning.
+            for (String pattern : List.of("\"v\"", "'[%]'", "'a[x_y]b'", "'[a|b]%'", "'[(]'")) {
+                String sql = "SELECT \"id\" FROM \"like_vals\" WHERE \"v\" NOT SIMILAR TO " + pattern;
+                try {
+                    failures.add(
+                            "NOT SIMILAR TO " + pattern + " -> " + ids(engine.executeSql(sql)) + ", expected an error");
+                } catch (Exception expected) {
+                    // fails, as in Calcite
+                }
             }
         }
         assertEquals(List.of(), failures, version);
