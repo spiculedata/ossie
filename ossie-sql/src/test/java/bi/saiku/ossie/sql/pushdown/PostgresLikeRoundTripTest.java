@@ -28,4 +28,9 @@ class PostgresLikeRoundTripTest extends LikeRoundTripContract {
     protected String password() {
         return db.password();
     }
+
+    @Override
+    protected boolean runsSimilarTo() {
+        return true;
+    }
 }

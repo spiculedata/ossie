@@ -235,8 +235,8 @@ class OssieSql2026PushdownTest {
         assertSame(
                 OssieSqlDialects.H2,
                 OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", "0.3.0.dev0").create(null));
-        // Legacy DuckDB keeps Calcite's stock Postgres dialect; only arithmetic and some string operations are
-        // written differently.
+        // Legacy DuckDB keeps Calcite's stock Postgres dialect; only arithmetic, some string operations and
+        // SIMILAR TO are written differently.
         SqlDialect legacyDuckDb =
                 OssieSqlDialects.forJdbcUrl("jdbc:duckdb:/x", "0.2.0.dev0").create(null);
         assertTrue(legacyDuckDb instanceof PostgresqlSqlDialect);

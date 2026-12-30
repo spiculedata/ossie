@@ -676,10 +676,26 @@ warehouses that cap its length: Oracle rejects more than 1000 values in one
 IN list (ORA-01795).
 
 A `LIKE` without `ESCAPE` has no escape character (only `%` and `_` are
-special). On Postgres, H2 and MySQL / MariaDB, which read a backslash in
-a pattern as an escape by default, it is pushed down as
-`LIKE pattern ESCAPE ''`, for documents of every version (on MySQL with
-`NO_BACKSLASH_ESCAPES`, which has no default escape, it is left as is).
+special). On Postgres and H2, which read a backslash in a pattern as an
+escape by default, it is pushed down as `LIKE pattern ESCAPE ''`, for
+documents of every version. MariaDB still reads a backslash as the escape
+with `ESCAPE ''`, and under `NO_BACKSLASH_ESCAPES` too, so on MySQL and
+MariaDB, in either sql_mode, the pattern is written with `!` as its escape
+and each `!` in it doubled (`LIKE 'a\\_b!!' ESCAPE '!'` for
+`LIKE 'a\_b!'`; `REPLACE(pattern, '!', '!!')` when the pattern is not a
+literal). This does not depend on what the server reports itself as, so a
+proxy that rewrites the server version does not change it.
+
+`SIMILAR TO` has no escape character either unless `ESCAPE` names one,
+and `.` is any character, as in Calcite. On Postgres (which reads a
+backslash as an escape and `.` as itself) and DuckDB (which reads the
+pattern as a regular expression) a literal pattern is translated to a
+regular expression with that meaning, matched with `~ '^(?:...)$'` on
+Postgres and `regexp_full_match` on DuckDB. A pattern that is not a
+literal, or one using `[:class:]`, a backslash or `&` in brackets, or
+`(?`, fails with an error on these two warehouses, as does one Calcite
+rejects (`| * % _ ( ) + ? { }` in brackets). H2 and MySQL / MariaDB
+do not run `SIMILAR TO`.
 
 Arithmetic follows Calcite (standard SQL) on every warehouse, for documents
 of every version, the shelf, raw SQL and `OssieSchemaFactory` connections:

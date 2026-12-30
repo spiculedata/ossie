@@ -115,6 +115,8 @@ public final class OssieSqlDialects {
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                     if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB)) return;
                     if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.DUCKDB)) return;
+                    if (SimilarToUnparse.unparse(writer, call, leftPrec, rightPrec, SimilarToUnparse.Flavor.RE2))
+                        return;
                     super.unparseCall(writer, call, leftPrec, rightPrec);
                 }
             };
@@ -122,7 +124,8 @@ public final class OssieSqlDialects {
     /**
      * DuckDB for legacy documents: Calcite's stock Postgres dialect, which legacy documents have
      * always used for DuckDB, with the arithmetic of {@link ArithmeticUnparse} and the string
-     * semantics of {@link WarehouseStrings}.
+     * semantics of {@link WarehouseStrings}, and {@code SIMILAR TO} written as a regular expression
+     * with Calcite's meaning ({@link SimilarToUnparse}).
      */
     static final SqlDialect DUCKDB_LEGACY = new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT) {
         @Override
@@ -141,6 +144,7 @@ public final class OssieSqlDialects {
         public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
             if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB)) return;
             if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.DUCKDB)) return;
+            if (SimilarToUnparse.unparse(writer, call, leftPrec, rightPrec, SimilarToUnparse.Flavor.RE2)) return;
             super.unparseCall(writer, call, leftPrec, rightPrec);
         }
     };
@@ -277,7 +281,7 @@ public final class OssieSqlDialects {
         };
     }
 
-    private static SqlDialect postgresNoLikeEscape(SqlDialect.Context context) {
+    static SqlDialect postgresNoLikeEscape(SqlDialect.Context context) {
         return new PostgresqlSqlDialect(context) {
             @Override
             public RexNode prepareUnparse(RexNode rex) {
@@ -288,6 +292,8 @@ public final class OssieSqlDialects {
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                 if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
                 if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.POSTGRES)) return;
+                if (SimilarToUnparse.unparse(writer, call, leftPrec, rightPrec, SimilarToUnparse.Flavor.POSTGRES))
+                    return;
                 super.unparseCall(writer, call, leftPrec, rightPrec);
             }
         };
