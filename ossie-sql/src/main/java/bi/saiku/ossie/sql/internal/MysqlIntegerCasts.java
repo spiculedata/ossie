@@ -43,10 +43,7 @@ final class MysqlIntegerCasts {
 
     /** {@code rex} as a range-checked cast if it is a narrowing integer cast; otherwise {@code rex}. */
     static RexNode prepare(RexNode rex) {
-        if (Boolean.getBoolean("redprobe")
-                || !(rex instanceof RexCall call)
-                || call.getKind() != SqlKind.CAST
-                || rex instanceof CheckedCast) return rex;
+        if (!(rex instanceof RexCall call) || call.getKind() != SqlKind.CAST || rex instanceof CheckedCast) return rex;
         SqlTypeName target = call.getType().getSqlTypeName();
         Integer bits = BITS.get(target);
         if (bits == null) return rex;
