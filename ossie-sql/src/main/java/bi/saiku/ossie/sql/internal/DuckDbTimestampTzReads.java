@@ -15,11 +15,15 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Time;
 import java.sql.Types;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.Calendar;
 import java.util.Locale;
 import javax.sql.DataSource;
 
@@ -37,7 +41,11 @@ import javax.sql.DataSource;
  * <p>{@link #wrap} returns a data source whose result sets compute {@code getObject} of a {@code
  * TIMESTAMP WITH TIME ZONE} column from those microseconds. The value keeps the offset the driver
  * presents (UTC from 1.1.3; the JVM zone's offset at that instant from later ones),
- * so only a wrong instant changes. Every other call is passed to the driver.
+ * so only a wrong instant changes.
+ *
+ * <p>The driver's {@code getTime} also drops a TIME value's fraction ({@code 10:00:00.123} is read
+ * as {@code 10:00:00}, though {@code getObject} keeps it); the wrapped result sets return it with its
+ * milliseconds. Every other call is passed to the driver.
  */
 final class DuckDbTimestampTzReads {
 
@@ -112,12 +120,32 @@ final class DuckDbTimestampTzReads {
 
         @Override
         public Object wrap(Method method, Object[] args, Object result) throws SQLException {
+            if (result instanceof Time && method.getName().equals("getTime")) {
+                return timeWithFraction(column(args), args.length > 1 ? (Calendar) args[1] : null, (Time) result);
+            }
             if (!(result instanceof OffsetDateTime driverValue)
                     || !method.getName().equals("getObject")) {
                 return result;
             }
-            int column = args[0] instanceof Integer index ? index : rs.findColumn((String) args[0]);
+            int column = column(args);
             return isTimestampTz(column) ? stored(column, driverValue) : result;
+        }
+
+        private int column(Object[] args) throws SQLException {
+            return args[0] instanceof Integer index ? index : rs.findColumn((String) args[0]);
+        }
+
+        /**
+         * {@code getTime} of a TIME column with its milliseconds: DuckDB's driver drops the fraction
+         * ({@code 10:00:00.123} read as {@code 10:00:00}); {@code getObject} keeps it.
+         */
+        private Time timeWithFraction(int column, Calendar calendar, Time driverValue) throws SQLException {
+            if (!(rs.getObject(column) instanceof LocalTime value)) return driverValue;
+            ZoneId zone = calendar == null
+                    ? ZoneId.systemDefault()
+                    : calendar.getTimeZone().toZoneId();
+            return new Time(
+                    value.atDate(LocalDate.EPOCH).atZone(zone).toInstant().toEpochMilli());
         }
 
         private boolean isTimestampTz(int column) throws SQLException {
