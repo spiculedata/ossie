@@ -8,7 +8,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import bi.saiku.ossie.OssieYamlReader;
 import bi.saiku.ossie.sql.OssieEngine;
 import bi.saiku.ossie.sql.OssieQuery;
 import bi.saiku.ossie.sql.OssieResult;
@@ -523,9 +522,7 @@ public abstract class UnsignedReadContract {
                 + "}}]}";
         Path json = Files.writeString(Files.createTempFile(modelDir, "u-", ".json"), model);
         String typeSystem =
-                "0.3.0.dev0".equals(new OssieYamlReader().readString(doc).getVersion())
-                        ? ";typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE"
-                        : "";
+                ";typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE"; // every version since #35
         return "jdbc:calcite:model=" + json + ";caseSensitive=false" + typeSystem;
     }
 

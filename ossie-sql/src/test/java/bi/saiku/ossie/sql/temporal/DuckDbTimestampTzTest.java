@@ -153,7 +153,7 @@ class DuckDbTimestampTzTest {
                 + "\"operand\":{\"ossieYaml\":\"" + yaml + "\",\"jdbcUrl\":\"" + jdbcUrl() + "\"}}]}";
         Path json = Files.writeString(Files.createTempFile(dir, "tz-", ".json"), model);
         String typeSystem =
-                doc.contains("0.3.0.dev0") ? ";typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE" : "";
+                ";typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE"; // every version since #35
         return "jdbc:calcite:model=" + json + ";caseSensitive=false" + typeSystem;
     }
 

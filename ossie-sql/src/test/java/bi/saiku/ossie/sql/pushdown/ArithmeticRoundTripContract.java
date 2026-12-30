@@ -8,7 +8,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import bi.saiku.ossie.OssieYamlReader;
 import bi.saiku.ossie.sql.OssieEngine;
 import bi.saiku.ossie.sql.OssieQuery;
 import bi.saiku.ossie.sql.OssieResult;
@@ -1015,9 +1014,7 @@ public abstract class ArithmeticRoundTripContract {
         Path json = Files.writeString(Files.createTempFile(modelDir, "arith-", ".json"), model);
         // 0.3 documents need the Ossie type system on the connection, as OssieEngine sets it
         String typeSystem =
-                "0.3.0.dev0".equals(new OssieYamlReader().readString(doc).getVersion())
-                        ? ";typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE"
-                        : "";
+                ";typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE"; // every version since #35
         return "jdbc:calcite:model=" + json + ";caseSensitive=false" + typeSystem;
     }
 
