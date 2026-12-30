@@ -24,4 +24,9 @@ class H2StringCastRoundTripTest extends StringCastRoundTripContract {
                 new Case("CASE WHEN CAST(infinity AS DOUBLE) > 1e308 THEN 'inf' END", "inf"),
                 new Case("CASE WHEN CAST(nan AS DOUBLE) <> 0 THEN 'nan' END", "nan")));
     }
+
+    @Override
+    protected boolean trimsControlCharactersFromNumbers() {
+        return true;
+    }
 }

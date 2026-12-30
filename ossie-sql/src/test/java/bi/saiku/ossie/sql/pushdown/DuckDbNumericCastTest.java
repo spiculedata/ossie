@@ -16,4 +16,9 @@ class DuckDbNumericCastTest extends NumericCastContract {
     protected String jdbcUrl() {
         return "jdbc:duckdb:" + dir.resolve("numcasts.duckdb").toAbsolutePath();
     }
+
+    @Override
+    protected boolean castsExponentToDecimal() {
+        return false;
+    }
 }

@@ -26,6 +26,13 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
 
     @Override
     protected List<Column> columns() {
+        List<Column> all = new ArrayList<>(baseColumns());
+        all.addAll(precisionColumns());
+        all.addAll(whitespaceColumns());
+        return List.copyOf(all);
+    }
+
+    private static List<Column> baseColumns() {
         return List.of(
                 new Column("t", "VARCHAR(30)", "'abc'"),
                 new Column("t2", "VARCHAR(30)", "' 12 '"),
@@ -87,6 +94,164 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
 
     /** The cases every warehouse must pass. */
     protected final List<Case> commonCases() {
+        List<Case> all = new ArrayList<>(baseCases());
+        all.addAll(precisionCases());
+        all.addAll(whitespaceCases());
+        return List.copyOf(all);
+    }
+
+    /**
+     * Whether the warehouse's cast skips only space and tab before a number (MySQL, MariaDB), so
+     * that {@code '\n5'} must fail there although Calcite trims it.
+     */
+    protected boolean skipsOnlySpaceAndTabBeforeNumbers() {
+        return false;
+    }
+
+    /** Whether the warehouse trims U+0001 from a number as Calcite does (H2, whose casts are Java's). */
+    protected boolean trimsControlCharactersFromNumbers() {
+        return false;
+    }
+
+    /**
+     * Whether a string with an exponent casts to a DECIMAL (Postgres, H2); MySQL and DuckDB fail it,
+     * as they have no exact type to truncate it in.
+     */
+    protected boolean castsExponentToDecimal() {
+        return true;
+    }
+
+    /** Values whose DECIMAL scale or millisecond Calcite truncates or rounds as no warehouse does. */
+    private static List<Column> precisionColumns() {
+        return List.of(
+                new Column("p125", "VARCHAR(60)", "'1.25'"),
+                new Column("pneg125", "VARCHAR(60)", "'-1.25'"),
+                new Column("p9996", "VARCHAR(60)", "'99.96'"),
+                new Column("p999999", "VARCHAR(60)", "'99.9999'"),
+                new Column("pneg9996", "VARCHAR(60)", "'-99.96'"),
+                new Column("pdot99", "VARCHAR(60)", "'.99'"),
+                new Column("pnegdot5", "VARCHAR(60)", "'-.5'"),
+                new Column("p12345", "VARCHAR(60)", "'12.345'"),
+                new Column("pnines", "VARCHAR(60)", "'0.2999999999999999999999999999999999999999'"),
+                new Column("pexp", "VARCHAR(60)", "'1.29e0'"),
+                new Column("p100", "VARCHAR(60)", "'100'"),
+                new Column("ptime", "VARCHAR(60)", "'10:11:12.789'"),
+                new Column("ptimeup", "VARCHAR(60)", "' 10:11:12.7885 '"),
+                new Column("ptimedot", "VARCHAR(60)", "'10:11:12.'"),
+                new Column("ptimecarry", "VARCHAR(60)", "'23:59:59.9999999'"),
+                new Column("pts", "VARCHAR(60)", "'2023-02-03 10:11:12.7899'"),
+                new Column("ptshalf", "VARCHAR(60)", "'2023-02-03 10:11:12.7885'"),
+                new Column("ptsold", "VARCHAR(60)", "'1960-02-03 10:11:12.7885'"),
+                new Column("ptscarry", "VARCHAR(60)", "'2023-12-31 23:59:59.9999'"),
+                new Column("ptsfive", "VARCHAR(60)", "'2023-02-03 10:11:12.5'"));
+    }
+
+    private List<Case> precisionCases() {
+        Object exponent = castsExponentToDecimal() ? 1.2 : ERROR;
+        return List.of(
+                new Case("CAST(p125 AS DECIMAL(3, 1))", 1.2),
+                new Case("CAST(pneg125 AS DECIMAL(3, 1))", -1.2),
+                new Case("CAST(p9996 AS DECIMAL(3, 1))", 99.9),
+                new Case("CAST(p999999 AS DECIMAL(3, 1))", 99.9),
+                new Case("CAST(p999999 AS DECIMAL(4, 2))", 99.99),
+                new Case("CAST(pneg9996 AS DECIMAL(3, 1))", -99.9),
+                new Case("CAST(pdot99 AS DECIMAL(2, 0))", 0),
+                new Case("CAST(pnegdot5 AS DECIMAL(2, 0))", 0),
+                new Case("CAST(p12345 AS DECIMAL(10, 2))", 12.34),
+                new Case("CAST(p12345 AS DECIMAL(38, 1))", 12.3),
+                new Case("CAST(pnines AS DECIMAL(3, 1))", 0.2),
+                new Case("CAST(pexp AS DECIMAL(3, 1))", exponent),
+                new Case("CAST(p100 AS DECIMAL(3, 1))", ERROR),
+                new Case("CAST(p9996 AS DECIMAL(10, 1)) = 99.9", true),
+                new Case("CAST(ptime AS TIME) = TIME '10:11:12.789'", true),
+                new Case("CAST(ptime AS TIME(3)) = TIME '10:11:12.789'", true),
+                new Case("CAST(ptimeup AS TIME) = TIME '10:11:12.789'", true),
+                new Case("CAST(ptimedot AS TIME) = TIME '10:11:12'", true),
+                new Case("CAST(ptimecarry AS TIME)", ERROR),
+                new Case("CAST(pts AS TIMESTAMP)", Timestamp.valueOf("2023-02-03 10:11:12.79")),
+                new Case("CAST(pts AS TIMESTAMP(3))", Timestamp.valueOf("2023-02-03 10:11:12.79")),
+                new Case("CAST(ptshalf AS TIMESTAMP)", Timestamp.valueOf("2023-02-03 10:11:12.789")),
+                new Case("CAST(ptsold AS TIMESTAMP)", Timestamp.valueOf("1960-02-03 10:11:12.789")),
+                new Case("CAST(ptscarry AS TIMESTAMP)", Timestamp.valueOf("2024-01-01 00:00:00")),
+                new Case("EXTRACT(SECOND FROM CAST(ptsfive AS TIMESTAMP))", 12L),
+                new Case("CAST(ptsfive AS TIMESTAMP) > TIMESTAMP '2023-02-03 10:11:12'", true));
+    }
+
+    /** ASCII whitespace Calcite trims, and Unicode spaces and a control character it does not. */
+    private static final char[] TRIMMED = {'\n', '\r', '\f', '\u000B', '\t'};
+
+    private static final char[] UNTRIMMED = {'\u00A0', '\u2003', '\u3000', '\u0085'};
+
+    private static final String[][] WHITESPACE_VALUES = {
+        {"n", "5"}, {"f", "1.25"}, {"d", "2023-02-03"}, {"t", "10:11:12"}, {"s", "2023-02-03 10:11:12"}
+    };
+
+    private static String whitespaceColumn(String kind, int index, boolean trimmed, boolean leading) {
+        return "w" + kind + (trimmed ? "a" : "u") + index + (leading ? "l" : "r");
+    }
+
+    private static List<Column> whitespaceColumns() {
+        List<Column> columns = new ArrayList<>();
+        for (String[] value : WHITESPACE_VALUES) {
+            for (boolean trimmed : new boolean[] {true, false}) {
+                char[] chars = trimmed ? TRIMMED : UNTRIMMED;
+                for (int i = 0; i < chars.length; i++) {
+                    for (boolean leading : new boolean[] {true, false}) {
+                        String text = leading ? chars[i] + value[1] : value[1] + chars[i];
+                        columns.add(new Column(
+                                whitespaceColumn(value[0], i, trimmed, leading), "VARCHAR(30)", "'" + text + "'"));
+                    }
+                }
+            }
+        }
+        columns.add(new Column("wctl", "VARCHAR(30)", "'\u00015'"));
+        return columns;
+    }
+
+    private List<Case> whitespaceCases() {
+        List<Case> cases = new ArrayList<>();
+        for (String[] value : WHITESPACE_VALUES) {
+            for (boolean trimmed : new boolean[] {true, false}) {
+                int count = trimmed ? TRIMMED.length : UNTRIMMED.length;
+                for (int i = 0; i < count; i++) {
+                    char c = trimmed ? TRIMMED[i] : UNTRIMMED[i];
+                    for (boolean leading : new boolean[] {true, false}) {
+                        String column = whitespaceColumn(value[0], i, trimmed, leading);
+                        for (String[] target : whitespaceTargets(value[0])) {
+                            Object expected = trimmed ? whitespaceValue(value[0], c, leading, target[1]) : ERROR;
+                            cases.add(new Case("CAST(" + column + " AS " + target[0] + ")", expected));
+                        }
+                    }
+                }
+            }
+        }
+        // Calcite trims U+0001 from a number; the warehouses but H2 fail it
+        cases.add(new Case("CAST(wctl AS INTEGER)", trimsControlCharactersFromNumbers() ? 5 : ERROR));
+        return cases;
+    }
+
+    private Object whitespaceValue(String kind, char c, boolean leading, String value) {
+        boolean number = kind.equals("n") || kind.equals("f");
+        if (number && leading && c != '\t' && skipsOnlySpaceAndTabBeforeNumbers()) return ERROR;
+        return switch (kind) {
+            case "d" -> Date.valueOf(value);
+            case "t" -> Time.valueOf(value);
+            case "s" -> Timestamp.valueOf(value);
+            default -> value.contains(".") ? (Object) Double.valueOf(value) : (Object) Integer.valueOf(value);
+        };
+    }
+
+    private static String[][] whitespaceTargets(String kind) {
+        return switch (kind) {
+            case "n" -> new String[][] {{"INTEGER", "5"}, {"BIGINT", "5"}, {"DECIMAL(10, 2)", "5"}, {"DOUBLE", "5.0"}};
+            case "f" -> new String[][] {{"DECIMAL(10, 2)", "1.25"}, {"DOUBLE", "1.25"}};
+            case "d" -> new String[][] {{"DATE", "2023-02-03"}};
+            case "t" -> new String[][] {{"TIME", "10:11:12"}};
+            default -> new String[][] {{"TIMESTAMP", "2023-02-03 10:11:12"}};
+        };
+    }
+
+    private List<Case> baseCases() {
         return List.of(
                 new Case("CAST(t AS INTEGER)", ERROR),
                 new Case("CAST(t2 AS INTEGER)", 12),
@@ -110,7 +275,7 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
                 new Case("CAST(bmax AS INTEGER)", ERROR),
                 new Case("CAST(t AS DECIMAL(10, 2))", ERROR),
                 new Case("CAST(t3 AS DECIMAL(10, 2))", 1.5),
-                new Case("CAST(t8 AS DECIMAL(10, 2))", 100),
+                new Case("CAST(t8 AS DECIMAL(10, 2))", castsExponentToDecimal() ? 100 : ERROR),
                 new Case("CAST(t AS DOUBLE)", ERROR),
                 new Case("CAST(t2 AS DOUBLE)", 12),
                 new Case("CAST(t8 AS DOUBLE)", 100),
@@ -130,7 +295,7 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
                 new Case("CAST(dmax AS DECIMAL(3, 1))", 99.9),
                 new Case("CAST(dmin AS DECIMAL(3, 1))", -99.9),
                 new Case("CAST(dnear AS DECIMAL(3, 1))", 99.9),
-                new Case("CAST(t8 AS DECIMAL(3, 0))", 100),
+                new Case("CAST(t8 AS DECIMAL(3, 0))", castsExponentToDecimal() ? 100 : ERROR),
                 new Case("CAST(imax AS DECIMAL(10, 0))", 2147483647),
                 // numbers Calcite does not read
                 new Case("CAST(hex AS INTEGER)", ERROR),

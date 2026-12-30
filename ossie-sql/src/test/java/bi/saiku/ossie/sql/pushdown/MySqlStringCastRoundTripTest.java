@@ -31,4 +31,14 @@ class MySqlStringCastRoundTripTest extends StringCastRoundTripContract {
     protected List<Case> cases() {
         return withCases(List.of(new Case("CAST(dbig AS DOUBLE)", ERROR), new Case("CAST(infinity AS DOUBLE)", ERROR)));
     }
+
+    @Override
+    protected boolean skipsOnlySpaceAndTabBeforeNumbers() {
+        return true;
+    }
+
+    @Override
+    protected boolean castsExponentToDecimal() {
+        return false;
+    }
 }

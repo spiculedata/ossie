@@ -18,6 +18,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
@@ -150,6 +151,15 @@ public abstract class NumericCastContract {
         return "DECIMAL(20, 0)";
     }
 
+    /**
+     * Whether a string with an exponent casts to a DECIMAL. MySQL, MariaDB and DuckDB cast a
+     * DECIMAL from the string's digits (their own casts round), so one with an exponent fails
+     * there, with a clear error, rather than return a rounded value.
+     */
+    protected boolean castsExponentToDecimal() {
+        return true;
+    }
+
     protected String doubleType() {
         return "DOUBLE";
     }
@@ -194,8 +204,13 @@ public abstract class NumericCastContract {
                     String sql =
                             "SELECT CAST(\"s\" AS " + TYPES.get(t) + ") FROM \"edge_vals\" WHERE \"id\" = " + (i + 1);
                     String label = "CAST('" + c.text() + "' AS " + TYPES.get(t) + ")";
-                    check(failures, "executeSql " + label, c.results()[t], TYPES.get(t), () -> first(engine, sql));
-                    check(failures, "factory " + label, c.results()[t], TYPES.get(t), () -> first(factory, sql));
+                    String result = c.results()[t];
+                    boolean exponentFails = TYPES.get(t).startsWith("DECIMAL")
+                            && c.text().toLowerCase(Locale.ROOT).contains("e")
+                            && !castsExponentToDecimal();
+                    String expected = exponentFails && !result.equals(ERR) ? "~" + result : result;
+                    check(failures, "executeSql " + label, expected, TYPES.get(t), () -> first(engine, sql));
+                    check(failures, "factory " + label, expected, TYPES.get(t), () -> first(factory, sql));
                 }
             }
             for (String[] n : NUMBERS) {

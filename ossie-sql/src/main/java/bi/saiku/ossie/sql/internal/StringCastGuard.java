@@ -17,15 +17,8 @@ import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexUtil;
-import org.apache.calcite.sql.SqlCall;
-import org.apache.calcite.sql.SqlFunction;
-import org.apache.calcite.sql.SqlFunctionCategory;
-import org.apache.calcite.sql.SqlKind;
-import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.fun.SqlCastFunction;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
-import org.apache.calcite.sql.type.OperandTypes;
-import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeUtil;
@@ -60,11 +53,8 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * <ul>
  *   <li>for a date or time type, its cast is not NULL (MySQL's verdict on a day that does not
  *       exist);
- *   <li>for DECIMAL(p, s), its value read as a DECIMAL(65, w) with w > s, {@code ABS(CAST(s AS
- *       DECIMAL(65, w)))}, is below 10^(p - s) - 0.5 * 10^-s, so that it does not round to a value
- *       with more than p - s integer digits. MySQL clamps too large a value, also when it reads it
- *       as a DECIMAL(65, w), to a value that fails the check. A string with more than w fractional
- *       digits within 0.5 * 10^-w of the bound fails although it rounds into range;
+ *   <li>for a timestamp, a value Calcite rounds to milliseconds into year 10000 fails: MySQL
+ *       returns NULL for it;
  *   <li>for a floating-point type, the absolute value of its cast is below the largest DOUBLE:
  *       Calcite's result for a larger value is infinite, which MySQL cannot return (a string that is
  *       exactly the largest DOUBLE fails).
@@ -76,13 +66,16 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * THEN NULL WHEN NOT <pattern> THEN <error> WHEN CAST(s AS DECIMAL(38, 0)) BETWEEN <min> AND <max>
  * THEN CAST(s AS type) ELSE <error> END}. The pattern is tested first, so the DECIMAL cast only sees
  * digits. Postgres checks the range itself. H2 reads numbers as Calcite does and is not guarded.
+ *
+ * <p>A DECIMAL's pattern on MySQL and DuckDB accepts at most p - s integer digits and no exponent
+ * (their casts round, so the value is converted from its digits, {@link CastConversions}); a
+ * DECIMAL, TIME or TIMESTAMP is converted as {@link CastConversions} describes on every warehouse.
+ * A time Calcite rounds to 24:00:00 ({@code '23:59:59.9995'}) fails on every warehouse.
  */
 final class StringCastGuard {
 
-    /** MySQL's largest DECIMAL precision and scale. */
+    /** MySQL's largest DECIMAL precision. */
     private static final int MYSQL_MAX_PRECISION = 65;
-
-    private static final int MYSQL_MAX_SCALE = 30;
 
     /** Builds the guard; its DECIMALs go up to MySQL's 65 digits, so a bound of any target fits. */
     private static final RexBuilder REX = new RexBuilder(new JavaTypeFactoryImpl(new RelDataTypeSystemImpl() {
@@ -109,6 +102,16 @@ final class StringCastGuard {
 
     private static final BigDecimal LARGEST_DOUBLE = new BigDecimal(Double.toString(Double.MAX_VALUE));
 
+    /**
+     * A time Calcite rounds to 24:00:00, which it keeps as such (it is not equal to 00:00:00) and
+     * no warehouse has (MySQL: 24:00:00 is a valid TIME, not midnight).
+     */
+    private static final CastFormats.Format TIME_CARRY = new CastFormats.Format("23:59:59[.]999[5-9]", false);
+
+    /** A timestamp Calcite rounds into year 10000, where MySQL returns NULL. */
+    private static final CastFormats.Format TIMESTAMP_CARRY =
+            new CastFormats.Format("9999-12-31 23:59:59[.]999[5-9]", false);
+
     private static final String MESSAGE = "Invalid character value for CAST to %s: ";
 
     /** The cast inside the guard; a distinct operator so the guard is not applied to it again. */
@@ -126,13 +129,13 @@ final class StringCastGuard {
         RexNode value = call.getOperands().get(0);
         if (!SqlTypeFamily.CHARACTER.contains(value.getType())) return DecimalCastGuard.prepare(call, engine);
         RelDataType target = call.getType();
-        Check check = check(target.getSqlTypeName(), engine);
-        if (check == null) return rex;
-        RexNode cast = REX.makeCall(target, GUARDED_CAST, List.of(NumericTruncation.operand(value, target, engine)));
-        RexNode matches = REX.makeCall(
-                bool(),
-                CastFormats.matcher(engine),
-                List.of(value, REX.makeLiteral(CastFormats.pattern(check.pattern(), engine))));
+        if (engine == TargetEngine.OTHER) return rex;
+        CastConversions.Conversion conversion = CastConversions.convert(REX, value, target, engine, GUARDED_CAST);
+        Check check = check(target, engine);
+        if (check == null) return conversion == null ? rex : conversion.value();
+        RexNode plainCast = conversion == null ? REX.makeCall(target, GUARDED_CAST, List.of(value)) : conversion.cast();
+        RexNode cast = conversion == null ? plainCast : conversion.value();
+        RexNode matches = matches(value, CastFormats.pattern(check.format(), engine), engine);
         String message =
                 String.format(Locale.ROOT, MESSAGE, target.getSqlTypeName().getName());
         RexNode error = error(engine, message, value, target);
@@ -147,13 +150,21 @@ final class StringCastGuard {
         }
         List<RexNode> conditions = new ArrayList<>(List.of(matches));
         switch (check.extra()) {
-            case CAST_NOT_NULL -> conditions.add(REX.makeCall(SqlStdOperatorTable.IS_NOT_NULL, cast));
-            case DECIMAL_RANGE -> conditions.add(decimalInRange(value, target));
+            case CAST_NOT_NULL -> conditions.add(REX.makeCall(SqlStdOperatorTable.IS_NOT_NULL, plainCast));
             case FINITE -> conditions.add(below(cast, REX.makeApproxLiteral(LARGEST_DOUBLE)));
             default -> {}
         }
+        CastFormats.Format carry = carry(target.getSqlTypeName(), engine);
+        if (carry != null) {
+            RexNode carries = matches(value, CastFormats.prefix(carry, engine), engine);
+            conditions.add(REX.makeCall(SqlStdOperatorTable.NOT, carries));
+        }
         RexNode valid = RexUtil.composeConjunction(REX, conditions);
         return REX.makeCall(target, SqlStdOperatorTable.CASE, List.of(isNull, nullValue, valid, cast, error));
+    }
+
+    private static RexNode matches(RexNode value, String pattern, TargetEngine engine) {
+        return REX.makeCall(bool(), CastFormats.matcher(engine), List.of(value, REX.makeLiteral(pattern)));
     }
 
     /**
@@ -188,7 +199,8 @@ final class StringCastGuard {
     /** {@code CAST(value AS DECIMAL(38, 0)) BETWEEN <min> AND <max>} for integer type {@code type}. */
     private static RexNode inRange(RexNode value, SqlTypeName type) {
         RelDataType decimal = REX.getTypeFactory().createSqlType(SqlTypeName.DECIMAL, RANGE_PRECISION, 0);
-        RexNode number = REX.makeCall(decimal, decimalCast(RANGE_PRECISION, 0), List.of(value));
+        RexNode number =
+                REX.makeCall(decimal, CastConversions.castAs("DECIMAL(" + RANGE_PRECISION + ", 0)"), List.of(value));
         BigDecimal[] bounds = INTEGER_BOUNDS.get(type);
         return REX.makeCall(
                 SqlStdOperatorTable.AND,
@@ -197,40 +209,27 @@ final class StringCastGuard {
                 REX.makeCall(SqlStdOperatorTable.LESS_THAN_OR_EQUAL, number, REX.makeExactLiteral(bounds[1], decimal)));
     }
 
-    /**
-     * {@code ABS(CAST(value AS DECIMAL(65, w))) < bound}: {@code value} rounds to a value that fits
-     * {@code target}, a DECIMAL(p, s) (see the class comment).
-     */
-    private static RexNode decimalInRange(RexNode value, RelDataType target) {
-        int integerDigits = target.getPrecision() - target.getScale();
-        int scale = target.getScale();
-        int wideScale = Math.max(scale, Math.min(MYSQL_MAX_SCALE, MYSQL_MAX_PRECISION - 1 - integerDigits));
-        BigDecimal limit = BigDecimal.TEN.pow(integerDigits);
-        BigDecimal bound =
-                wideScale > scale ? limit.subtract(new BigDecimal("5").scaleByPowerOfTen(-scale - 1)) : limit;
-        RelDataType wide = REX.getTypeFactory().createSqlType(SqlTypeName.DECIMAL, MYSQL_MAX_PRECISION, wideScale);
-        RexNode number = REX.makeCall(wide, decimalCast(MYSQL_MAX_PRECISION, wideScale), List.of(value));
-        return below(number, REX.makeExactLiteral(bound));
-    }
-
     /** {@code ABS(number) < bound}. */
     private static RexNode below(RexNode number, RexNode bound) {
         return REX.makeCall(SqlStdOperatorTable.LESS_THAN, REX.makeCall(SqlStdOperatorTable.ABS, number), bound);
     }
 
-    /** How a string is checked before it is cast to {@code type} on {@code engine}, or null if not. */
-    private static @Nullable Check check(SqlTypeName type, TargetEngine engine) {
+    /** How a string is checked before it is cast to {@code target} on {@code engine}, or null if not. */
+    private static @Nullable Check check(RelDataType target, TargetEngine engine) {
+        SqlTypeName type = target.getSqlTypeName();
+        CastFormats.Format digits = CastFormats.decimal(target.getPrecision() - target.getScale());
         return switch (engine) {
             case MYSQL ->
                 switch (type) {
                     case TINYINT, SMALLINT, INTEGER, BIGINT -> new Check(CastFormats.INTEGER, Extra.INTEGER_RANGE);
-                    case DECIMAL -> new Check(CastFormats.NUMBER, Extra.DECIMAL_RANGE);
+                    case DECIMAL -> new Check(digits, Extra.NONE);
                     case FLOAT, REAL, DOUBLE -> new Check(CastFormats.NUMBER, Extra.FINITE);
                     default -> datetime(type, Extra.CAST_NOT_NULL);
                 };
             case DUCKDB ->
                 switch (type) {
                     case TINYINT, SMALLINT, INTEGER, BIGINT -> new Check(CastFormats.INTEGER, Extra.INTEGER_RANGE);
+                    case DECIMAL -> new Check(digits, Extra.NONE);
                     default -> numberOrDatetime(type);
                 };
             case POSTGRES ->
@@ -260,6 +259,12 @@ final class StringCastGuard {
         };
     }
 
+    /** The values of {@code type} that fail because of the millisecond Calcite rounds up, or null. */
+    private static CastFormats.@Nullable Format carry(SqlTypeName type, TargetEngine engine) {
+        if (type == SqlTypeName.TIME) return TIME_CARRY;
+        return type == SqlTypeName.TIMESTAMP && engine == TargetEngine.MYSQL ? TIMESTAMP_CARRY : null;
+    }
+
     private static BigDecimal[] bounds(long min, long max) {
         return new BigDecimal[] {BigDecimal.valueOf(min), BigDecimal.valueOf(max)};
     }
@@ -268,38 +273,16 @@ final class StringCastGuard {
         return REX.getTypeFactory().createSqlType(SqlTypeName.BOOLEAN);
     }
 
-    /**
-     * {@code CAST(x AS DECIMAL(precision, scale))} as a function: Calcite drops a cast of a string
-     * compared with a number when the dialect coerces types implicitly, and MySQL would then compare
-     * the string as a DOUBLE, which cannot tell 9223372036854775807 from 9223372036854775808. The
-     * type is written as given, beyond the type system's DECIMAL precision.
-     */
-    private static SqlFunction decimalCast(int precision, int scale) {
-        return new SqlFunction(
-                "CAST", SqlKind.OTHER_FUNCTION, ReturnTypes.ARG0, null, OperandTypes.ANY, SqlFunctionCategory.NUMERIC) {
-            @Override
-            public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-                SqlWriter.Frame frame = writer.startFunCall("CAST");
-                call.operand(0).unparse(writer, 0, 0);
-                writer.sep("AS");
-                writer.keyword("DECIMAL(" + precision + ", " + scale + ")");
-                writer.endFunCall(frame);
-            }
-        };
-    }
-
     /** What, besides the pattern, a string must pass. */
     private enum Extra {
         NONE,
         /** The integer type's range, tested after the pattern. */
         INTEGER_RANGE,
-        /** MySQL: the DECIMAL(p, s) range. */
-        DECIMAL_RANGE,
         /** MySQL: a finite DOUBLE. */
         FINITE,
-        /** MySQL: the cast is not NULL. */
+        /** MySQL: the cast is not NULL, and Calcite's milliseconds do not carry out of range. */
         CAST_NOT_NULL
     }
 
-    private record Check(String pattern, Extra extra) {}
+    private record Check(CastFormats.Format format, Extra extra) {}
 }

@@ -34,4 +34,9 @@ class MariaDbNumericCastTest extends NumericCastContract {
     protected String wideDecimalType() {
         return "DECIMAL(20, 0) UNSIGNED";
     }
+
+    @Override
+    protected boolean castsExponentToDecimal() {
+        return false;
+    }
 }
