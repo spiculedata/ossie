@@ -90,7 +90,25 @@ public final class OssieSqlDialects {
                 public RexNode prepareUnparse(RexNode rex) {
                     return DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex));
                 }
+
+                @Override
+                public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                    if (!SimilarToUnparse.unparse(writer, call, leftPrec, rightPrec, SimilarToUnparse.Flavor.RE2))
+                        super.unparseCall(writer, call, leftPrec, rightPrec);
+                }
             };
+
+    /**
+     * Legacy documents on DuckDB: Calcite's default Postgres dialect, with {@code SIMILAR TO} written
+     * as a regular expression with Calcite's meaning ({@link SimilarToUnparse}).
+     */
+    static final SqlDialect DUCKDB_LEGACY = new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT) {
+        @Override
+        public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+            if (!SimilarToUnparse.unparse(writer, call, leftPrec, rightPrec, SimilarToUnparse.Flavor.RE2))
+                super.unparseCall(writer, call, leftPrec, rightPrec);
+        }
+    };
 
     /**
      * H2 with its default DEFAULT_NULL_ORDERING=LOW; {@code FLOOR(d TO unit)} as H2's DATE_TRUNC; a
@@ -118,7 +136,7 @@ public final class OssieSqlDialects {
         TargetEngine engine = TargetEngine.fromJdbcUrl(jdbcUrl);
         if (!PortableExpressions.usesOssieSemantics(documentVersion)) {
             return switch (engine) {
-                case DUCKDB -> metaData -> PostgresqlSqlDialect.DEFAULT;
+                case DUCKDB -> metaData -> DUCKDB_LEGACY;
                 case MYSQL -> OssieMysqlSqlDialect::create;
                 case POSTGRES -> OssieSqlDialects::legacyPostgres;
                 case H2 -> OssieSqlDialects::legacyH2;
@@ -208,12 +226,14 @@ public final class OssieSqlDialects {
         };
     }
 
-    private static SqlDialect postgresNoLikeEscape(SqlDialect.Context context) {
+    static SqlDialect postgresNoLikeEscape(SqlDialect.Context context) {
         return new PostgresqlSqlDialect(context) {
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-                if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))
-                    super.unparseCall(writer, call, leftPrec, rightPrec);
+                if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
+                if (SimilarToUnparse.unparse(writer, call, leftPrec, rightPrec, SimilarToUnparse.Flavor.POSTGRES))
+                    return;
+                super.unparseCall(writer, call, leftPrec, rightPrec);
             }
         };
     }
