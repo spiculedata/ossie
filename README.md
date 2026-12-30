@@ -383,7 +383,10 @@ A dataset `source` may name its schema: `sales.orders` (or
 `catalog.schema.table`, or a `{kind: table, identifier: [...]}` source)
 reads `orders` from schema `sales`; on MySQL, where schemas are
 databases, `sales` names the database. Schema and table names match
-ignoring case. A schema the warehouse does not have makes the dataset
+ignoring case; when two schemas differ only in case (`s2` and `"S2"`),
+the qualifier must spell one exactly, or the query fails. A qualified
+source is read with the warehouse login's privileges, so it can only
+reach schemas that login can read. A schema the warehouse does not have makes the dataset
 missing (queries reading it fail naming the source); before 0.2.0 the
 qualifier was ignored and the table was read from the default schema.
 Two datasets may not read tables of one name from different schemas.

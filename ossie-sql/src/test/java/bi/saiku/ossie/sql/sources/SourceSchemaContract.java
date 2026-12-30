@@ -90,6 +90,21 @@ public abstract class SourceSchemaContract {
         st.execute("INSERT INTO " + otherSchema() + ".sq_src VALUES (3), (4)");
     }
 
+    /**
+     * Creates schemas {@code "sq_case"} (total 5) and {@code "SQ_CASE"} (total 9), each with an
+     * {@code sq_src}, and returns true; false where schema names cannot differ only in case.
+     */
+    protected boolean createCaseTwinSchemas(Statement st) throws SQLException {
+        for (String[] twin : new String[][] {{"sq_case", "2, 3"}, {"SQ_CASE", "4, 5"}}) {
+            String schema = "\"" + twin[0] + "\"";
+            st.execute("CREATE SCHEMA IF NOT EXISTS " + schema);
+            st.execute("DROP TABLE IF EXISTS " + schema + ".sq_src");
+            st.execute("CREATE TABLE " + schema + ".sq_src (v INT)");
+            st.execute("INSERT INTO " + schema + ".sq_src VALUES (" + twin[1].replace(", ", "), (") + ")");
+        }
+        return true;
+    }
+
     @BeforeAll
     void seed() throws SQLException {
         try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
@@ -135,6 +150,40 @@ public abstract class SourceSchemaContract {
         try (Connection c = factoryConnection(doc, version)) {
             assertError(() -> total(c));
         }
+    }
+
+    /**
+     * Two schemas whose names differ only in case: a qualifier that matches one exactly reads it, and
+     * one that matches neither exactly is an error rather than a guess between them.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void aQualifierMatchingTwoSchemasOnlyIgnoringCaseIsAnError(String version) throws Exception {
+        boolean created;
+        try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
+                Statement st = c.createStatement()) {
+            created = createCaseTwinSchemas(st);
+        }
+        org.junit.jupiter.api.Assumptions.assumeTrue(created, "schema names cannot differ only in case here");
+        assertTotals(doc(version, "{kind: table, identifier: [sq_case, sq_src]}"), version, 5);
+        assertTotals(doc(version, "{kind: table, identifier: [SQ_CASE, sq_src]}"), version, 9);
+        String doc = doc(version, "Sq_Case.sq_src");
+        try (OssieEngine engine = engine(doc)) {
+            assertCaseError(() -> shelfTotal(engine, version));
+            assertCaseError(() -> engine.executeSql("SELECT SUM(\"v\") FROM \"d\""));
+        }
+        try (Connection c = factoryConnection(doc, version)) {
+            assertCaseError(() -> total(c));
+        }
+    }
+
+    private static void assertCaseError(Executable query) {
+        Throwable e = assertThrows(Exception.class, query);
+        StringBuilder messages = new StringBuilder();
+        for (Throwable t = e; t != null; t = t.getCause())
+            messages.append(t.getMessage()).append('\n');
+        String text = messages.toString();
+        assertTrue(text.contains("Sq_Case") && text.contains("sq_case") && text.contains("SQ_CASE"), text);
     }
 
     @org.junit.jupiter.api.Test

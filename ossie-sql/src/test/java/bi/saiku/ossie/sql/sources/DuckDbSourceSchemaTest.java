@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql.sources;
 
 import java.nio.file.Path;
+import java.sql.Statement;
 import org.junit.jupiter.api.io.TempDir;
 
 class DuckDbSourceSchemaTest extends SourceSchemaContract {
@@ -20,5 +21,11 @@ class DuckDbSourceSchemaTest extends SourceSchemaContract {
     @Override
     protected String otherSchema() {
         return "sq_other";
+    }
+
+    /** Schema names here cannot differ only in case. */
+    @Override
+    protected boolean createCaseTwinSchemas(Statement st) {
+        return false;
     }
 }

@@ -11,6 +11,7 @@ import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -175,16 +176,27 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
     }
 
     /** The value of {@code column} equal to {@code name}, else the one equal ignoring case; null if none. */
+    /**
+     * The value of {@code column} in {@code rows} equal to {@code name}, else the one equal to it
+     * ignoring case, else null.
+     *
+     * @throws IllegalStateException when there is no exact match and several match ignoring case
+     *     (schemas {@code s2} and {@code "S2"} for {@code S2x}): reading either would be a guess
+     */
     private static String match(ResultSet rows, String column, String name) throws SQLException {
-        String ignoringCase = null;
+        List<String> ignoringCase = new ArrayList<>();
         try (rows) {
             while (rows.next()) {
                 String value = rows.getString(column);
                 if (name.equals(value)) return value;
-                if (ignoringCase == null && name.equalsIgnoreCase(value)) ignoringCase = value;
+                if (name.equalsIgnoreCase(value) && !ignoringCase.contains(value)) ignoringCase.add(value);
             }
         }
-        return ignoringCase;
+        if (ignoringCase.size() > 1) {
+            throw new IllegalStateException("Ossie source qualifier '" + name + "' matches the warehouse schemas "
+                    + ignoringCase + " ignoring case and none exactly; write the schema name with its exact case");
+        }
+        return ignoringCase.isEmpty() ? null : ignoringCase.get(0);
     }
 
     /** The tables of the schema that the model reads {@code qualifier}'s tables from; null if none. */

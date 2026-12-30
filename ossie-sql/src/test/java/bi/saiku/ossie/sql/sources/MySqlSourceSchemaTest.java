@@ -42,4 +42,10 @@ class MySqlSourceSchemaTest extends SourceSchemaContract {
 
     @Override
     protected void createOtherSchema(Statement st) throws SQLException {}
+
+    /** Schema names here cannot differ only in case. */
+    @Override
+    protected boolean createCaseTwinSchemas(Statement st) {
+        return false;
+    }
 }
