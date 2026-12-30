@@ -25,8 +25,9 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
  *       fraction for an integer type, is outside the type's range, or has more places or digits than
  *       the DECIMAL holds (not checked for an operand of a comparison the warehouse evaluates);
  *   <li>a value bound to a numeric parameter is not a number, such as the string {@code 'abc'};
- *   <li>a date or time value is bound to a parameter the warehouse receives: Calcite passes it on as
- *       its internal number (days or milliseconds), which warehouses refuse or compare as a number.
+ *   <li>a date or time value is bound to a parameter that an unrecognised warehouse receives: Calcite
+ *       passes it on as its internal number (days or milliseconds), which warehouses refuse or
+ *       compare as a number. Recognised warehouses receive it as text ({@link DatetimeParameters}).
  * </ul>
  */
 public final class ParameterValues {

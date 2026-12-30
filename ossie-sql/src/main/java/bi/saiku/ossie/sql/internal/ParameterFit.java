@@ -31,10 +31,12 @@ import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.runtime.Hook;
 import org.apache.calcite.schema.Table;
+import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.tools.Program;
 import org.apache.calcite.tools.Programs;
 import org.apache.calcite.util.Holder;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * Refuses a bound parameter value that the statement would not use as bound. Calcite types {@code
@@ -83,14 +85,16 @@ public final class ParameterFit {
         @Override
         public void visit(RelNode node, int ordinal, RelNode parent) {
             if (node instanceof TableScan scan && isOssieTable(scan)) isOssie = true;
-            boolean pushed = node.getConvention() instanceof JdbcConvention;
+            SqlDialect dialect = node.getConvention() instanceof JdbcConvention jdbc ? jdbc.dialect : null;
+            boolean pushed = dialect != null;
             List<RexNode> limits = pushed && node instanceof Sort sort ? limits(sort) : List.of();
             node.accept(new RexShuttle() {
                 @Override
                 public RexNode visitCall(RexCall call) {
                     if (!pushed || !call.isA(SqlKind.COMPARISON)) return super.visitCall(call);
                     for (RexNode operand : call.getOperands()) {
-                        if (operand instanceof RexDynamicParam param) add(param, ParameterValues.Role.COMPARED, pushed);
+                        if (operand instanceof RexDynamicParam param)
+                            add(param, ParameterValues.Role.COMPARED, dialect);
                         else operand.accept(this);
                     }
                     return call;
@@ -99,14 +103,17 @@ public final class ParameterFit {
                 @Override
                 public RexNode visitDynamicParam(RexDynamicParam param) {
                     boolean isLimit = limits.stream().anyMatch(param::equals);
-                    add(param, isLimit ? ParameterValues.Role.LIMIT : ParameterValues.Role.VALUE, pushed);
+                    add(param, isLimit ? ParameterValues.Role.LIMIT : ParameterValues.Role.VALUE, dialect);
                     return param;
                 }
             });
             super.visit(node, ordinal, parent);
         }
 
-        private void add(RexDynamicParam param, ParameterValues.Role role, boolean pushed) {
+        /** @param dialect the dialect of the pushed-down SQL {@code param} is in, or null when Calcite reads it */
+        private void add(RexDynamicParam param, ParameterValues.Role role, @Nullable SqlDialect dialect) {
+            // A datetime the dialect marks reaches the warehouse as text, not as Calcite's number.
+            boolean pushed = dialect != null && !DatetimeParameters.isMarkedBy(dialect, param);
             ParameterValues.Use use = ParameterValues.Use.of(param.getIndex(), param.getType(), role, pushed);
             if (use != null) uses.merge(use.index(), use, ParameterValues.Use::merge);
         }

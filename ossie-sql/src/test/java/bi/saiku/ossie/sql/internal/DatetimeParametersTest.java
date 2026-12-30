@@ -5,7 +5,9 @@
 package bi.saiku.ossie.sql.internal;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.SQLException;
 import java.sql.Timestamp;
@@ -13,6 +15,11 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.Arrays;
 import java.util.List;
+import org.apache.calcite.rex.RexBuilder;
+import org.apache.calcite.rex.RexDynamicParam;
+import org.apache.calcite.sql.SqlDialect;
+import org.apache.calcite.sql.dialect.AnsiSqlDialect;
+import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.junit.jupiter.api.Test;
 
@@ -32,6 +39,20 @@ class DatetimeParametersTest {
         String sql = "SELECT '?', \"a?\", `b?`, 'it''s ?' /* ossie:date */ FROM t /* other ? */ WHERE x = ?"
                 + " AND y = /* ossie:date */ 1 + ?";
         assertEquals(Arrays.asList(null, null), DatetimeParameters.parameterKinds(sql));
+    }
+
+    /** An unrecognised warehouse receives Calcite's number, so {@link ParameterFit} still refuses it. */
+    @Test
+    void onlyRecognisedWarehousesGetDatetimesAsText() {
+        SqlTypeFactoryImpl types = new SqlTypeFactoryImpl(OssieTypeSystem.INSTANCE);
+        RexDynamicParam date = new RexBuilder(types).makeDynamicParam(types.createSqlType(SqlTypeName.DATE), 0);
+        RexDynamicParam number = new RexBuilder(types).makeDynamicParam(types.createSqlType(SqlTypeName.BIGINT), 0);
+        for (SqlDialect dialect :
+                List.of(OssieSqlDialects.H2, OssieSqlDialects.DUCKDB, OssieSqlDialects.LEGACY_DUCKDB)) {
+            assertTrue(DatetimeParameters.isMarkedBy(dialect, date));
+            assertFalse(DatetimeParameters.isMarkedBy(dialect, number));
+        }
+        assertFalse(DatetimeParameters.isMarkedBy(AnsiSqlDialect.DEFAULT, date));
     }
 
     @Test

@@ -293,7 +293,7 @@ final class MillisecondTruncation {
      * {@code x} truncated to {@code digits} fractional second digits, written for one warehouse.
      * Operands: the time or timestamp, the digits, and whether it is a TIME.
      */
-    static final class TruncateFraction extends SqlFunction {
+    static final class TruncateFraction extends SqlFunction implements UntypedPassThrough {
         private final TargetEngine engine;
 
         TruncateFraction(TargetEngine engine) {

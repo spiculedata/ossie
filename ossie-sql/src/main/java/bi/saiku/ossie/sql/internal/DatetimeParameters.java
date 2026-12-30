@@ -11,7 +11,9 @@ import java.util.Locale;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexDynamicParam;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.sql.SqlCall;
+import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlFunction;
 import org.apache.calcite.sql.SqlFunctionCategory;
 import org.apache.calcite.sql.SqlKind;
@@ -55,6 +57,22 @@ final class DatetimeParameters {
         int precision = param.getType().getPrecision();
         boolean isCoarser = type != SqlTypeName.DATE && precision >= 0 && precision < MillisecondTruncation.MAX_DIGITS;
         return isCoarser ? MillisecondTruncation.truncation(engine, param.getType(), marked, precision) : marked;
+    }
+
+    /**
+     * Whether SQL written by {@code dialect} marks {@code param}, so that its value is bound as text. A
+     * dialect without that step (an unrecognised warehouse's) binds Calcite's number for it.
+     */
+    static boolean isMarkedBy(SqlDialect dialect, RexDynamicParam param) {
+        boolean[] found = {false};
+        dialect.prepareUnparse(param).accept(new RexShuttle() {
+            @Override
+            public RexNode visitCall(RexCall call) {
+                if (call instanceof Marked) found[0] = true;
+                return super.visitCall(call);
+            }
+        });
+        return found[0];
     }
 
     /** The marked parameter, with the parameter's type. */
