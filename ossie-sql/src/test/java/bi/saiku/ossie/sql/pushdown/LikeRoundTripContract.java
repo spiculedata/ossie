@@ -21,6 +21,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -154,6 +155,82 @@ public abstract class LikeRoundTripContract {
                 assertEquals(complement(expected), ids(engine.executeSql(notLike)), "NOT LIKE " + pattern);
             }
         }
+    }
+
+    /**
+     * {@code [SIMILAR TO pattern, ids it matches]}, as Calcite evaluates them: no escape character,
+     * {@code %} and {@code _} as in LIKE, {@code | * + ? ( ) [ ]} as in a regular expression.
+     */
+    private static final Object[][] SIMILAR_CASES = {
+        {"a\\_b", List.of(4, 5)},
+        {"a_b", List.of(1, 2, 3, 10)},
+        {"a%b", List.of(1, 2, 3, 4, 5, 10, 11)},
+        {"100\\%", List.of(7)},
+        {"C:\\Users\\%", List.of(8)},
+        {"a(x|!)b", List.of(3, 10)},
+        {"[ab]%", List.of(1, 2, 3, 4, 5, 10, 11)},
+        {"(a|5)%!%", List.of(10, 11, 12)},
+        {"a!_b", List.of(11)},
+        {"a*b", List.of()},
+        {"a.b", List.of(1, 2, 3, 10)},
+    };
+
+    /** Whether the warehouse runs SIMILAR TO (H2 and MySQL reject it, which is an error, not a wrong value). */
+    protected boolean runsSimilarTo() {
+        return false;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void similarToHasNoDefaultEscape(String version) throws Exception {
+        Assumptions.assumeTrue(runsSimilarTo(), "no SIMILAR TO on this warehouse");
+        String doc = version.equals("0.3.0.dev0") ? CURRENT_DOC : LEGACY_DOC;
+        List<String> failures = new ArrayList<>();
+        try (OssieEngine engine = engine(doc);
+                Connection factory = DriverManager.getConnection(factoryUrl(doc))) {
+            for (Object[] c : SIMILAR_CASES) {
+                String sql = "SELECT \"t\".\"id\" FROM \"like_vals\" AS \"t\" WHERE \"t\".\"v\" SIMILAR TO '" + c[0]
+                        + "' ORDER BY \"t\".\"id\"";
+                List<Integer> expected = castIds(c[1]);
+                try {
+                    List<Integer> viaEngine = ids(engine.executeSql(sql));
+                    List<Integer> viaFactory = ids(factory, sql);
+                    List<Integer> negated = ids(engine.executeSql(sql.replace(" SIMILAR TO ", " NOT SIMILAR TO ")));
+                    if (!expected.equals(viaEngine)) failures.add("executeSql SIMILAR TO " + c[0] + " -> " + viaEngine);
+                    if (!expected.equals(viaFactory)) failures.add("factory SIMILAR TO " + c[0] + " -> " + viaFactory);
+                    if (!complement(expected).equals(negated))
+                        failures.add("NOT SIMILAR TO " + c[0] + " -> " + negated);
+                } catch (Exception e) {
+                    failures.add("SIMILAR TO " + c[0] + " failed: " + rootMessage(e));
+                }
+            }
+            String escaped =
+                    "SELECT \"id\" FROM \"like_vals\" WHERE \"v\" SIMILAR TO 'a!_b' ESCAPE '!' ORDER BY \"id\"";
+            try {
+                List<Integer> viaEscape = ids(engine.executeSql(escaped));
+                if (!List.of(1).equals(viaEscape)) failures.add("SIMILAR TO 'a!_b' ESCAPE '!' -> " + viaEscape);
+            } catch (Exception e) {
+                failures.add("SIMILAR TO 'a!_b' ESCAPE '!' failed: " + rootMessage(e));
+            }
+            String column = "SELECT \"id\" FROM \"like_vals\" WHERE \"v\" SIMILAR TO \"v\"";
+            try {
+                failures.add("SIMILAR TO a column -> " + ids(engine.executeSql(column)) + ", expected an error");
+            } catch (Exception expected) {
+                // A pattern that is not a literal is not pushed down with another meaning.
+            }
+        }
+        assertEquals(List.of(), failures, version);
+    }
+
+    private static String rootMessage(Throwable e) {
+        Throwable t = e;
+        while (t.getCause() != null) t = t.getCause();
+        return String.valueOf(t.getMessage()).lines().findFirst().orElse("");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Integer> castIds(Object ids) {
+        return (List<Integer>) ids;
     }
 
     @ParameterizedTest
