@@ -63,6 +63,11 @@ public abstract class TimestampPrecisionContract {
               - {name: dm, expression: {sql: "DATEDIFF(minute, t1, t2)"}}
               - {name: ds, expression: {sql: "DATEDIFF(second, t1, t2)"}}
               - {name: dd, expression: {sql: "DATEDIFF(day, t1, t2)"}}
+            - name: ts_old
+              source: ts_old
+              primary_key: [id]
+              fields:
+              - {name: id, expression: {sql: "id"}}
             """;
 
     private static final String LEGACY_DOC =
@@ -87,7 +92,19 @@ public abstract class TimestampPrecisionContract {
                 fields:
                 - name: id
                   expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
+              - name: ts_old
+                source: ts_old
+                primary_key: [id]
+                fields:
+                - name: id
+                  expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
             """;
+
+    /**
+     * Days of {@code ts_old}, row id = index + 1: before the Gregorian calendar, inside the ten days
+     * the change skipped, the first Gregorian day, and a modern day.
+     */
+    private static final List<String> HISTORIC_DAYS = List.of("0500-06-01", "1582-10-10", "1582-10-15", "2024-01-01");
 
     @TempDir
     Path modelDir;
@@ -140,6 +157,13 @@ public abstract class TimestampPrecisionContract {
                     + " TIMESTAMP '2024-01-01 10:00:01.200', TIME '10:00:00.600')");
             st.execute("INSERT INTO ts_cast VALUES (3, TIMESTAMP '2024-01-01 23:59:59.700',"
                     + " TIMESTAMP '2024-01-02 00:00:00.100', TIME '23:59:59.700')");
+            st.execute("DROP TABLE IF EXISTS ts_old");
+            st.execute("CREATE TABLE ts_old (id INT, ts " + timestampType() + ", d DATE)");
+            for (int id = 1; id <= HISTORIC_DAYS.size(); id++) {
+                String day = HISTORIC_DAYS.get(id - 1);
+                st.execute(
+                        "INSERT INTO ts_old VALUES (" + id + ", TIMESTAMP '" + day + " 12:00:00', DATE '" + day + "')");
+            }
             for (int i = 0; i < otherTimestampTypes().size(); i++) {
                 String table = "ts_other" + i;
                 st.execute("DROP TABLE IF EXISTS " + table);
@@ -263,6 +287,48 @@ public abstract class TimestampPrecisionContract {
                 ps.setObject(1, java.time.LocalTime.parse("10:00:00.123"));
                 assertEquals(List.of(4L), ids(ps), "setObject LocalTime .123");
                 assertRejected(() -> ps.setObject(1, java.time.LocalTime.parse("10:00:00.1236")), "LocalTime .1236");
+            }
+        }
+    }
+
+    /**
+     * Dates and timestamps before the Gregorian calendar (15 October 1582), and in the ten days it
+     * skipped, bind as the proleptic Gregorian values every warehouse stores, on the engine and the
+     * factory path; a year with more than four digits, which no warehouse reads back, is rejected.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void historicDatesBindExactly(String version) throws Exception {
+        String byTs = "SELECT \"id\" FROM \"ts_old\" WHERE \"ts\" = ? ORDER BY \"id\"";
+        String byD = "SELECT \"id\" FROM \"ts_old\" WHERE \"d\" = ? ORDER BY \"id\"";
+        try (OssieEngine engine = engine(doc(version));
+                Connection c = engine.openConnection();
+                Connection factory = DriverManager.getConnection(factoryUrl(doc(version)))) {
+            for (Connection connection : List.of(c, factory)) {
+                String path = connection == c ? "engine " : "factory ";
+                try (java.sql.PreparedStatement ts = connection.prepareStatement(byTs);
+                        java.sql.PreparedStatement d = connection.prepareStatement(byD)) {
+                    for (int id = 1; id <= HISTORIC_DAYS.size(); id++) {
+                        String day = HISTORIC_DAYS.get(id - 1);
+                        ts.setObject(1, java.time.LocalDateTime.parse(day + "T12:00:00"));
+                        assertEquals(List.of((long) id), ids(ts), path + "LocalDateTime " + day);
+                        ts.setString(1, day + " 12:00:00");
+                        assertEquals(List.of((long) id), ids(ts), path + "setString " + day);
+                        d.setObject(1, java.time.LocalDate.parse(day));
+                        assertEquals(List.of((long) id), ids(d), path + "LocalDate " + day);
+                        d.setString(1, day);
+                        assertEquals(List.of((long) id), ids(d), path + "setString date " + day);
+                    }
+                    // java.sql values are Julian before 1582: valueOf reads its text the same way
+                    ts.setTimestamp(1, java.sql.Timestamp.valueOf("0500-06-01 12:00:00"));
+                    assertEquals(List.of(1L), ids(ts), path + "Timestamp.valueOf 0500-06-01");
+                    d.setDate(1, java.sql.Date.valueOf("0500-06-01"));
+                    assertEquals(List.of(1L), ids(d), path + "Date.valueOf 0500-06-01");
+                    ts.setObject(1, java.time.LocalDateTime.parse("+10000-01-01T00:00:00"));
+                    assertQueryRejected(ts, "year", path + "LocalDateTime +10000");
+                    d.setObject(1, java.time.LocalDate.parse("+10000-01-01"));
+                    assertQueryRejected(d, "year", path + "LocalDate +10000");
+                }
             }
         }
     }
