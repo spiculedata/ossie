@@ -367,6 +367,13 @@ try (var engine = OssieEngine.builder()
 `customers` and `orders` are Ossie datasets, not warehouse tables.
 Calcite's auto-join rule wires the join between them from the
 `relationships` block in the YAML — you don't write the ON clause.
+When it cannot pick one join, the query fails rather than run as a
+cross join: two relationships between one pair of datasets, or
+relationships that link a dataset to more than one of the others (a
+cycle), are errors that ask for an explicit `ON`; so is a relationship
+key column that the source table lacks. Write the joins with `JOIN ...
+ON` in those cases. Datasets that no relationship links are left as
+written, so a comma join of them is a cross join.
 
 Besides the datasets, each connection carries a hidden schema
 `__<model>_jdbc` with the warehouse source tables the model's datasets
@@ -535,15 +542,12 @@ The engine picks one of two modes from the document's `version`:
 - **`0.1.x` / `0.2.0.dev0` — legacy.** A field's
   `expression.dialects.ANSI_SQL` entry is the raw warehouse column (the
   field name when absent), a metric's `ANSI_SQL` text is emitted
-  verbatim, and relationship columns are warehouse columns. Shelf
-  queries keep their previous behaviour: datasets with no relationship
-  path between them are **not** rejected, so they still run as a cross
-  join (wrong totals), and datasets with several join paths are not
-  rejected either; ossie-sql logs a `WARN` from
-  `OssieShelfSqlTranslator` naming the datasets. Add the missing
-  relationship, or move the document to `0.3.0.dev0` to have such
-  queries rejected. Intermediate datasets are not added for legacy
-  documents.
+  verbatim, and relationship columns are warehouse columns. A shelf
+  query whose datasets no chain of relationships joins, or that several
+  equally short join paths could join, fails with `E_NO_PATH` or
+  `E_AMBIGUOUS_PATH` (before 0.2.0 it ran as a cross join that repeated
+  every row; only a `WARN` was logged). Intermediate datasets are not
+  added for legacy documents.
 
 ### What's supported
 

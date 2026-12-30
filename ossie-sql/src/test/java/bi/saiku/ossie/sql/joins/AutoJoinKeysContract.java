@@ -72,6 +72,7 @@ public abstract class AutoJoinKeysContract {
               source: aj_ord
               fields:
               - {name: amount, expression: {sql: amount}}
+              - {name: oid, expression: {sql: id}}
               - {name: cust, expression: {sql: %s}}
               metrics:
               - {name: revenue, expression: {sql: SUM(amount)}}
@@ -95,6 +96,18 @@ public abstract class AutoJoinKeysContract {
 
     private static final String THREE_WAY = "SELECT \"r\".\"label\", SUM(\"o\".\"amount\") AS s"
             + " FROM \"orders\" \"o\", \"customers\" \"c\", \"regions\" \"r\" GROUP BY \"r\".\"label\" ORDER BY 1";
+
+    /** The orders of the three datasets in FROM that the planner sees (each a different chain start). */
+    private static final List<String> THREE_WAY_ORDERS = List.of(
+            "\"regions\" \"r\", \"orders\" \"o\", \"customers\" \"c\"",
+            "\"orders\" \"o\", \"regions\" \"r\", \"customers\" \"c\"",
+            "\"regions\" \"r\", \"customers\" \"c\", \"orders\" \"o\"",
+            "\"orders\" \"o\", \"customers\" \"c\", \"regions\" \"r\"");
+
+    private static String threeWay(String from, String where) {
+        return "SELECT \"r\".\"label\", SUM(\"o\".\"amount\") AS s FROM " + from + where
+                + " GROUP BY \"r\".\"label\" ORDER BY 1";
+    }
 
     protected abstract String jdbcUrl();
 
@@ -149,6 +162,69 @@ public abstract class AutoJoinKeysContract {
             }
         }
         if (version.equals("0.2.0.dev0")) assertMissingKey(() -> legacyShelf(doc));
+    }
+
+    /**
+     * Two relationships between orders and customers: the auto-join cannot pick one, so a comma join
+     * of three datasets fails as the two-dataset join does, whatever the order of FROM.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void twoRelationshipsBetweenAPairAreAnErrorInAThreeWayJoin(String version) throws Exception {
+        String doc = ambiguous(version);
+        for (Connection c : connections(doc, version)) {
+            try (c) {
+                assertAmbiguous(() -> rows(c, TWO_WAY));
+                for (String from : THREE_WAY_ORDERS) assertAmbiguous(() -> rows(c, threeWay(from, "")));
+            }
+        }
+        if (version.equals("0.2.0.dev0")) assertAmbiguous(() -> legacyShelf(doc));
+    }
+
+    /** Control: every order of FROM joins the three datasets on their relationships, filters kept. */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void everyOrderOfAThreeWayJoinJoinsOnTheRelationships(String version) throws Exception {
+        String doc = doc(version, "cust_id");
+        for (Connection c : connections(doc, version)) {
+            try (c) {
+                for (String from : THREE_WAY_ORDERS) {
+                    assertEquals(List.of("East|10", "West|20"), rows(c, threeWay(from, "")), from);
+                    assertEquals(List.of("East|10"), rows(c, threeWay(from, " WHERE \"c\".\"region\" = 'E'")), from);
+                }
+            }
+        }
+    }
+
+    /** A legacy shelf query whose datasets no relationship links fails instead of cross joining. */
+    @org.junit.jupiter.api.Test
+    void aLegacyShelfQueryWithoutAJoinPathIsAnError() throws Exception {
+        String doc = doc("0.2.0.dev0", "cust_id").replaceAll("(?m)^  - \\{name: o_c, .*\n", "");
+        Throwable e = assertThrows(Exception.class, () -> legacyShelf(doc));
+        String text = messages(e);
+        assertTrue(text.contains("customers") && text.contains("orders"), text);
+    }
+
+    private static String ambiguous(String version) {
+        String doc = doc(version, "cust_id");
+        String second = version.equals("0.3.0.dev0")
+                ? "- {name: o_c2, from: orders, to: customers, from_columns: [oid], to_columns: [id]}\n"
+                : "  - {name: o_c2, from: orders, to: customers, from_columns: [id], to_columns: [id]}\n";
+        String marker = version.equals("0.3.0.dev0") ? "- {name: c_r," : "  - {name: c_r,";
+        return doc.replace(marker, second + marker);
+    }
+
+    private static void assertAmbiguous(Executable query) {
+        Throwable e = assertThrows(Exception.class, query);
+        String text = messages(e);
+        assertTrue(text.contains("o_c") && text.contains("o_c2"), text);
+    }
+
+    private static String messages(Throwable e) {
+        StringBuilder messages = new StringBuilder();
+        for (Throwable t = e; t != null; t = t.getCause())
+            messages.append(t.getMessage()).append('\n');
+        return messages.toString();
     }
 
     private static void assertMissingKey(Executable query) {

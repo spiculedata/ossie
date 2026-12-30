@@ -194,10 +194,10 @@ public class OssieAutoJoinRule extends RelOptRule {
      * left-deep join chain against them, using Ossie relationships to derive each pair's ON
      * predicate. The outer Project restricts to the original output columns.
      *
-     * <p>Ambiguity guard: if the collected TableScans include tables with multiple Ossie
-     * relationships between the same pair, we don't guess — the rewrite bails and the user
-     * gets an explicit-ON error. Same policy as the two-way {@link AmbiguousJoinException}
-     * case.
+     * <p>Ambiguity guard: when two Ossie relationships link one pair of the collected datasets,
+     * or relationships link the next dataset to more than one joined dataset, the rewrite throws
+     * {@link AmbiguousJoinException}, as the two-way path does. Bailing out would leave the comma
+     * join as a cross join that repeats every row.
      */
     private void tryCompoundRewrite(RelOptRuleCall call, LogicalJoin join) {
         // Collect all raw TableScans reachable in either subtree — walking past LogicalProject,
@@ -239,19 +239,24 @@ public class OssieAutoJoinRule extends RelOptRule {
             String nextName = List.copyOf(uniqueNames).get(i);
             Relationship relationship = null;
             String linkedName = null;
+            List<String> linkedBy = new ArrayList<>();
             for (String candidate : joinedNames) {
-                Relationship r = pickRelationshipSafe(model, candidate, nextName);
+                // Two relationships between one pair throw, as in the two-way path: bailing out
+                // would leave the comma join as a cross join that repeats every row.
+                Relationship r = pickRelationship(model, candidate, nextName);
                 if (r != null) {
-                    if (relationship != null) {
-                        // Multiple candidates linking the next table into the joined set —
-                        // ambiguous, bail.
-                        return;
-                    }
+                    linkedBy.add(r.getName());
                     relationship = r;
                     linkedName = candidate;
                 }
             }
-            if (relationship == null) return; // no relationship — can't extend the chain
+            if (linkedBy.size() > 1) {
+                // Relationships link the next dataset to more than one joined dataset (a cycle):
+                // there is no single join path to choose, so fail rather than cross join.
+                throw new AmbiguousJoinException(nextName, String.join("/", joinedNames), linkedBy);
+            }
+            // No relationship yet from this start: the planner tries other orders of the scans.
+            if (relationship == null) return;
             int linkedOffset = baseOffsets.get(joinedNames.indexOf(linkedName));
             TableScan linkedScan = uniqueScans.get(joinedNames.indexOf(linkedName));
             RelDataType linkedRow = linkedScan.getRowType();
@@ -361,19 +366,6 @@ public class OssieAutoJoinRule extends RelOptRule {
 
     /** A raw column of an Ossie dataset scan: dataset name plus column ordinal. */
     private record ColumnOrigin(String datasetName, int column) {}
-
-    /**
-     * Wraps {@link #pickRelationship} to return null instead of throwing on ambiguity. The
-     * n-way builder handles ambiguity by bailing at the caller level with more context (which
-     * links to which).
-     */
-    private Relationship pickRelationshipSafe(SemanticModel model, String a, String b) {
-        try {
-            return pickRelationship(model, a, b);
-        } catch (AmbiguousJoinException e) {
-            return null;
-        }
-    }
 
     /**
      * Walk a RelNode subtree collecting every reachable Ossie-backed TableScan. Recognises
