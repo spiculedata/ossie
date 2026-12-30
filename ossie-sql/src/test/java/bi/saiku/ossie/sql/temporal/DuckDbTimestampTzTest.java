@@ -88,7 +88,7 @@ class DuckDbTimestampTzTest {
     private TimeZone originalZone;
 
     @BeforeAll
-    void seed() throws SQLException {
+    void seed() throws Exception {
         originalZone = TimeZone.getDefault();
         try (Connection c = DriverManager.getConnection(jdbcUrl());
                 Statement st = c.createStatement()) {
@@ -97,6 +97,14 @@ class DuckDbTimestampTzTest {
                 st.execute("INSERT INTO tz_vals VALUES (" + i + ", TIMESTAMPTZ '" + INSTANTS.get(i) + "')");
             }
             st.execute("INSERT INTO tz_vals VALUES (" + INSTANTS.size() + ", NULL)");
+        }
+        // Calcite and Avatica keep the JVM's zone from when several of their classes load. Run a query
+        // before the zone changes, or every later test class in this JVM reads its times in this test's.
+        try (OssieEngine engine = OssieEngine.builder()
+                .semanticModelYaml(CURRENT_DOC)
+                .jdbcUrl(jdbcUrl())
+                .build()) {
+            engine.executeSql(RAW_SQL);
         }
     }
 

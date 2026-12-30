@@ -58,6 +58,9 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *       to a unit ({@code FLOOR}/{@code CEIL ... TO}, Ossie's {@code DATE_TRUNC}), the warehouse's
  *       datetime arithmetic, which Ossie's DATE_TRUNC tests pin. On any other untyped value (a
  *       MySQL {@code JSON} plus an interval gave NULL) it is refused;
+ *   <li>comparing such a datetime column with a date, a timestamp, a character literal, a parameter
+ *       or another such column, and its {@code MIN} and {@code MAX} (not as window functions, which Calcite cannot run on it), which the warehouse makes on the
+ *       datetime ({@link UntypedOperands#comparesDatetimes});
  *   <li>an Ossie operator that returns the value at the same warehouse type ({@link
  *       UntypedPassThrough});
  *   <li>every use of a DuckDB {@code UBIGINT}, {@code HUGEINT} or {@code UHUGEINT} column, which
@@ -66,7 +69,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *
  * <p>Everything else is refused with a message naming the statement's untyped columns: casts to
  * other types, other comparisons (with numbers, with other columns, ordering, {@code LIKE}),
- * arithmetic, functions, {@code MIN}, {@code MAX} and every other aggregate. MIN and MAX are refused
+ * arithmetic, functions, {@code MIN}, {@code MAX} and every other aggregate. MIN and MAX are otherwise refused
  * because the warehouse's order of an {@code ENUM} or a {@code JSON} value is not its text's.
  *
  * <p>A comparison of a list, map or structure (a DuckDB {@code STRUCT} or a Postgres array, which
@@ -87,6 +90,9 @@ final class UntypedColumnUses {
     /** Aggregates whose result does not depend on the type of their argument. */
     private static final Set<SqlKind> TYPE_FREE_AGGREGATES =
             Set.of(SqlKind.COUNT, SqlKind.SINGLE_VALUE, SqlKind.ANY_VALUE, SqlKind.GROUPING);
+
+    /** Aggregates that need only an order, which the warehouse has for its datetime types. */
+    private static final Set<SqlKind> ORDER_AGGREGATES = Set.of(SqlKind.MIN, SqlKind.MAX);
 
     private static final Set<SqlKind> EQUALITIES =
             Set.of(SqlKind.EQUALS, SqlKind.NOT_EQUALS, SqlKind.IS_DISTINCT_FROM, SqlKind.IS_NOT_DISTINCT_FROM);
@@ -205,7 +211,10 @@ final class UntypedColumnUses {
             if (!UntypedOperands.isUntyped(
                     input.getRowType().getFieldList().get(arg).getType())) continue;
             String typeName = UntypedOperands.columnTypeName(input, arg);
-            if (!UntypedOperands.isExactInteger(typeName)) {
+            boolean isOrderedDatetime =
+                    ORDER_AGGREGATES.contains(call.getAggregation().getKind())
+                            && UntypedOperands.isDatetimeType(typeName);
+            if (!UntypedOperands.isExactInteger(typeName) && !isOrderedDatetime) {
                 return "the aggregate " + call.getAggregation().getName();
             }
         }
@@ -233,7 +242,9 @@ final class UntypedColumnUses {
                 return UntypedOperands.isUntyped(call.getType()) ? null : "the conditional " + name(call);
             }
             case SEARCH -> {
-                return UntypedText.isTextSearch(call, node) ? null : "the comparison IN";
+                return UntypedText.isTextSearch(call, node) || UntypedOperands.comparesDatetimes(call, node)
+                        ? null
+                        : "the comparison IN";
             }
             case FLOOR, CEIL -> {
                 return UntypedOperands.isDatetimeTruncation(call, node) ? null : "the function " + name(call);
@@ -243,6 +254,8 @@ final class UntypedColumnUses {
                 return "the arithmetic " + name(call);
             }
             default -> {
+                boolean isComparison = kind.belongsTo(SqlKind.COMPARISON) || EQUALITIES.contains(kind);
+                if (isComparison && UntypedOperands.comparesDatetimes(call, node)) return null;
                 if (EQUALITIES.contains(kind)) {
                     if (UntypedOperands.comparesSameColumnType(call, node) || UntypedText.isTextEquality(call, node)) {
                         return null;

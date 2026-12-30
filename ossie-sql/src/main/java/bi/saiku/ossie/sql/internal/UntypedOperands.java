@@ -12,11 +12,17 @@ import java.util.function.Consumer;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelVisitor;
+import org.apache.calcite.rel.core.Aggregate;
+import org.apache.calcite.rel.core.AggregateCall;
+import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Project;
+import org.apache.calcite.rel.core.Sort;
 import org.apache.calcite.rel.metadata.RelColumnOrigin;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexDynamicParam;
 import org.apache.calcite.rex.RexInputRef;
+import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.rex.RexSubQuery;
@@ -109,6 +115,10 @@ final class UntypedOperands {
         return isTruncation || isIntervalArithmetic(call);
     }
 
+    /** Aggregates whose result is one of the values they read. */
+    private static final Set<SqlKind> ONE_OF_THE_VALUES =
+            Set.of(SqlKind.MIN, SqlKind.MAX, SqlKind.ANY_VALUE, SqlKind.SINGLE_VALUE);
+
     /** The warehouse's type name of field {@code index} of {@code rel}, or null when not known. */
     static @Nullable String columnTypeName(RelNode rel, int index) {
         WarehouseColumn column = fieldColumn(rel, index);
@@ -118,10 +128,22 @@ final class UntypedOperands {
     /**
      * The warehouse column field {@code index} of {@code rel} reads, or null. A field of a projection
      * is followed through its expression ({@link #column}), so a column read through an {@link
-     * UntypedPassThrough} call keeps its type; other nodes use the plan's column origins.
+     * UntypedPassThrough} call keeps its type, as is a {@code MIN} or {@code MAX}; other nodes use the plan's column origins.
      */
     static @Nullable WarehouseColumn fieldColumn(RelNode rel, int index) {
         if (rel instanceof Project project) return column(project.getProjects().get(index), project);
+        if (rel instanceof Filter || rel instanceof Sort) return fieldColumn(rel.getInput(0), index);
+        if (rel instanceof Aggregate aggregate) {
+            int groups = aggregate.getGroupCount();
+            if (index < groups)
+                return fieldColumn(aggregate.getInput(), aggregate.getGroupSet().nth(index));
+            AggregateCall call = aggregate.getAggCallList().get(index - groups);
+            boolean isOneOfItsValues =
+                    ONE_OF_THE_VALUES.contains(call.getAggregation().getKind());
+            return isOneOfItsValues
+                    ? fieldColumn(aggregate.getInput(), call.getArgList().get(0))
+                    : null;
+        }
         RelColumnOrigin origin = rel.getCluster().getMetadataQuery().getColumnOrigin(rel, index);
         if (origin == null || origin.isDerived()) return null;
         RelOptTable table = origin.getOriginTable();
@@ -201,9 +223,39 @@ final class UntypedOperands {
                 .allMatch(o -> isDatetimeType(typeName(o, node)));
     }
 
-    private static boolean isDatetimeType(@Nullable String typeName) {
-        if (typeName == null) return false;
-        String name = typeName.toUpperCase(Locale.ROOT);
+    /**
+     * Whether {@code call} compares columns of a datetime type Calcite does not type with each
+     * other, or with dates, timestamps, character literals or parameters. The warehouse compares
+     * these as datetimes, in the session's zone where a value has none.
+     */
+    static boolean comparesDatetimes(RexCall call, RelNode node) {
+        return call.getOperands().stream()
+                .allMatch(o -> isUntyped(o.getType())
+                        ? isValue(o) || isDatetimeType(valueTypeName(o, node))
+                        : SqlTypeUtil.isDatetime(o.getType()) || (SqlTypeUtil.inCharFamily(o.getType()) && isValue(o)));
+    }
+
+    /** {@link #typeName}, or for a scalar sub-query that of the column it returns. */
+    private static @Nullable String valueTypeName(RexNode operand, RelNode node) {
+        return operand instanceof RexSubQuery sub && sub.getKind() == SqlKind.SCALAR_QUERY
+                ? columnTypeName(sub.rel, 0)
+                : typeName(operand, node);
+    }
+
+    /** Whether {@code e} is a literal or a parameter, cast or not. */
+    private static boolean isValue(RexNode e) {
+        RexNode n = e;
+        while (n.getKind() == SqlKind.CAST) n = ((RexCall) n).getOperands().get(0);
+        return n instanceof RexLiteral || n instanceof RexDynamicParam;
+    }
+
+    /**
+     * Whether {@code typeName} is a date or time type. Its parameters are not part of the name: an
+     * {@code ENUM('DATE')} and a {@code STRUCT(at TIMESTAMP)} are not, nor is an array.
+     */
+    static boolean isDatetimeType(@Nullable String typeName) {
+        if (typeName == null || typeName.contains("[")) return false;
+        String name = typeName.replaceAll("\\(.*\\)", "").toUpperCase(Locale.ROOT);
         return !name.contains("INTERVAL") && (name.contains("TIME") || name.contains("DATE"));
     }
 }
