@@ -9,13 +9,13 @@ import java.math.BigDecimal;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.fun.SqlCastFunction;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeUtil;
@@ -28,13 +28,12 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
  * NULL THEN NULL WHEN <v in range> THEN CAST(v AS t) ELSE <error> END}, the error a {@link
  * WarehouseError}. The range is on the integer part, as Calcite truncates the fraction: {@code
  * ABS(v) < 10^(p - s)} for DECIMAL(p, s), {@code v > min - 1 AND v < max + 1} for an integer type. A
- * cast whose operand always fits (an exact number with fewer integer digits) is left alone; a
- * DECIMAL of the largest precision Calcite types is not taken to fit, as a wider column is typed
- * with that precision. Casts of strings are guarded by {@link StringCastGuard}.
+ * cast whose operand always fits (an exact number with fewer integer digits) is left alone, as is
+ * one to a DECIMAL with as many integer digits as the largest DECIMAL. Casts of strings are guarded by {@link StringCastGuard}.
  */
 final class DecimalCastGuard {
 
-    private static final RexBuilder REX = new RexBuilder(new JavaTypeFactoryImpl());
+    private static final RexBuilder REX = new RexBuilder(new SqlTypeFactoryImpl(OssieTypeSystem.INSTANCE));
 
     private static final String MESSAGE = "Numeric value out of range for CAST to %s: ";
 
@@ -51,12 +50,6 @@ final class DecimalCastGuard {
             SqlTypeName.INTEGER, new long[] {Integer.MIN_VALUE, Integer.MAX_VALUE},
             SqlTypeName.BIGINT, new long[] {Long.MIN_VALUE, Long.MAX_VALUE});
 
-    /**
-     * Calcite's default largest DECIMAL precision: a wider column (MySQL's DECIMAL(20, 0) UNSIGNED)
-     * may be typed with it, so a DECIMAL this wide is not taken to fit anything.
-     */
-    private static final int CAPPED_PRECISION = 19;
-
     private DecimalCastGuard() {}
 
     /** {@code call} guarded when it is a MySQL cast of a number to a type it may not fit. */
@@ -67,6 +60,8 @@ final class DecimalCastGuard {
         if (to != SqlTypeName.DECIMAL && !INTEGER_DIGITS.containsKey(to)) return call;
         RexNode value = call.getOperands().get(0);
         RelDataType source = value.getType();
+        int maxPrecision = REX.getTypeFactory().getTypeSystem().getMaxPrecision(SqlTypeName.DECIMAL);
+        if (integerDigits(target) >= maxPrecision) return call;
         if (!numeric(source) || alwaysFits(source, integerDigits(target), to != SqlTypeName.DECIMAL)) return call;
         RexNode fits = to == SqlTypeName.DECIMAL ? decimalRange(value, target) : integerRange(value, to);
         String name = to == SqlTypeName.DECIMAL
@@ -136,7 +131,6 @@ final class DecimalCastGuard {
         if (!SqlTypeUtil.isExactNumeric(source)) return false;
         Integer digits = INTEGER_DIGITS.get(source.getSqlTypeName());
         if (digits != null) return digits <= targetDigits;
-        if (source.getPrecision() >= CAPPED_PRECISION) return false;
         int sourceDigits = source.getPrecision() - Math.max(source.getScale(), 0);
         return integerTarget ? sourceDigits < targetDigits : sourceDigits <= targetDigits;
     }
