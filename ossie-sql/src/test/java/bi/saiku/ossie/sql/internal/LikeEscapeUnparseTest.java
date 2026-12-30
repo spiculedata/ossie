@@ -28,9 +28,6 @@ class LikeEscapeUnparseTest {
         "jdbc:postgresql://h/db, PostgreSQL, 0.1.1",
         "jdbc:h2:mem:x, H2, 0.3.0.dev0",
         "jdbc:h2:mem:x, H2, 0.2.0.dev0",
-        "jdbc:mysql://h/db, MySQL, 0.3.0.dev0",
-        "jdbc:mysql://h/db, MySQL, 0.2.0.dev0",
-        "jdbc:mariadb://h/db, MySQL, 0.2.0.dev0",
     })
     void likeWithoutEscapeSaysThereIsNone(String url, String product, String version) throws Exception {
         SqlDialect dialect = OssieSqlDialects.forJdbcUrl(url, version).create(metaData(product));
@@ -41,39 +38,34 @@ class LikeEscapeUnparseTest {
         assertEquals(q + " LIKE ? ESCAPE ''", unparse("a LIKE ?", dialect));
     }
 
-    @Test
-    void mysqlWithNoBackslashEscapesHasNoDefaultEscapeAndKeepsLikeAsIs() throws Exception {
-        SqlDialect dialect = OssieMysqlSqlDialect.create(metaData("MySQL"), false);
-        assertEquals("`A` LIKE 'x\\_'", unparse("a LIKE 'x\\_'", dialect));
+    /**
+     * MySQL and MariaDB, whatever the server reports (a proxy may rewrite the version), in either
+     * sql_mode: the pattern is written with '!' as its escape and each '!' in it doubled.
+     */
+    @ParameterizedTest
+    @CsvSource({
+        "jdbc:mysql://h/db, MySQL, 8.4.0, 0.3.0.dev0",
+        "jdbc:mysql://h/db, MySQL, 8.4.0, 0.2.0.dev0",
+        "jdbc:mysql://h/db, MySQL, 11.8.2-MariaDB-ubu2404, 0.3.0.dev0",
+        "jdbc:mariadb://h/db, MariaDB, 11.8.2, 0.2.0.dev0",
+        "jdbc:mysql://h/db, MySQL, 8.0.99-proxy, 0.3.0.dev0",
+    })
+    void mysqlFamilyPatternUsesBangAsItsEscape(String url, String product, String version, String docVersion)
+            throws Exception {
+        SqlDialect dialect = OssieSqlDialects.forJdbcUrl(url, docVersion).create(metaData(product, version));
+        assertBangEscape(dialect, true);
+        for (boolean backslashEscapes : new boolean[] {true, false})
+            assertBangEscape(
+                    OssieMysqlSqlDialect.create(metaData(product, version), backslashEscapes), backslashEscapes);
     }
 
-    @Test
-    void mysqlEscapesTheBackslashInThePatternLiteral() throws Exception {
-        SqlDialect dialect = OssieMysqlSqlDialect.create(metaData("MySQL"), true);
-        assertEquals("`A` LIKE 'x\\\\_' ESCAPE ''", unparse("a LIKE 'x\\_'", dialect));
-    }
-
-    @Test
-    void mariaDbPatternUsesBangAsItsEscapeInEitherSqlMode() throws Exception {
-        for (boolean backslashEscapes : new boolean[] {true, false}) {
-            for (DatabaseMetaData metaData :
-                    new DatabaseMetaData[] {metaData("MySQL", "11.8.2-MariaDB-ubu2404"), metaData("MariaDB", "11.8.2")
-                    }) {
-                SqlDialect dialect = OssieMysqlSqlDialect.create(metaData, backslashEscapes);
-                String backslash = backslashEscapes ? "\\\\" : "\\";
-                assertEquals("`A` LIKE 'x" + backslash + "_' ESCAPE '!'", unparse("a LIKE 'x\\_'", dialect));
-                assertEquals("`A` NOT LIKE 'a!!b%' ESCAPE '!'", unparse("a NOT LIKE 'a!b%'", dialect));
-                assertEquals("`A` LIKE REPLACE(`B`, '!', '!!') ESCAPE '!'", unparse("a LIKE b", dialect));
-                assertEquals("`A` LIKE REPLACE(?, '!', '!!') ESCAPE '!'", unparse("a LIKE ?", dialect));
-                assertEquals("`A` LIKE 'x#_' ESCAPE '#'", unparse("a LIKE 'x#_' ESCAPE '#'", dialect));
-            }
-        }
-    }
-
-    @Test
-    void mysqlIsNotMariaDb() throws Exception {
-        assertEquals(false, OssieMysqlSqlDialect.isMariaDb(metaData("MySQL")));
-        assertEquals(true, OssieMysqlSqlDialect.isMariaDb(metaData("MySQL", "10.11.6-MariaDB")));
+    private static void assertBangEscape(SqlDialect dialect, boolean backslashEscapes) throws Exception {
+        String backslash = backslashEscapes ? "\\\\" : "\\";
+        assertEquals("`A` LIKE 'x" + backslash + "_' ESCAPE '!'", unparse("a LIKE 'x\\_'", dialect));
+        assertEquals("`A` NOT LIKE 'a!!b%' ESCAPE '!'", unparse("a NOT LIKE 'a!b%'", dialect));
+        assertEquals("`A` LIKE REPLACE(`B`, '!', '!!') ESCAPE '!'", unparse("a LIKE b", dialect));
+        assertEquals("`A` LIKE REPLACE(?, '!', '!!') ESCAPE '!'", unparse("a LIKE ?", dialect));
+        assertEquals("`A` LIKE 'x#_' ESCAPE '#'", unparse("a LIKE 'x#_' ESCAPE '#'", dialect));
     }
 
     @Test
