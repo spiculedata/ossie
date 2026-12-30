@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.model.SemanticModel;
+import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -16,6 +17,7 @@ import org.apache.calcite.linq4j.tree.Expression;
 import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.schema.Schemas;
 import org.apache.calcite.schema.Table;
+import org.apache.calcite.schema.TranslatableTable;
 import org.apache.calcite.schema.lookup.IgnoreCaseLookup;
 import org.apache.calcite.schema.lookup.LikePattern;
 import org.apache.calcite.schema.lookup.Lookup;
@@ -31,24 +33,51 @@ import org.apache.calcite.sql.SqlDialect;
 public final class ModelTablesJdbcSchema extends JdbcSchema {
 
     private final Set<String> modelTables;
+    private final boolean requiresOssieTypeSystem;
+    private final boolean charAsVarchar;
     private final Lookup<Table> tables = new ModelTablesLookup();
 
     private ModelTablesJdbcSchema(
-            DataSource dataSource, SqlDialect dialect, JdbcConvention convention, Set<String> modelTables) {
+            DataSource dataSource,
+            SqlDialect dialect,
+            JdbcConvention convention,
+            Set<String> modelTables,
+            boolean requiresOssieTypeSystem,
+            boolean charAsVarchar) {
         super(dataSource, dialect, convention, null, null);
         this.modelTables = modelTables;
+        this.requiresOssieTypeSystem = requiresOssieTypeSystem;
+        this.charAsVarchar = charAsVarchar;
     }
 
     /**
      * The hidden sub-schema named {@code name} under {@code parentSchema} (Calcite only uses the
      * parent to address the sub-schema from generated code), reading through {@code dataSource}
-     * with {@code dialect}, exposing the source tables of {@code model}'s datasets.
+     * with {@code dialect}, exposing the source tables of {@code model}'s datasets as {@link
+     * WarehouseTable}s.
+     *
+     * @param documentVersion the Ossie document's {@code version}; a {@code 0.3.0.dev0} document's
+     *     tables are read only on connections with {@link OssieTypeSystem}
+     * @param engine the warehouse, which decides how {@code CHAR} columns are exposed ({@link
+     *     WarehouseTable#exposesCharAsVarchar})
      */
     public static ModelTablesJdbcSchema create(
-            SchemaPlus parentSchema, String name, DataSource dataSource, SqlDialect dialect, SemanticModel model) {
+            SchemaPlus parentSchema,
+            String name,
+            DataSource dataSource,
+            SqlDialect dialect,
+            SemanticModel model,
+            String documentVersion,
+            TargetEngine engine) {
         Expression expression = Schemas.subSchemaExpression(parentSchema, name, JdbcSchema.class);
         JdbcConvention convention = JdbcConvention.of(dialect, expression, name);
-        return new ModelTablesJdbcSchema(dataSource, dialect, convention, sourceTables(model));
+        return new ModelTablesJdbcSchema(
+                dataSource,
+                dialect,
+                convention,
+                sourceTables(model),
+                PortableExpressions.usesOssieSemantics(documentVersion),
+                WarehouseTable.exposesCharAsVarchar(engine));
     }
 
     /** The lower-cased source table names of the model's datasets. */
@@ -76,7 +105,11 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
     private final class ModelTablesLookup extends IgnoreCaseLookup<Table> {
         @Override
         public Table get(String name) {
-            return isModelTable(name) ? ModelTablesJdbcSchema.super.tables().get(name) : null;
+            if (!isModelTable(name)) return null;
+            Table table = ModelTablesJdbcSchema.super.tables().get(name);
+            return table instanceof TranslatableTable jdbcTable
+                    ? new WarehouseTable(jdbcTable, requiresOssieTypeSystem, charAsVarchar)
+                    : table;
         }
 
         @Override

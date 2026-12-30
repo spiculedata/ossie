@@ -86,7 +86,9 @@ public class OssieRelationshipViewTable extends AbstractTable implements Transla
         // Defer SQL parsing to query time — expandView has full schema context. Mirrors the
         // pattern in OssieMetricViewTable; see that class for the why (SchemaPlus is not
         // available inside SchemaFactory.create).
-        return context.expandView(relOptTable.getRowType(), viewSql, schemaPath, List.of(viewName)).rel;
+        // Calcite expands views without InListConversion's hook: split long IN lists first.
+        return context.expandView(relOptTable.getRowType(), ViewInLists.split(viewSql), schemaPath, List.of(viewName))
+                .rel;
     }
 
     private void addColumnsFromSourceTable(

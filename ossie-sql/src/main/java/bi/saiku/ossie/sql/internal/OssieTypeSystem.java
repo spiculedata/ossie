@@ -77,6 +77,19 @@ public final class OssieTypeSystem extends DelegatingTypeSystem {
     }
 
     /**
+     * Whether {@code typeFactory}'s type system derives types as this one does: DECIMALs of at
+     * least {@value #MAX_DECIMAL_PRECISION} digits, and an {@code AVG} of an integer that keeps at
+     * least {@value #MIN_AVG_SCALE} decimal places. True for {@link #INSTANCE} and for any type
+     * system that wraps it.
+     */
+    static boolean derivesTypesOf(RelDataTypeFactory typeFactory) {
+        RelDataTypeSystem system = typeFactory.getTypeSystem();
+        if (system.getMaxPrecision(SqlTypeName.DECIMAL) < MAX_DECIMAL_PRECISION) return false;
+        RelDataType mean = system.deriveAvgAggType(typeFactory, typeFactory.createSqlType(SqlTypeName.INTEGER));
+        return mean.getSqlTypeName() == SqlTypeName.DECIMAL && mean.getScale() >= MIN_AVG_SCALE;
+    }
+
+    /**
      * {@code base} with DECIMAL precision raised to at least 38 digits; everything else, including
      * the default precision of a DECIMAL, as base.
      */

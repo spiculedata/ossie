@@ -10,6 +10,7 @@ import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.Properties;
 import javax.sql.DataSource;
 import org.apache.calcite.adapter.jdbc.JdbcSchema;
 import org.apache.calcite.schema.Schema;
@@ -54,6 +55,11 @@ import org.apache.calcite.sql.SqlDialectFactory;
  *       encouraged) — where the actual data lives. Without them, the Ossie datasets surface as
  *       queryable virtual tables with no rows — useful only for schema-introspection tests.
  * </ul>
+ *
+ * <p>Connection properties: for a {@code 0.3.0.dev0} document the Calcite connection must be opened
+ * with {@link #connectionProperties} ({@code typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE}),
+ * the type system {@link bi.saiku.ossie.sql.OssieEngine#openConnection()} uses; queries that read
+ * the model fail without it ({@link WarehouseTable}). Legacy documents need none.
  */
 public class OssieSchemaFactory implements SchemaFactory {
 
@@ -70,6 +76,8 @@ public class OssieSchemaFactory implements SchemaFactory {
         // happens BEFORE the planner for the first query is instantiated. So the hook is
         // already installed by the time the first query needs it.
         OssieAutoJoinRule.installPlannerHook();
+        ReadOnlyTables.install();
+        InListConversion.install();
     }
 
     public static final String OP_OSSIE_YAML = "ossieYaml";
@@ -84,6 +92,29 @@ public class OssieSchemaFactory implements SchemaFactory {
     public static final String OP_JDBC_URL = "jdbcUrl";
     public static final String OP_JDBC_USER = "jdbcUser";
     public static final String OP_JDBC_PASSWORD = "jdbcPassword";
+
+    /** Calcite connection property that names the connection's type system. */
+    public static final String TYPE_SYSTEM_PROPERTY = "typeSystem";
+
+    /** The {@value #TYPE_SYSTEM_PROPERTY} a connection needs for a {@code 0.3.0.dev0} document. */
+    public static final String TYPE_SYSTEM = "bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE";
+
+    /**
+     * The Calcite connection properties a connection over this factory needs for a document of
+     * {@code documentVersion}, beyond the model: {@value #TYPE_SYSTEM_PROPERTY}={@value
+     * #TYPE_SYSTEM} for a {@code 0.3.0.dev0} document, none for a legacy one. Calcite fixes a
+     * connection's type system when it opens the connection, before it reads the model, so the
+     * factory cannot set it; pass these with the connect properties or append them to the URL as
+     * {@code ;typeSystem=...}.
+     *
+     * @return a new, modifiable set of properties
+     */
+    public static Properties connectionProperties(String documentVersion) {
+        Properties props = new Properties();
+        if (PortableExpressions.usesOssieSemantics(documentVersion))
+            props.setProperty(TYPE_SYSTEM_PROPERTY, TYPE_SYSTEM);
+        return props;
+    }
 
     @Override
     public Schema create(SchemaPlus parentSchema, String name, Map<String, Object> operand) {
@@ -153,7 +184,13 @@ public class OssieSchemaFactory implements SchemaFactory {
             // in the parent reference when it installs the sub-schema. It exposes only the
             // source tables of the model's datasets.
             jdbc = ModelTablesJdbcSchema.create(
-                    parentSchema, hiddenName, ds, JdbcSchema.createDialect(dialectFactory, ds), chosen);
+                    parentSchema,
+                    hiddenName,
+                    ds,
+                    JdbcSchema.createDialect(dialectFactory, ds),
+                    chosen,
+                    doc.getVersion(),
+                    TargetEngine.fromJdbcUrl(jdbcUrl));
             parentSchema.add(hiddenName, jdbc);
         }
         OssieSchema schema =

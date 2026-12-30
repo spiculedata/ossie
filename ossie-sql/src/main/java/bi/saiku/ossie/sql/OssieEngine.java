@@ -4,15 +4,16 @@
  */
 package bi.saiku.ossie.sql;
 
+import bi.saiku.ossie.OssieDocumentChecks;
+import bi.saiku.ossie.OssieWarning;
 import bi.saiku.ossie.OssieYamlReader;
 import bi.saiku.ossie.model.OssieDocument;
 import bi.saiku.ossie.model.SemanticModel;
 import bi.saiku.ossie.sql.internal.DatasetSources;
 import bi.saiku.ossie.sql.internal.FilterParameters;
 import bi.saiku.ossie.sql.internal.OssieConnections;
+import bi.saiku.ossie.sql.internal.OssieSchemaFactory;
 import bi.saiku.ossie.sql.internal.OssieShelfSqlTranslator;
-import bi.saiku.ossie.sql.internal.OssieTypeSystem;
-import bi.saiku.ossie.sql.internal.PortableExpressions;
 import bi.saiku.ossie.sql.internal.RelationshipKeys;
 import java.io.IOException;
 import java.io.Reader;
@@ -31,6 +32,8 @@ import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Execute {@link OssieQuery} shelf-state queries — or raw SQL — against an OSI semantic model
@@ -69,6 +72,8 @@ import java.util.stream.Collectors;
  */
 public final class OssieEngine implements AutoCloseable {
 
+    private static final Logger log = LoggerFactory.getLogger(OssieEngine.class);
+
     private final OssieDocument document;
     private final SemanticModel semantic;
     private final String jdbcUrl;
@@ -76,11 +81,10 @@ public final class OssieEngine implements AutoCloseable {
     private final OssieShelfSqlTranslator translator;
     /** The engine's warehouse connection pool and the schemas its connections share. */
     private final OssieConnections connections;
-    /** True for a 0.3.0.dev0 document, whose expressions all get OSSIE_SQL_2026 semantics. */
-    private final boolean usesOssieSemantics;
 
     private OssieEngine(Builder b) {
         this.document = Objects.requireNonNull(b.document, "semanticModel is required");
+        checkDocument(document);
         SemanticModel resolved = null;
         for (SemanticModel m : document.getEffectiveSemanticModels()) {
             if (b.modelName == null || b.modelName.equalsIgnoreCase(m.getName())) {
@@ -98,7 +102,6 @@ public final class OssieEngine implements AutoCloseable {
         DatasetSources.requireSupported(resolved);
         RelationshipKeys.requirePaired(resolved);
         this.semantic = resolved;
-        this.usesOssieSemantics = PortableExpressions.usesOssieSemantics(document.getVersion());
         this.jdbcUrl = Objects.requireNonNull(b.jdbcUrl, "jdbcUrl is required");
         this.jdbcProperties = new Properties();
         if (b.jdbcUsername != null) this.jdbcProperties.setProperty("user", b.jdbcUsername);
@@ -108,6 +111,26 @@ public final class OssieEngine implements AutoCloseable {
 
         this.connections =
                 new OssieConnections(resolved, document.getVersion(), jdbcUrl, b.jdbcUsername, b.jdbcPassword);
+    }
+
+    /**
+     * Apply the reader's document checks ({@link OssieDocumentChecks#checkBuiltDocument}), so a
+     * document built in code meets the same rules as one read from YAML. Problems that are only
+     * warnings (legacy documents) are logged at WARN, unless the reader already recorded them as read
+     * warnings of the document.
+     *
+     * @throws IllegalArgumentException when the document breaks a rule it must meet
+     */
+    private static void checkDocument(OssieDocument doc) {
+        List<OssieWarning> problems;
+        try {
+            problems = OssieDocumentChecks.checkBuiltDocument(doc);
+        } catch (IOException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        }
+        for (OssieWarning w : problems) {
+            if (!doc.getReadWarnings().contains(w)) log.warn("Ossie document: {}", w);
+        }
     }
 
     /**
@@ -185,7 +208,8 @@ public final class OssieEngine implements AutoCloseable {
         props.setProperty("caseSensitive", "false");
         // 38-digit DECIMALs, so OSSIE_SQL_2026 true division of wide integers and decimals neither
         // overflows nor loses scale (see OssieTypeSystem). Legacy documents keep Calcite's default.
-        if (usesOssieSemantics) props.setProperty("typeSystem", OssieTypeSystem.class.getName() + "#INSTANCE");
+        // The same properties a connection over OssieSchemaFactory needs.
+        props.putAll(OssieSchemaFactory.connectionProperties(document.getVersion()));
         return connections.connect(props);
     }
 

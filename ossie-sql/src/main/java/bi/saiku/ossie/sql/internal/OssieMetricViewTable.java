@@ -184,7 +184,9 @@ public class OssieMetricViewTable extends AbstractTable implements TranslatableT
         // supplied schemaPath — everything Calcite needs is available on this hook. The rowType
         // returned by relOptTable comes from getRowType above, which Calcite already validated
         // against the parsed SELECT list.
-        return context.expandView(relOptTable.getRowType(), viewSql, schemaPath, List.of(metricName)).rel;
+        // Calcite expands views without InListConversion's hook: split long IN lists first.
+        return context.expandView(relOptTable.getRowType(), ViewInLists.split(viewSql), schemaPath, List.of(metricName))
+                .rel;
     }
 
     @Override
