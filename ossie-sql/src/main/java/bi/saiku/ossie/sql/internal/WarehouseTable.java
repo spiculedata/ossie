@@ -131,6 +131,11 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
         return untypedColumns.typeName(column);
     }
 
+    /** The warehouse this table is read from, as far as its untyped columns are concerned. */
+    TargetEngine warehouseEngine() {
+        return untypedColumns.engine();
+    }
+
     private static RelDataType withCharAsVarchar(RelDataType rowType, RelDataTypeFactory typeFactory) {
         if (rowType.getFieldList().stream().noneMatch(f -> isChar(f.getType()))) return rowType;
         RelDataTypeFactory.Builder builder = typeFactory.builder();

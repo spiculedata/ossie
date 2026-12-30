@@ -140,6 +140,14 @@ public abstract class UntypedColumnRoundTripContract {
         return null;
     }
 
+    /**
+     * Text of another value of {@link #untypedType}, which matches no row; the default suits a type
+     * whose literals are compared as written ({@code ENUM}).
+     */
+    protected String untypedOtherText() {
+        return "zzz";
+    }
+
     /** Whether {@link #untypedText} is compared ignoring case (a UUID, written in lower case). */
     protected boolean untypedTextIgnoresCase() {
         return false;
@@ -327,14 +335,15 @@ public abstract class UntypedColumnRoundTripContract {
     void untypedColumnsCompareWithTextLiteralsAsText() throws Exception {
         assumeTrue(untypedText() != null, "this warehouse's untyped column is not compared as text");
         String text = untypedText();
+        String other = untypedOtherText();
         String all = "[[1], [2], [3], [4], [6], [7], [8], [9]]";
         List<String[]> cases = new ArrayList<>(List.of(
                 new String[] {"\"payload\" = '" + text + "'", all},
                 new String[] {"'" + text + "' = \"payload\"", all},
-                new String[] {"\"payload\" IN ('" + text + "', 'zzz')", all},
+                new String[] {"\"payload\" IN ('" + text + "', '" + other + "')", all},
                 new String[] {"\"payload\" <> '" + text + "'", "[]"},
                 new String[] {"\"payload\" NOT IN ('" + text + "')", "[]"},
-                new String[] {"\"payload\" = 'zzz'", "[]"},
+                new String[] {"\"payload\" = '" + other + "'", "[]"},
                 new String[] {"\"payload\" IS NOT DISTINCT FROM '" + text + "'", all}));
         String upper = text.toUpperCase(java.util.Locale.ROOT);
         if (!upper.equals(text)) {
@@ -351,7 +360,7 @@ public abstract class UntypedColumnRoundTripContract {
             OssieResult filtered = engine.execute(OssieQuery.builder()
                     .factDataset("untyped_vals")
                     .values("payload_count")
-                    .filter("untyped_vals", "payload", "in", List.of(text, "zzz"))
+                    .filter("untyped_vals", "payload", "in", List.of(text, other))
                     .build());
             assertEquals("[[8]]", rows(filtered).toString(), "shelf filter in");
         }
@@ -428,8 +437,9 @@ public abstract class UntypedColumnRoundTripContract {
                                     .values("payload_count")
                                     .build()))
                             .toString());
+            // JSON values that are equal can differ in text (MySQL's 1 and 1.0): such a join is refused
             assertEquals(
-                    "[[8]]",
+                    untypedType().toUpperCase(java.util.Locale.ROOT).contains("JSON") ? "ERROR" : "[[8]]",
                     outcome(
                             engine,
                             "SELECT COUNT(*) AS n FROM \"untyped_vals\" AS \"a\" JOIN \"untyped_vals\" AS \"b\""

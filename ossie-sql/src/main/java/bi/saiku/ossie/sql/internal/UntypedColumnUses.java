@@ -48,10 +48,11 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *   <li>passing the value through {@code CASE} or {@code COALESCE} while it stays untyped (what is
  *       then done with the result is checked in turn);
  *   <li>{@code =}, {@code <>} and {@code IS [NOT] DISTINCT FROM} between two columns of the same
- *       warehouse type (a join between such columns);
+ *       warehouse type (a join between such columns), except JSON, whose equal values can differ in
+ *       text (MySQL's {@code 1} and {@code 1.0});
  *   <li>{@code =}, {@code <>}, {@code IS [NOT] DISTINCT FROM}, {@code IN} and {@code NOT IN} with
- *       character literals, for the types whose text is their value ({@link UntypedText}): such a
- *       comparison is made between the column's text and the literal;
+ *       character literals or bound strings, for the types {@link UntypedText} compares: such a
+ *       comparison is made between the column's text and the warehouse's text of the literal;
  *   <li>adding an interval to, or subtracting one from, a column of a datetime type Calcite does
  *       not type (a time zone or DuckDB {@code TIMESTAMP_MS} column), and truncating such a value
  *       to a unit ({@code FLOOR}/{@code CEIL ... TO}, Ossie's {@code DATE_TRUNC}), the warehouse's
@@ -67,6 +68,11 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * other types, other comparisons (with numbers, with other columns, ordering, {@code LIKE}),
  * arithmetic, functions, {@code MIN}, {@code MAX} and every other aggregate. MIN and MAX are refused
  * because the warehouse's order of an {@code ENUM} or a {@code JSON} value is not its text's.
+ *
+ * <p>A comparison of a list, map or structure (a DuckDB {@code STRUCT} or a Postgres array, which
+ * Calcite types as such rather than as {@code ANY}) is refused too: a DuckDB {@code STRUCT}
+ * compared with a sub-query's gave no rows where the warehouse's comparison matched. Reading and
+ * counting such a column is not affected.
  *
  * <p>The check runs on every statement Calcite converts, through the global {@link
  * Hook#CONVERTED}, and acts only on a statement that reads a table of the warehouse sub-schema
@@ -135,6 +141,7 @@ final class UntypedColumnUses {
         node.accept(new RexShuttle() {
             @Override
             public RexNode visitCall(RexCall call) {
+                if (refused[0] == null) refused[0] = compositeRefusal(call);
                 if (refused[0] == null) refused[0] = callRefusal(call, node);
                 return super.visitCall(call);
             }
@@ -149,6 +156,15 @@ final class UntypedColumnUses {
 
             @Override
             public RexNode visitSubQuery(RexSubQuery subQuery) {
+                boolean comparesComposite = subQuery.getKind() != SqlKind.EXISTS
+                        && subQuery.getKind() != SqlKind.SCALAR_QUERY
+                        && (subQuery.rel.getRowType().getFieldList().stream()
+                                        .anyMatch(f -> UntypedOperands.isComposite(f.getType()))
+                                || subQuery.getOperands().stream()
+                                        .anyMatch(o -> UntypedOperands.isComposite(o.getType())));
+                if (refused[0] == null && comparesComposite) {
+                    refused[0] = COMPOSITE + "the sub-query comparison " + subQuery.getKind();
+                }
                 if (refused[0] == null && subQuery.getKind() != SqlKind.EXISTS) {
                     boolean untypedResult = subQuery.rel.getRowType().getFieldList().stream()
                             .anyMatch(f -> UntypedOperands.isUntyped(f.getType()));
@@ -162,6 +178,24 @@ final class UntypedColumnUses {
             }
         });
         return refused[0];
+    }
+
+    /** Marks a refusal of a comparison of a list, map or structure ({@link #compositeRefusal}). */
+    private static final String COMPOSITE = "composite:";
+
+    /**
+     * A comparison of a list, map or structure, which is refused, or null: Calcite does not type
+     * every such column as {@code ANY}, and a DuckDB {@code STRUCT} compared with a sub-query's
+     * gave no rows where the warehouse's comparison matches.
+     */
+    private static @Nullable String compositeRefusal(RexCall call) {
+        SqlKind kind = call.getKind();
+        boolean isComparison =
+                kind.belongsTo(SqlKind.COMPARISON) || kind == SqlKind.SEARCH || EQUALITIES.contains(kind);
+        if (!isComparison) return null;
+        return call.getOperands().stream().anyMatch(o -> UntypedOperands.isComposite(o.getType()))
+                ? COMPOSITE + "the comparison " + name(call)
+                : null;
     }
 
     private static @Nullable String aggregateRefusal(Aggregate aggregate, AggregateCall call) {
@@ -236,6 +270,11 @@ final class UntypedColumnUses {
     }
 
     private static UnsupportedOperationException refuse(String refused, List<TableScan> scans) {
+        if (refused.startsWith(COMPOSITE)) {
+            return new UnsupportedOperationException("Cannot apply " + refused.substring(COMPOSITE.length())
+                    + " to a column of a list, map or structure type: Ossie does not compare such values the way"
+                    + " the warehouse does. Compare one of its elements or fields instead.");
+        }
         Set<String> columns = new LinkedHashSet<>();
         for (TableScan scan : scans) {
             WarehouseTable table = scan.getTable().unwrap(WarehouseTable.class);

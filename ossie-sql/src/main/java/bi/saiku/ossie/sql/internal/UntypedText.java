@@ -23,7 +23,6 @@ import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.rex.RexSubQuery;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.sql.SqlKind;
-import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.tools.Program;
@@ -39,13 +38,14 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * value of the column's type by its own rules. As {@code CAST(col AS VARCHAR) = 'literal'} the
  * result is text equality on every warehouse.
  *
- * <p>Only the types whose text is their value, written one way, are compared so (the warehouse's
- * type name, any case): {@code uuid} and {@code macaddr}/{@code macaddr8} (Postgres), {@code UUID}
- * (H2, DuckDB, MariaDB), {@code ENUM} (H2), {@code INET4} and {@code INET6} (MariaDB). Each of
- * these is written in lower case, so for all but {@code ENUM} the literal is compared in lower case
- * too: {@code 'A0EEBC99-...'} matches the UUID {@code a0eebc99-...}, as the warehouses' own UUID
- * comparison does. A literal in another spelling of the value (an IPv6 address not in its shortest
- * form, a MAC address with dashes) matches nothing. {@code ENUM} labels compare with their case.
+ * <p>Only these types are compared so (the warehouse's type name, any case): {@code uuid} and
+ * {@code macaddr}/{@code macaddr8} (Postgres), {@code UUID} (H2, DuckDB, MariaDB), {@code INET4}
+ * and {@code INET6} (MariaDB), and {@code ENUM} (H2). For all but {@code ENUM} the literal, or the
+ * bound string, is first read as a value of the column's type by the warehouse and written back as
+ * text ({@link WarehouseValueText}): every spelling the warehouse accepts matches ({@code
+ * 'A0EEBC99-...'}, a uuid without hyphens, an IPv6 address written out in full), and text that is
+ * not such a value fails, as the warehouse's own comparison does. {@code ENUM} labels compare as
+ * written, with their case.
  *
  * <p>Other untyped types are not compared with literals ({@link UntypedColumnUses} refuses it):
  * a JSON value's text is not the value ({@code "7abc"} with its quotes), a Postgres {@code inet}
@@ -54,7 +54,10 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  */
 final class UntypedText {
 
-    /** The type names compared as text, upper-cased, and whether the literal is lower-cased. */
+    /**
+     * The type names compared as text, upper-cased, and whether the literal is read as a value of
+     * the type by the warehouse ({@link WarehouseValueText}) rather than compared as it is.
+     */
     private static final Map<String, Boolean> TEXT_TYPES = Map.of(
             "UUID", true,
             "MACADDR", true,
@@ -121,7 +124,7 @@ final class UntypedText {
         return typeName != null && TEXT_TYPES.containsKey(baseName(typeName));
     }
 
-    private static boolean lowersLiteral(@Nullable String typeName) {
+    private static boolean readsLiteral(@Nullable String typeName) {
         return typeName != null && TEXT_TYPES.getOrDefault(baseName(typeName), false);
     }
 
@@ -190,20 +193,23 @@ final class UntypedText {
             if (i < 0) return visited;
             RexNode column = visited.getOperands().get(i);
             RexNode value = characterLiteral(visited.getOperands().get(1 - i));
-            boolean lowers = lowersLiteral(UntypedOperands.typeName(column, node));
+            UntypedOperands.WarehouseColumn origin = UntypedOperands.column(column, node);
+            String typeName = origin == null ? null : origin.typeName();
             RelDataType varchar = rex.getTypeFactory()
                     .createTypeWithNullability(
                             rex.getTypeFactory().createSqlType(SqlTypeName.VARCHAR),
-                            column.getType().isNullable());
+                            column.getType().isNullable() || value.getType().isNullable());
             RexNode left = rex.makeCast(varchar, column);
-            RexNode right;
-            if (value instanceof RexLiteral literal) {
-                String text = literal.getValueAs(String.class);
-                right = rex.makeLiteral(lowers ? text.toLowerCase(Locale.ROOT) : text);
-            } else {
-                RexNode text = SqlTypeFamily.CHARACTER.contains(value.getType()) ? value : rex.makeCast(varchar, value);
-                right = lowers ? rex.makeCall(SqlStdOperatorTable.LOWER, text) : text;
-            }
+            RexNode text = value instanceof RexLiteral
+                    ? value
+                    : SqlTypeFamily.CHARACTER.contains(value.getType()) ? value : rex.makeCast(varchar, value);
+            RexNode right = readsLiteral(typeName)
+                    ? rex.makeCall(
+                            varchar,
+                            WarehouseValueText.function(
+                                    baseName(typeName), origin.table().warehouseEngine()),
+                            List.of(text))
+                    : text;
             return rex.makeCall(visited.getOperator(), i == 0 ? List.of(left, right) : List.of(right, left));
         }
     }

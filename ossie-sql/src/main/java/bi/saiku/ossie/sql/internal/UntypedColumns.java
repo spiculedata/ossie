@@ -52,17 +52,24 @@ final class UntypedColumns {
     private static final Logger log = LoggerFactory.getLogger(UntypedColumns.class);
 
     /** No column with a known type, and no warehouse type names. */
-    static final UntypedColumns NONE = new UntypedColumns(Map.of(), Map.of());
+    static final UntypedColumns NONE = new UntypedColumns(Map.of(), Map.of(), TargetEngine.OTHER);
 
     private final Map<String, KnownType> knownTypes;
     private final Map<String, String> typeNames;
+    private final TargetEngine engine;
 
     /** A Calcite type for a column the JDBC adapter types as {@code ANY}. */
     record KnownType(SqlTypeName name, int precision, int scale) {}
 
-    private UntypedColumns(Map<String, KnownType> knownTypes, Map<String, String> typeNames) {
+    private UntypedColumns(Map<String, KnownType> knownTypes, Map<String, String> typeNames, TargetEngine engine) {
         this.knownTypes = knownTypes;
         this.typeNames = typeNames;
+        this.engine = engine;
+    }
+
+    /** The warehouse whose table these columns are of ({@code OTHER} for {@link #NONE}). */
+    TargetEngine engine() {
+        return engine;
     }
 
     /** Whether the columns of {@code engine}'s tables are read for {@link #of}. */
@@ -97,7 +104,7 @@ final class UntypedColumns {
                     e);
             return NONE;
         }
-        return new UntypedColumns(Map.copyOf(knownTypes), Map.copyOf(typeNames));
+        return new UntypedColumns(Map.copyOf(knownTypes), Map.copyOf(typeNames), engine);
     }
 
     private static KnownType knownType(TargetEngine engine, int dataType, String typeName, ResultSet column)

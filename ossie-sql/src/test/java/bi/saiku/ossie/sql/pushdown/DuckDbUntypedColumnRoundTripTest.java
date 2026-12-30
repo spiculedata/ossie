@@ -43,4 +43,9 @@ class DuckDbUntypedColumnRoundTripTest extends UntypedColumnRoundTripContract {
     protected boolean untypedTextIgnoresCase() {
         return true;
     }
+
+    @Override
+    protected String untypedOtherText() {
+        return "ffffffff-0000-0000-0000-000000000000";
+    }
 }
