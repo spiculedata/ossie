@@ -13,6 +13,7 @@ import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.fun.SqlCastFunction;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
@@ -52,8 +53,8 @@ final class DecimalCastGuard {
 
     /**
      * The largest DECIMAL precision of the type system Calcite's JDBC schema types columns with: a
-     * wider column (DECIMAL(25, 2)) is typed DECIMAL(19, 2), so a DECIMAL that wide is not taken to
-     * fit anything.
+     * wider column (DECIMAL(25, 2)) is typed DECIMAL(19, 2), so a DECIMAL that wide, or one derived
+     * from it (DECIMAL(38, 4) for the product of two), is not taken to fit anything.
      */
     private static final int JDBC_MAX_PRECISION = 19;
 
@@ -68,9 +69,12 @@ final class DecimalCastGuard {
         RexNode value = call.getOperands().get(0);
         RelDataType source = value.getType();
         int maxPrecision = REX.getTypeFactory().getTypeSystem().getMaxPrecision(SqlTypeName.DECIMAL);
-        if (integerDigits(target) >= maxPrecision) return call;
         if (!numeric(source) || alwaysFits(source, integerDigits(target), to != SqlTypeName.DECIMAL)) return call;
-        RexNode fits = to == SqlTypeName.DECIMAL ? decimalRange(value, target) : integerRange(value, to);
+        RexNode fits = to != SqlTypeName.DECIMAL
+                ? integerRange(value, to)
+                : integerDigits(target) >= maxPrecision
+                        ? widestRange(value, maxPrecision)
+                        : decimalRange(value, target);
         String name = to == SqlTypeName.DECIMAL
                 ? "DECIMAL(" + target.getPrecision() + ", " + target.getScale() + ")"
                 : to.getName();
@@ -117,6 +121,29 @@ final class DecimalCastGuard {
                 SqlStdOperatorTable.LESS_THAN, REX.makeCall(SqlStdOperatorTable.ABS, value), decimal(limit));
     }
 
+    /**
+     * The range of a target with as many integer digits as a DECIMAL holds (DECIMAL(38, 0)), whose
+     * bound 10^38 is no DECIMAL literal: {@code ABS(TRUNCATE(v, 0)) <= 99...9} (38 nines), or {@code
+     * ABS(v) < 1E38} for a DOUBLE, whose shortest form reaches 10^38 from the DOUBLE nearest it. A
+     * MySQL value may be wider than its type in Calcite (a DECIMAL(65, 0) column is typed
+     * DECIMAL(19, 0)).
+     */
+    private static RexNode widestRange(RexNode value, int digits) {
+        RexNode abs;
+        RexNode bound;
+        SqlOperator op;
+        if (SqlTypeUtil.isApproximateNumeric(value.getType())) {
+            abs = REX.makeCall(SqlStdOperatorTable.ABS, value);
+            bound = REX.makeApproxLiteral(BigDecimal.TEN.pow(digits));
+            op = SqlStdOperatorTable.LESS_THAN;
+        } else {
+            abs = REX.makeCall(SqlStdOperatorTable.ABS, NumericTruncation.mysqlTowardZero(value));
+            bound = decimal(BigDecimal.TEN.pow(digits).subtract(BigDecimal.ONE));
+            op = SqlStdOperatorTable.LESS_THAN_OR_EQUAL;
+        }
+        return REX.makeCall(op, abs, bound);
+    }
+
     /** {@code v > min - 1 AND v < max + 1}. */
     private static RexNode integerRange(RexNode value, SqlTypeName type) {
         long[] range = INTEGER_RANGE.get(type);
@@ -138,7 +165,7 @@ final class DecimalCastGuard {
         if (!SqlTypeUtil.isExactNumeric(source)) return false;
         Integer digits = INTEGER_DIGITS.get(source.getSqlTypeName());
         if (digits != null) return digits <= targetDigits;
-        if (source.getPrecision() == JDBC_MAX_PRECISION) return false;
+        if (source.getPrecision() >= JDBC_MAX_PRECISION) return false;
         int sourceDigits = source.getPrecision() - Math.max(source.getScale(), 0);
         return integerTarget ? sourceDigits < targetDigits : sourceDigits <= targetDigits;
     }

@@ -113,6 +113,7 @@ public abstract class NumericCastContract {
         {"CAST(\"g\" * 100 AS INTEGER)", "28"},
         {"CASE WHEN CAST(\"h\" AS DECIMAL(8, 2)) IN (0.57, 4.35) THEN 1 ELSE 0 END", "1"},
         {"CAST(\"k\" / 3 AS DECIMAL(8, 3))", "0.19"},
+        {"CAST(\"k\" / 3 * 100 AS INTEGER)", "19"},
         // a DECIMAL(38, 0) holds 38 digits, not more
         {"CAST(\"f\" * 1e40 AS DECIMAL(38, 0))", ERR},
         {"CAST(-\"f\" * 1e28 AS DECIMAL(38, 0))", ERR},

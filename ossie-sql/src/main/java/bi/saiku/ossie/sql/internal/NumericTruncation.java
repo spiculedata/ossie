@@ -55,6 +55,32 @@ final class NumericTruncation {
 
     private static final int DUCKDB_MAX_PRECISION = 38;
 
+    private static final int MYSQL_MAX_PRECISION = 65;
+
+    private static final int MYSQL_MAX_SCALE = 30;
+
+    private static final SqlFunction CONTAINS = new SqlFunction(
+            "contains",
+            SqlKind.OTHER_FUNCTION,
+            ReturnTypes.BOOLEAN_NULLABLE,
+            null,
+            OperandTypes.ANY_ANY,
+            SqlFunctionCategory.STRING);
+
+    /** Places of the DECIMAL a DuckDB quotient is read into for an integer target. */
+    private static final int DUCKDB_QUOTIENT_PLACES = 18;
+
+    private static final SqlFunction PRINTF = new SqlFunction(
+            "printf", SqlKind.OTHER_FUNCTION, ReturnTypes.ARG0, null, OperandTypes.ANY_ANY, SqlFunctionCategory.STRING);
+
+    private static final SqlFunction REGEXP_EXTRACT = new SqlFunction(
+            "regexp_extract",
+            SqlKind.OTHER_FUNCTION,
+            ReturnTypes.ARG0,
+            null,
+            OperandTypes.ANY_ANY,
+            SqlFunctionCategory.STRING);
+
     private NumericTruncation() {}
 
     /** {@code rex} with its operand truncated, when it is a standard cast that drops places. */
@@ -80,7 +106,7 @@ final class NumericTruncation {
             return value;
         }
         return switch (engine) {
-            case MYSQL -> truncate(TRUNCATE, string ? wide(value, "DECIMAL(65, 30)") : value, scale);
+            case MYSQL -> truncate(TRUNCATE, mysqlExact(value, target, string, approximate, scale), scale);
             case H2 -> truncate(TRUNC, string ? wide(value, "DECFLOAT") : value, scale);
             case POSTGRES ->
                 scale == 0 && !string ? call(TRUNC, value) : truncate(TRUNC, wide(value, "NUMERIC"), scale);
@@ -90,23 +116,100 @@ final class NumericTruncation {
     }
 
     /**
-     * DuckDB: {@code TRUNC(x)} for an integer target, {@code TRUNC(x * 10^s) * 10^-s} for a DECIMAL
-     * one, exact for a DECIMAL {@code x}. DuckDB computes a DECIMAL quotient as a DOUBLE, and fails
-     * some exact casts to fewer places (DECIMAL(38, 4) 99999999.9900 to DECIMAL(10, 2)), so its own
-     * truncation is not relied on.
+     * MySQL: a string, or a DOUBLE truncated to places, read into a wide DECIMAL first. A DOUBLE
+     * becomes its shortest decimal form (0.29, as Calcite reads it), where MySQL's TRUNCATE on the
+     * DOUBLE itself works on 0.28999999999999998 and gives 0.28; DECIMAL(65, 30) holds 35 integer
+     * digits, fewer places for a wider target.
+     */
+    private static RexNode mysqlExact(
+            RexNode value, RelDataType target, boolean string, boolean approximate, int scale) {
+        if (string) return wide(value, "DECIMAL(65, 30)");
+        if (!approximate || scale == 0) return value;
+        int places = Math.min(MYSQL_MAX_SCALE, MYSQL_MAX_PRECISION - integerDigits(target));
+        return wide(value, "DECIMAL(" + MYSQL_MAX_PRECISION + ", " + places + ")");
+    }
+
+    /**
+     * DuckDB: {@code TRUNC(x)} for an integer target or no places. For a DECIMAL target with places,
+     * a string is read into a wide DECIMAL and truncated as {@code TRUNC(x * 10^s) * 10^-s}; a number
+     * is cut at {@code s} places in its text: {@code CAST(regexp_extract(CAST(x AS VARCHAR),
+     * '^-?[0-9]+([.][0-9]{0,s})?') AS DECIMAL(38, s))}. DuckDB writes a DOUBLE in its shortest form
+     * (0.29), as Calcite reads it, and computes a DECIMAL quotient as a DOUBLE; its arithmetic on the
+     * DOUBLE would give 0.28, and it fails some exact casts to fewer places (DECIMAL(38, 4)
+     * 99999999.9900 to DECIMAL(10, 2)). A DOUBLE below 1e-4 or from 1e16 is written with an exponent,
+     * which is read into DECIMAL(38, 38 - integer digits of the target) and truncated.
      */
     private static RexNode duckDb(RexNode value, RelDataType target, boolean integer, boolean string) {
-        if (integer || target.getScale() == 0) return call(TRUNC, value);
-        int scale = target.getScale();
-        RexNode base = value;
+        int scale = integer ? 0 : target.getScale();
+        if (!string && SqlTypeUtil.isExactNumeric(value.getType()) && divides(value)) {
+            return duckDbQuotient(value, target, scale);
+        }
+        if (scale == 0) return call(TRUNC, value);
         if (string) {
             int wideScale = Math.min(scale + DUCKDB_EXTRA_PLACES, DUCKDB_MAX_PRECISION - integerDigits(target));
-            base = wide(value, "DECIMAL(" + DUCKDB_MAX_PRECISION + ", " + wideScale + ")");
+            return shiftTruncate(wide(value, "DECIMAL(" + DUCKDB_MAX_PRECISION + ", " + wideScale + ")"), scale);
         }
+        RelDataTypeFactory types = REX.getTypeFactory();
+        RexNode text = REX.makeCall(
+                types.createTypeWithNullability(
+                        types.createSqlType(SqlTypeName.VARCHAR),
+                        value.getType().isNullable()),
+                castAs("VARCHAR"),
+                List.of(value));
+        RexNode exponent =
+                REX.makeCall(types.createSqlType(SqlTypeName.BOOLEAN), CONTAINS, List.of(text, REX.makeLiteral("e")));
+        int exponentScale = DUCKDB_MAX_PRECISION - integerDigits(target);
+        RexNode fromExponent =
+                shiftTruncate(wide(text, "DECIMAL(" + DUCKDB_MAX_PRECISION + ", " + exponentScale + ")"), scale);
+        RexNode cut = REX.makeCall(
+                text.getType(),
+                REGEXP_EXTRACT,
+                List.of(text, REX.makeLiteral("^-?[0-9]+([.][0-9]{0," + scale + "})?")));
+        RexNode fromText = wide(cut, "DECIMAL(" + DUCKDB_MAX_PRECISION + ", " + scale + ")");
+        return REX.makeCall(fromText.getType(), SqlStdOperatorTable.CASE, List.of(exponent, fromExponent, fromText));
+    }
+
+    /**
+     * DuckDB computes a quotient of DECIMALs as a DOUBLE: 0.57 / 3 is 0.18999999999999997, where
+     * Calcite's DECIMAL quotient is 0.19. The DOUBLE is rounded to 15 significant digits (a DOUBLE
+     * holds 15 exactly) and then truncated: {@code CAST(printf('%.15g', x) AS DECIMAL(38, 38 - integer
+     * digits))}. Right when the quotient's places to {@code s} lie within its first 15 digits and the
+     * digits after them, up to the 15th, are not all nines.
+     */
+    private static RexNode duckDbQuotient(RexNode value, RelDataType target, int scale) {
+        RelDataTypeFactory types = REX.getTypeFactory();
+        RexNode text = REX.makeCall(
+                types.createTypeWithNullability(
+                        types.createSqlType(SqlTypeName.VARCHAR),
+                        value.getType().isNullable()),
+                PRINTF,
+                List.of(REX.makeLiteral("%.15g"), value));
+        int integerDigits = INTEGERS.contains(target.getSqlTypeName())
+                ? DUCKDB_MAX_PRECISION - DUCKDB_QUOTIENT_PLACES
+                : integerDigits(target);
+        RexNode decimal =
+                wide(text, "DECIMAL(" + DUCKDB_MAX_PRECISION + ", " + (DUCKDB_MAX_PRECISION - integerDigits) + ")");
+        return scale == 0 ? call(TRUNC, decimal) : shiftTruncate(decimal, scale);
+    }
+
+    /** Whether {@code rex} divides, at any depth. */
+    private static boolean divides(RexNode rex) {
+        if (!(rex instanceof RexCall call)) return false;
+        if (call.getKind() == SqlKind.DIVIDE) return true;
+        return call.getOperands().stream().anyMatch(NumericTruncation::divides);
+    }
+
+    /** {@code TRUNC(x * 10^s) * 10^-s}, exact for a DECIMAL {@code x}. */
+    private static RexNode shiftTruncate(RexNode base, int scale) {
         RexNode shifted =
                 REX.makeCall(SqlStdOperatorTable.MULTIPLY, base, REX.makeExactLiteral(BigDecimal.TEN.pow(scale)));
         RexNode back = REX.makeExactLiteral(BigDecimal.ONE.movePointLeft(scale));
         return REX.makeCall(SqlStdOperatorTable.MULTIPLY, call(TRUNC, shifted), back);
+    }
+
+    /** MySQL: {@code TRUNCATE(value, 0)}. */
+    static RexNode mysqlTowardZero(RexNode value) {
+        return truncate(TRUNCATE, value, 0);
     }
 
     private static int integerDigits(RelDataType decimal) {
