@@ -4,6 +4,7 @@
  */
 package bi.saiku.ossie.sql.internal;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -34,7 +35,10 @@ import org.apache.calcite.tools.RelBuilder;
 /**
  * Keeps the condition of {@code AGG(CASE WHEN c THEN e END)} and {@code AGG(e) FILTER (WHERE c)}
  * around an expression {@code e} that can raise an error ({@link #canRaise}), so {@code e} is
- * evaluated only for rows where {@code c} holds.
+ * evaluated only for rows where {@code c} holds. A FILTER whose condition {@code c} itself can raise
+ * is rewritten the same way ({@code COUNT(*)} as {@code COUNT(CASE WHEN c THEN 1 END)}), since
+ * DuckDB evaluates every conjunct of a FILTER condition for every row, while a CASE condition
+ * stops at the first false conjunct (which {@link DivisionGuard} writes first).
  *
  * <p>Calcite's {@code AGGREGATE_CASE_TO_FILTER} rewrites the CASE form into the FILTER form. A
  * warehouse that evaluates the argument of an aggregate before its FILTER (DuckDB), and Calcite
@@ -144,7 +148,10 @@ final class DivisionGuardRules {
                     aggCalls.add(aggCall);
                     continue;
                 }
-                RexNode arg = project.getProjects().get(aggCall.getArgList().get(0));
+                // COUNT(*) FILTER (WHERE c) counts the rows where CASE WHEN c THEN 1 END is not NULL
+                RexNode arg = aggCall.getArgList().isEmpty()
+                        ? rexBuilder.makeExactLiteral(BigDecimal.ONE)
+                        : project.getProjects().get(aggCall.getArgList().get(0));
                 RexNode condition = project.getProjects().get(aggCall.filterArg);
                 RexNode nullValue = rexBuilder.makeNullLiteral(
                         rexBuilder.getTypeFactory().createTypeWithNullability(arg.getType(), true));
@@ -162,11 +169,18 @@ final class DivisionGuardRules {
             call.getPlanner().prune(aggregate);
         }
 
+        /**
+         * A FILTER over an argument that can raise, or whose condition can raise (DuckDB evaluates
+         * both sides of an AND in a FILTER for every row), on an aggregate that ignores NULL.
+         */
         private static boolean filtersRaising(AggregateCall aggCall, Project project) {
-            return aggCall.filterArg >= 0
-                    && aggCall.getArgList().size() == 1
-                    && NULL_IGNORING.contains(aggCall.getAggregation().getKind())
-                    && canRaise(project.getProjects().get(aggCall.getArgList().get(0)));
+            if (aggCall.filterArg < 0
+                    || !NULL_IGNORING.contains(aggCall.getAggregation().getKind())) return false;
+            List<Integer> args = aggCall.getArgList();
+            boolean countStar = args.isEmpty() && aggCall.getAggregation().getKind() == SqlKind.COUNT;
+            if (args.size() != 1 && !countStar) return false;
+            return canRaise(project.getProjects().get(aggCall.filterArg))
+                    || (!countStar && canRaise(project.getProjects().get(args.get(0))));
         }
     }
 }

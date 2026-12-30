@@ -22,4 +22,14 @@ class DuckDbArithmeticRoundTripTest extends ArithmeticRoundTripContract {
     protected String[] unsignedTypes() {
         return new String[] {"UBIGINT", "UINTEGER"};
     }
+
+    @Override
+    protected boolean skipsDivisionInOr() {
+        return true;
+    }
+
+    @Override
+    protected boolean typesUnsignedColumns() {
+        return false;
+    }
 }

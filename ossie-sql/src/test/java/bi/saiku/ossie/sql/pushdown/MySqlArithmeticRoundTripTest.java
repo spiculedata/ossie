@@ -39,4 +39,9 @@ class MySqlArithmeticRoundTripTest extends ArithmeticRoundTripContract {
     protected String[] unsignedTypes() {
         return new String[] {"BIGINT UNSIGNED", "INT UNSIGNED"};
     }
+
+    @Override
+    protected boolean skipsDivisionInOr() {
+        return true;
+    }
 }

@@ -54,11 +54,13 @@ final class ArithmeticUnparse {
 
     /**
      * For a dialect's {@code prepareUnparse}: on MySQL and DuckDB, a division becomes a guarded or
-     * integer division and an AND tests its dividing conjuncts last ({@link DivisionGuard#prepare});
-     * anything else is returned as is.
+     * integer division and an AND or OR tests its dividing operands last ({@link
+     * DivisionGuard#prepare}); on H2, MOD keeps the fraction of its dividend ({@link
+     * DivisionGuard#h2Modulo}); anything else is returned as is.
      */
     static RexNode prepare(RexNode rex, Style style) {
-        return style.dividesExactly() ? DivisionGuard.prepare(rex, style == Style.MYSQL) : rex;
+        if (style.dividesExactly()) return DivisionGuard.prepare(rex, style == Style.MYSQL);
+        return style == Style.H2 ? DivisionGuard.h2Modulo(rex) : rex;
     }
 
     /**

@@ -10,6 +10,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
@@ -21,9 +22,11 @@ import org.apache.calcite.sql.SqlNumericLiteral;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlSpecialOperator;
 import org.apache.calcite.sql.SqlWriter;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.InferTypes;
 import org.apache.calcite.sql.type.OperandTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
+import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeUtil;
 
@@ -36,7 +39,9 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
  * <pre>COALESCE((a) OP NULLIF((b), 0), CASE WHEN x IS NOT NULL AND ... THEN &lt;error&gt; END)</pre>
  *
  * <p>where {@code OP} is MySQL's {@code DIV} or DuckDB's {@code //} (both truncate toward zero) when
- * both operands have a signed integer type, otherwise {@code /}. The quotient is NULL exactly when
+ * both operands have an integer type, otherwise {@code /}. On MySQL an unsigned operand gives {@code
+ * TRUNCATE((a) / NULLIF((b), 0), 0)} instead, as DIV rejects an unsigned dividend whose quotient is
+ * negative. The quotient is NULL exactly when
  * {@code a} or {@code b} is NULL or {@code b} is zero, so the second argument, evaluated only then,
  * raises the error when neither operand is NULL: a NULL operand still gives NULL, as in standard
  * SQL. {@code a} and {@code b} are each written once, so nested divisions grow the SQL linearly.
@@ -81,6 +86,9 @@ final class DivisionGuard {
 
     private static final String MOD = "MOD";
 
+    /** MySQL's {@code TRUNCATE((a) / (b), 0)}: integer division with an unsigned operand. */
+    private static final String TRUNCATE = "TRUNCATE";
+
     /** MySQL's integer division, which truncates toward zero. */
     static final SqlBinaryOperator MYSQL_DIV = integerDivision("DIV");
 
@@ -94,18 +102,24 @@ final class DivisionGuard {
 
     /**
      * For {@code prepareUnparse} on MySQL ({@code mysql} true) or DuckDB: rewrites a DIVIDE or MOD
-     * call, and moves the conjuncts of an AND that divide after the others.
+     * call, and moves the operands of an AND or OR that divide after the others.
      */
     static RexNode prepare(RexNode rex, boolean mysql) {
         if (!(rex instanceof RexCall call)) return rex;
-        if (call.getKind() == SqlKind.AND) return conjunctionDividingLast(call);
+        if (call.getKind() == SqlKind.AND || call.getKind() == SqlKind.OR) return dividingOperandsLast(call);
         if (!isDivision(call)) return rex;
         RexNode dividend = call.getOperands().get(0);
         RexNode divisor = call.getOperands().get(1);
         boolean modulo = call.getKind() == SqlKind.MOD;
-        boolean integer = isSignedInteger(dividend.getType()) && isSignedInteger(divisor.getType());
+        boolean integer = SqlTypeUtil.isIntType(dividend.getType()) && SqlTypeUtil.isIntType(divisor.getType());
+        boolean signed = isSignedInteger(dividend.getType()) && isSignedInteger(divisor.getType());
+        // MySQL's DIV rejects an unsigned dividend whose quotient is negative: truncate instead
+        String integerOperator = !mysql ? "//" : signed ? "DIV" : TRUNCATE;
         if (isNonZeroLiteral(divisor)) {
             if (modulo || !integer) return rex;
+            if (integerOperator.equals(TRUNCATE)) {
+                return new DivisionCall(call.getType(), new GuardedDivision(TRUNCATE, null), call.getOperands());
+            }
             return new DivisionCall(call.getType(), mysql ? MYSQL_DIV : DUCKDB_DIV, call.getOperands());
         }
         Set<RexNode> leaves = new LinkedHashSet<>();
@@ -113,9 +127,43 @@ final class DivisionGuard {
         addNullableLeaves(divisor, leaves);
         List<RexNode> operands = new ArrayList<>(List.of(dividend, divisor));
         operands.addAll(leaves);
-        String operator = modulo ? MOD : integer ? (mysql ? "DIV" : "//") : "/";
+        String operator = modulo ? MOD : integer ? integerOperator : "/";
         String error = mysql ? mysqlError(mysqlErrorType(call.getType())) : DUCKDB_ERROR;
         return new DivisionCall(call.getType(), new GuardedDivision(operator, error), operands);
+    }
+
+    private static final RelDataTypeFactory TYPES = new SqlTypeFactoryImpl(OssieTypeSystem.INSTANCE);
+
+    /**
+     * For {@code prepareUnparse} on H2: {@code MOD(a, b)} with {@code b} cast so that it keeps the
+     * fraction of {@code a}. H2 gives MOD the type of its divisor, so {@code MOD(2.50, 2)} is
+     * {@code MOD(3, 2)} = 1 there, where Calcite and the other warehouses give 0.50. {@code b} is
+     * cast to DOUBLE when {@code a} is approximate and {@code b} is not, and to a DECIMAL with
+     * {@code b}'s integer digits and {@code a}'s scale when {@code a} has more decimal places.
+     */
+    static RexNode h2Modulo(RexNode rex) {
+        if (!(rex instanceof RexCall call)
+                || call.getKind() != SqlKind.MOD
+                || call.getOperands().size() != 2) {
+            return rex;
+        }
+        RexNode dividend = call.getOperands().get(0);
+        RexNode divisor = call.getOperands().get(1);
+        RelDataType a = dividend.getType();
+        RelDataType b = divisor.getType();
+        RelDataType target = null;
+        if (SqlTypeUtil.isApproximateNumeric(a) && !SqlTypeUtil.isApproximateNumeric(b)) {
+            target = TYPES.createSqlType(SqlTypeName.DOUBLE);
+        } else if (SqlTypeUtil.isExactNumeric(a) && SqlTypeUtil.isExactNumeric(b) && a.getScale() > b.getScale()) {
+            int max = TYPES.getTypeSystem().getMaxPrecision(SqlTypeName.DECIMAL);
+            int scale = a.getScale();
+            int precision = Math.min(b.getPrecision() - b.getScale() + scale, max);
+            target = TYPES.createSqlType(SqlTypeName.DECIMAL, precision, Math.min(scale, precision));
+        }
+        if (target == null) return rex;
+        RexNode cast = new DivisionCall(
+                TYPES.createTypeWithNullability(target, b.isNullable()), SqlStdOperatorTable.CAST, List.of(divisor));
+        return new DivisionCall(call.getType(), call.getOperator(), List.of(dividend, cast));
     }
 
     /**
@@ -160,12 +208,13 @@ final class DivisionGuard {
     }
 
     /**
-     * An AND whose conjuncts include a division, with the other conjuncts first, as PostgreSQL and H2
-     * order them by cost: MySQL tests conjuncts in the order written, so {@code i / z <> 99 AND z <>
-     * 0} would otherwise divide by zero where PostgreSQL and H2 do not. AND is commutative, so the
-     * result is unchanged.
+     * An AND or OR whose operands include a division, with the other operands first. MySQL tests them
+     * in the order written and stops at the first that decides the result, so {@code i / z <> 99 AND
+     * z <> 0} would otherwise divide by zero where PostgreSQL and H2 (which order conjuncts by cost)
+     * do not, and {@code i / z > 4 OR z = 0} where MySQL returned rows before division by zero
+     * raised an error. AND and OR are commutative, so the result is unchanged.
      */
-    private static RexNode conjunctionDividingLast(RexCall and) {
+    private static RexNode dividingOperandsLast(RexCall and) {
         List<RexNode> ordered = new ArrayList<>();
         List<RexNode> dividing = new ArrayList<>();
         for (RexNode conjunct : and.getOperands()) {
@@ -246,7 +295,8 @@ final class DivisionGuard {
     /**
      * Operands: the dividend, the divisor, then the leaves that must not be NULL for a zero divisor
      * to raise the error. {@code operator} is an infix division operator or {@code MOD}; {@code
-     * error} is the SQL that raises the error, typed like the quotient.
+     * error} is the SQL that raises the error, typed like the quotient, or null for a divisor
+     * that is a non-zero literal (no guard).
      */
     private static final class GuardedDivision extends SqlSpecialOperator {
         private final String operator;
@@ -260,21 +310,12 @@ final class DivisionGuard {
 
         @Override
         public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-            SqlWriter.Frame coalesce = writer.startFunCall("COALESCE");
-            boolean modulo = operator.equals(MOD);
-            SqlWriter.Frame quotient = modulo ? writer.startFunCall(MOD) : writer.startList("", "");
-            parenthesized(writer, call.operand(0));
-            writer.sep(modulo ? "," : operator);
-            SqlWriter.Frame nullif = writer.startFunCall("NULLIF");
-            parenthesized(writer, call.operand(1));
-            writer.sep(",", true);
-            writer.literal("0");
-            writer.endFunCall(nullif);
-            if (modulo) {
-                writer.endFunCall(quotient);
-            } else {
-                writer.endList(quotient);
+            if (error == null) {
+                quotient(writer, call, false);
+                return;
             }
+            SqlWriter.Frame coalesce = writer.startFunCall("COALESCE");
+            quotient(writer, call, true);
             writer.sep(",", true);
             if (call.operandCount() == 2) {
                 writer.literal(error);
@@ -290,6 +331,38 @@ final class DivisionGuard {
                 writer.keyword("END");
             }
             writer.endFunCall(coalesce);
+        }
+
+        /**
+         * {@code (a) OP (b)}, {@code MOD((a), (b))} or {@code TRUNCATE((a) / (b), 0)}, the divisor
+         * in {@code NULLIF(..., 0)} when {@code guarded}.
+         */
+        private void quotient(SqlWriter writer, SqlCall call, boolean guarded) {
+            boolean modulo = operator.equals(MOD);
+            boolean truncated = operator.equals(TRUNCATE);
+            SqlWriter.Frame outer = modulo || truncated ? writer.startFunCall(operator) : writer.startList("", "");
+            SqlWriter.Frame inner = truncated ? writer.startList("", "") : null;
+            parenthesized(writer, call.operand(0));
+            writer.sep(modulo ? "," : truncated ? "/" : operator);
+            if (guarded) {
+                SqlWriter.Frame nullif = writer.startFunCall("NULLIF");
+                parenthesized(writer, call.operand(1));
+                writer.sep(",", true);
+                writer.literal("0");
+                writer.endFunCall(nullif);
+            } else {
+                parenthesized(writer, call.operand(1));
+            }
+            if (inner != null) {
+                writer.endList(inner);
+                writer.sep(",", true);
+                writer.literal("0");
+            }
+            if (modulo || truncated) {
+                writer.endFunCall(outer);
+            } else {
+                writer.endList(outer);
+            }
         }
     }
 

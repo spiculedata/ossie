@@ -504,6 +504,89 @@ public abstract class ArithmeticRoundTripContract {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void filterConditionThatDividesDoesNotFail(String version) throws Exception {
+        // the other conjunct keeps z2 = 0 (rows 1 and 4) out of the division: rows 2 (7 / 2 = 3) and 3 (5 / 3 = 1)
+        String sql = "SELECT COUNT(*) FILTER (WHERE \"z2\" <> 0 AND \"i\" / \"z2\" > 2),"
+                + " SUM(\"i\") FILTER (WHERE \"i\" / \"z2\" > 2 AND \"z2\" <> 0),"
+                + " MAX(\"f\") FILTER (WHERE \"z2\" <> 0 AND MOD(\"i\", \"z2\") = 2)"
+                + " FROM \"arith_vals\"";
+        double[] expected = {1, 7, 1.0};
+        String doc = version.equals("0.3.0.dev0") ? CURRENT_DOC : LEGACY_DOC;
+        try (OssieEngine engine = engine(doc)) {
+            assertNumbers(expected, rows(engine.executeSql(sql)), "executeSql");
+            try (Connection c = engine.openConnection()) {
+                assertNumbers(expected, rows(c, sql), "openConnection");
+            }
+        }
+        try (Connection c = DriverManager.getConnection(factoryUrl(doc))) {
+            assertNumbers(expected, rows(c, sql), "OssieSchemaFactory");
+        }
+    }
+
+    /**
+     * Whether the warehouse, as Ossie writes the SQL, leaves a division out when another disjunct of
+     * an OR holds. PostgreSQL does not order disjuncts, and may raise the error instead.
+     */
+    protected boolean skipsDivisionInOr() {
+        return false;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void divisionInAnOrKeptOutByAnotherDisjunct(String version) throws Exception {
+        Map<String, List<List<Object>>> cases = new java.util.LinkedHashMap<>();
+        cases.put(
+                "SELECT \"id\" FROM \"arith_vals\" WHERE \"i\" / \"z2\" > 2 OR \"z2\" = 0 ORDER BY \"id\"",
+                List.of(List.of(1L), List.of(2L), List.of(4L)));
+        cases.put(
+                "SELECT \"id\" FROM \"arith_vals\" WHERE (\"i\" / \"z2\" > 2 AND \"z2\" <> 0) OR \"id\" = 1 ORDER BY \"id\"",
+                List.of(List.of(1L), List.of(2L)));
+        cases.put(
+                "SELECT \"id\" FROM \"arith_vals\" WHERE NOT (\"i\" / \"z2\" <= 2 AND \"z2\" <> 0) ORDER BY \"id\"",
+                List.of(List.of(1L), List.of(2L), List.of(4L)));
+        cases.put(
+                "SELECT \"id\" FROM \"arith_vals\" WHERE NOT (\"i\" / \"z2\" <= 2) OR NOT (\"z2\" <> 0) ORDER BY \"id\"",
+                List.of(List.of(1L), List.of(2L), List.of(4L)));
+        String doc = version.equals("0.3.0.dev0") ? CURRENT_DOC : LEGACY_DOC;
+        try (OssieEngine engine = engine(doc)) {
+            for (Map.Entry<String, List<List<Object>>> c : cases.entrySet()) {
+                if (skipsDivisionInOr()) {
+                    assertEquals(c.getValue(), rows(engine.executeSql(c.getKey())), c.getKey());
+                } else {
+                    // the rows Calcite's order of evaluation gives, or the error
+                    try {
+                        assertEquals(c.getValue(), rows(engine.executeSql(c.getKey())), c.getKey());
+                    } catch (AssertionError e) {
+                        throw e;
+                    } catch (Exception e) {
+                        assertDivisionByZero(
+                                () -> {
+                                    throw e;
+                                },
+                                c.getKey());
+                    }
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void moduloOfAFractionKeepsTheFraction(String version) throws Exception {
+        // H2 types MOD like its divisor, so MOD(2.50, 2) was 0 there
+        String sql = "SELECT MOD(\"dx\", 2), MOD(\"f\", 2), MOD(\"dx\", \"j\") FROM \"arith_vals\" ORDER BY \"id\"";
+        Double[][] expected = {{0.5, 0.5, 0.5}, {-0.5, -0.5, -0.5}, {1.0, 1.0, 1.0}, {null, null, null}};
+        String doc = version.equals("0.3.0.dev0") ? CURRENT_DOC : LEGACY_DOC;
+        try (OssieEngine engine = engine(doc)) {
+            assertRows(expected, rows(engine.executeSql(sql)), "executeSql");
+        }
+        try (Connection c = DriverManager.getConnection(factoryUrl(doc))) {
+            assertRows(expected, rows(c, sql), "OssieSchemaFactory");
+        }
+    }
+
     // ---- MOD ----
 
     @ParameterizedTest
@@ -635,18 +718,29 @@ public abstract class ArithmeticRoundTripContract {
         }
     }
 
+    /**
+     * Whether Calcite sees the warehouse's unsigned columns as integers. DuckDB's JDBC driver reports
+     * UBIGINT and UINTEGER columns as type OTHER, which Calcite reads as ANY: Calcite has no integer
+     * division for them, and DuckDB divides them exactly.
+     */
+    protected boolean typesUnsignedColumns() {
+        return true;
+    }
+
     @Test
-    void unsignedDividedBySignedIsNotIntegerDivision() throws Exception {
+    void unsignedIntegerDivisionTruncatesTowardZero() throws Exception {
         String[] types = unsignedTypes();
         Assumptions.assumeTrue(types != null, "no unsigned types");
+        Assumptions.assumeTrue(typesUnsignedColumns(), "unsigned columns reach Calcite as ANY");
         try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
                 Statement st = c.createStatement()) {
             st.execute("DROP TABLE IF EXISTS arith_unsigned");
-            st.execute("CREATE TABLE arith_unsigned (id INT, u " + types[0] + ", ui " + types[1] + ", i INT)");
-            st.execute("INSERT INTO arith_unsigned VALUES (1, 7, 7, -2)");
+            st.execute("CREATE TABLE arith_unsigned (id INT, u " + types[0] + ", i INT, w " + types[0] + ")");
+            st.execute("INSERT INTO arith_unsigned VALUES (1, 7, -2, 18446744073709551615)");
+            st.execute("INSERT INTO arith_unsigned VALUES (2, 10, 3, 18446744073709551615)");
+            st.execute("INSERT INTO arith_unsigned VALUES (3, 1, 4, 18446744073709551615)");
         }
-        // an unsigned operand is not one of Calcite's (signed) integer types: the warehouse divides
-        // exactly, as before, rather than with an integer division that rejects a negative quotient
+        // an unsigned operand is still an integer: Calcite truncates the quotient toward zero
         String doc =
                 """
                 version: 0.2.0.dev0
@@ -659,10 +753,34 @@ public abstract class ArithmeticRoundTripContract {
                     fields:
                     - name: id
                       expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
+                  metrics:
+                  - name: sum_u_div_i
+                    expression: {dialects: [{dialect: ANSI_SQL, expression: "SUM(arith_unsigned.u / arith_unsigned.i)"}]}
                 """;
         try (OssieEngine engine = engine(doc)) {
-            List<List<Object>> rows = rows(engine.executeSql("SELECT \"u\" / \"i\" FROM \"arith_unsigned\""));
-            assertNumbers(new double[] {-3.5}, rows, "unsigned / signed");
+            List<List<Object>> quotients =
+                    rows(engine.executeSql("SELECT \"u\" / \"i\", \"u\" / 3 FROM \"arith_unsigned\" ORDER BY \"id\""));
+            assertRows(new Double[][] {{-3.0, 2.0}, {3.0, 3.0}, {0.0, 0.0}}, quotients, "u / i, u / 3");
+            assertNumbers(
+                    new double[] {0},
+                    rows(engine.executeSql("SELECT SUM(\"u\" / \"i\") FROM \"arith_unsigned\"")),
+                    "SUM(u / i)");
+            assertEquals(
+                    List.of(List.of(2L)),
+                    rows(engine.executeSql("SELECT \"id\" FROM \"arith_unsigned\" WHERE \"u\" / \"i\" = 3")),
+                    "WHERE u / i = 3");
+            Object big = rows(engine.executeSql("SELECT \"w\" / 5 FROM \"arith_unsigned\" WHERE \"id\" = 1"))
+                    .get(0)
+                    .get(0);
+            assertEquals(
+                    0,
+                    new BigDecimal("3689348814741910323").compareTo(new BigDecimal(big.toString())),
+                    "w / 5: " + big);
+            OssieResult metric = engine.execute(OssieQuery.builder()
+                    .factDataset("arith_unsigned")
+                    .values("sum_u_div_i")
+                    .build());
+            assertNumbers(new double[] {0}, rows(metric), "metric SUM(u / i)");
         }
     }
 

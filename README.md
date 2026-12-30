@@ -621,6 +621,32 @@ a pattern as an escape by default, it is pushed down as
 `LIKE pattern ESCAPE ''`, for documents of every version (on MySQL with
 `NO_BACKSLASH_ESCAPES`, which has no default escape, it is left as is).
 
+Arithmetic follows Calcite (standard SQL) on every warehouse, for documents
+of every version, the shelf, raw SQL and `OssieSchemaFactory` connections:
+
+- `x / 0` and `MOD(x, 0)` raise an error, for integer, DECIMAL and DOUBLE
+  `x` alike (a NULL operand still gives NULL). Postgres and H2 do this
+  natively; on MySQL, MariaDB and DuckDB, which return NULL (or Infinity),
+  Ossie writes the division as `COALESCE(a / NULLIF(b, 0), <error>)`. DuckDB
+  reports `Invalid Input Error: Division by zero`. MySQL and MariaDB have no
+  function that raises an error in a query, so the error is an overflow whose
+  message quotes the text: `Data truncation: BIGINT UNSIGNED value is out of
+  range in '(~(0) + char_length('Division by zero'))'`. To keep the error out
+  of rows that a condition excludes, the dividing operands of `AND` and `OR`
+  are written last, and an aggregate whose `CASE` or `FILTER` guards a
+  division keeps the guard around it. On MySQL / MariaDB this makes
+  `WHERE i / z > 4 OR z = 0` return rows where Postgres, which does not
+  reorder `OR`, raises the error.
+- Dividing an integer by an integer truncates toward zero (`-7 / 2` is
+  `-3`), unsigned integers included on MySQL / MariaDB. On DuckDB, unsigned
+  columns (`UBIGINT`, `UINTEGER`) reach Calcite untyped, so they are divided
+  exactly. `OSSIE_SQL_2026` expressions in 0.3 documents use true division
+  instead (below).
+- `MOD` keeps the sign of the dividend and the fraction of a DECIMAL or
+  DOUBLE dividend (`MOD(-7.50, 2)` is `-1.50`, also on H2).
+- `^` is bitwise XOR, as in Calcite, not POWER (`2 ^ 3` is `1`); use
+  `POWER(a, b)` for powers.
+
 ---
 
 ## OSSIE_SQL_2026 semantics

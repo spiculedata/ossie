@@ -131,6 +131,11 @@ public final class OssieSqlDialects {
                     .withNullCollation(NullCollation.LOW)
                     .withDataTypeSystem(OssieTypeSystem.INSTANCE)) {
                 @Override
+                public RexNode prepareUnparse(RexNode rex) {
+                    return ArithmeticUnparse.prepare(super.prepareUnparse(rex), Style.H2);
+                }
+
+                @Override
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                     if (DatetimeFloorUnparse.h2(writer, call)) return;
                     if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
@@ -231,6 +236,11 @@ public final class OssieSqlDialects {
      */
     static SqlDialect legacyH2(DatabaseMetaData metaData) {
         return new H2SqlDialect(SqlDialects.createContext(metaData)) {
+            @Override
+            public RexNode prepareUnparse(RexNode rex) {
+                return ArithmeticUnparse.prepare(super.prepareUnparse(rex), Style.H2);
+            }
+
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                 if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
