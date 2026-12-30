@@ -6,7 +6,9 @@ package bi.saiku.ossie.sql.internal;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.function.Predicate;
 import org.apache.calcite.plan.RelOptPlanner;
 import org.apache.calcite.plan.RelOptRule;
 import org.apache.calcite.plan.RelOptRuleCall;
@@ -17,35 +19,52 @@ import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.logical.LogicalAggregate;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.rules.CoreRules;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 
 /**
- * Keeps the condition of {@code AGG(CASE WHEN c THEN x / y END)} and {@code AGG(x / y) FILTER (WHERE
- * c)} around the division, so the division is evaluated only for rows where {@code c} holds.
+ * Keeps the condition of {@code AGG(CASE WHEN c THEN e END)} and {@code AGG(e) FILTER (WHERE c)}
+ * around an expression {@code e} that can raise an error ({@link #canRaise}), so {@code e} is
+ * evaluated only for rows where {@code c} holds.
  *
  * <p>Calcite's {@code AGGREGATE_CASE_TO_FILTER} rewrites the CASE form into the FILTER form. A
  * warehouse that evaluates the argument of an aggregate before its FILTER (DuckDB), and Calcite
- * itself when it aggregates for a warehouse without FILTER (MySQL), then divides by the zero that
- * {@code c} excluded: an error where PostgreSQL and H2 return the sum. So that rule is replaced by
- * one that leaves an aggregate alone when a CASE in its input contains a division, and a FILTER over
- * a division is rewritten into the CASE form, which every warehouse evaluates lazily, for the
- * aggregates that ignore NULL (where the two forms are equal).
+ * itself when it aggregates for a warehouse without FILTER (MySQL), then evaluates {@code e} on the
+ * rows {@code c} excluded: {@code SUM(CASE WHEN z <> 0 THEN i / z END)} divides by zero and {@code
+ * SUM(CASE WHEN ok THEN CAST(s AS INTEGER) END)} casts a non-numeric string, an error where
+ * PostgreSQL and H2 return the sum. So that rule is replaced by one that leaves an aggregate alone
+ * when a CASE in its input contains such an expression, and a FILTER over one is rewritten into the
+ * CASE form, which every warehouse evaluates lazily, for the aggregates that ignore NULL (where the
+ * two forms are equal).
  */
 final class DivisionGuardRules {
 
-    /** {@code AGGREGATE_CASE_TO_FILTER}, except where a CASE guards a division. */
+    private static final Set<String> SUBSTRINGS = Set.of("SUBSTRING", "SUBSTR");
+
+    /**
+     * The calls that can raise an error for some rows: division (by zero), a cast of a character
+     * value to a number, date or time (an unparseable string), and SUBSTRING (a negative length). A
+     * guard that raises an error inside a CASE (such as a string-cast guard) adds its test here.
+     */
+    private static final List<Predicate<RexCall>> CAN_RAISE = List.of(
+            call -> call.getKind() == SqlKind.DIVIDE,
+            DivisionGuardRules::castsCharacterToNumberOrDatetime,
+            call -> SUBSTRINGS.contains(call.getOperator().getName().toUpperCase(Locale.ROOT)));
+
+    /** {@code AGGREGATE_CASE_TO_FILTER}, except where a CASE guards an expression that can raise. */
     static final RelOptRule CASE_TO_FILTER = CoreRules.AGGREGATE_CASE_TO_FILTER
             .config
             .withOperandSupplier(b0 -> b0.operand(Aggregate.class).oneInput(b1 -> b1.operand(Project.class)
-                    .predicate(p -> p.getProjects().stream().noneMatch(DivisionGuardRules::caseGuardsDivision))
+                    .predicate(p -> p.getProjects().stream().noneMatch(DivisionGuardRules::caseGuardsRaising))
                     .anyInputs()))
             .toRule();
 
-    /** {@code AGG(x / y) FILTER (WHERE c)} to {@code AGG(CASE WHEN c THEN x / y END)}. */
+    /** {@code AGG(e) FILTER (WHERE c)} to {@code AGG(CASE WHEN c THEN e END)}, {@code e} can raise. */
     static final RelOptRule FILTER_TO_CASE = new FilterToCaseRule();
 
     private static final Set<SqlKind> NULL_IGNORING =
@@ -61,16 +80,24 @@ final class DivisionGuardRules {
         planner.addRule(FILTER_TO_CASE);
     }
 
-    private static boolean caseGuardsDivision(RexNode node) {
+    /** Whether {@code node} contains a call that can raise an error for some rows. */
+    static boolean canRaise(RexNode node) {
         if (!(node instanceof RexCall call)) return false;
-        if (call.getKind() == SqlKind.CASE && containsDivision(call)) return true;
-        return call.getOperands().stream().anyMatch(DivisionGuardRules::caseGuardsDivision);
+        if (CAN_RAISE.stream().anyMatch(test -> test.test(call))) return true;
+        return call.getOperands().stream().anyMatch(DivisionGuardRules::canRaise);
     }
 
-    private static boolean containsDivision(RexNode node) {
+    private static boolean caseGuardsRaising(RexNode node) {
         if (!(node instanceof RexCall call)) return false;
-        if (call.getKind() == SqlKind.DIVIDE) return true;
-        return call.getOperands().stream().anyMatch(DivisionGuardRules::containsDivision);
+        if (call.getKind() == SqlKind.CASE && canRaise(call)) return true;
+        return call.getOperands().stream().anyMatch(DivisionGuardRules::caseGuardsRaising);
+    }
+
+    private static boolean castsCharacterToNumberOrDatetime(RexCall call) {
+        if (call.getKind() != SqlKind.CAST || call.getOperands().isEmpty()) return false;
+        RelDataType target = call.getType();
+        return SqlTypeUtil.inCharFamily(call.getOperands().get(0).getType())
+                && (SqlTypeUtil.isNumeric(target) || SqlTypeUtil.isDatetime(target));
     }
 
     private static final class FilterToCaseRule extends RelOptRule {
@@ -88,7 +115,7 @@ final class DivisionGuardRules {
             List<AggregateCall> aggCalls = new ArrayList<>();
             boolean changed = false;
             for (AggregateCall aggCall : aggregate.getAggCallList()) {
-                if (!filtersDivision(aggCall, project)) {
+                if (!filtersRaising(aggCall, project)) {
                     aggCalls.add(aggCall);
                     continue;
                 }
@@ -110,12 +137,11 @@ final class DivisionGuardRules {
             call.getPlanner().prune(aggregate);
         }
 
-        private static boolean filtersDivision(AggregateCall aggCall, Project project) {
+        private static boolean filtersRaising(AggregateCall aggCall, Project project) {
             return aggCall.filterArg >= 0
                     && aggCall.getArgList().size() == 1
                     && NULL_IGNORING.contains(aggCall.getAggregation().getKind())
-                    && containsDivision(
-                            project.getProjects().get(aggCall.getArgList().get(0)));
+                    && canRaise(project.getProjects().get(aggCall.getArgList().get(0)));
         }
     }
 }

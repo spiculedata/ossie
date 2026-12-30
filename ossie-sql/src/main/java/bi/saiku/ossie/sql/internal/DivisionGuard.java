@@ -45,9 +45,13 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
  * {@code (i / j) / j} tests {@code i} and {@code j}, not a copy of {@code i / j}; any other
  * operand is its own leaf. Operands that cannot be NULL need no test.
  *
- * <p>The error is DuckDB's {@code error('Division by zero')}. MySQL has no function that raises an
- * error in a query; {@code GTID_SUBSET('Division by zero', '')} fails with "Malformed GTID set
- * specification 'Division by zero'.", and MySQL evaluates it only when it is reached.
+ * <p>The error is DuckDB's {@code error('Division by zero')}. MySQL and MariaDB (which share this
+ * dialect) have no function that raises an error in a query; {@code ~0 + CHAR_LENGTH('Division by
+ * zero')} overflows BIGINT UNSIGNED on both, and the error message quotes the expression, text
+ * included: {@code BIGINT UNSIGNED value is out of range in '(~(0) + char_length('Division by
+ * zero'))'}. MySQL evaluates it only when it is reached, and does not fold it out of the message in
+ * a WHERE (it does fold {@code 'Division by zero' IS NOT NULL} to {@code true}). Every function and
+ * operator the guard uses exists in MariaDB as in MySQL.
  *
  * <p>A guard does not see the condition of a surrounding CASE, FILTER or AND: those are kept
  * around the division by {@link DivisionGuardRules} (CASE and FILTER in aggregates) and by writing
@@ -58,7 +62,7 @@ final class DivisionGuard {
     /** Text every division-by-zero error raised by a guard contains. */
     static final String DIVISION_BY_ZERO = "Division by zero";
 
-    private static final String MYSQL_ERROR = "IF(GTID_SUBSET('" + DIVISION_BY_ZERO + "', ''), NULL, NULL)";
+    private static final String MYSQL_ERROR = "IF(~0 + CHAR_LENGTH('" + DIVISION_BY_ZERO + "') > 0, NULL, NULL)";
 
     private static final String DUCKDB_ERROR = "error('" + DIVISION_BY_ZERO + "')";
 

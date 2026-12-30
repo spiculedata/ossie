@@ -169,6 +169,16 @@ public abstract class ArithmeticRoundTripContract {
         4, 2, 1.0 / 3, (-1.25 + 1.0 / 3) / 2, 4, (-1.25 + 1.0 / 3) / 2, 4
     };
 
+    /**
+     * A cast of a string to INTEGER that fails for rows 1 and 4 ('x', 'y'), inside aggregates whose
+     * CASE or FILTER keeps those rows out: 12 + 30.
+     */
+    private static final String RAW_GUARDED_CASTS = "SELECT"
+            + " SUM(CASE WHEN \"z2\" <> 0 THEN CAST(\"s\" AS INTEGER) END),"
+            + " MAX(CASE WHEN \"z2\" <> 0 THEN CAST(\"s\" AS INTEGER) END),"
+            + " SUM(CAST(\"s\" AS INTEGER)) FILTER (WHERE \"z2\" <> 0)"
+            + " FROM \"arith_vals\"";
+
     /** A division whose zero divisor the other conjunct or disjunct of a WHERE keeps out. */
     private static final List<String> RAW_GUARDED_FILTERS = List.of(
             "SELECT \"id\" FROM \"arith_vals\" WHERE \"i\" / \"z2\" <> 99 AND \"z2\" <> 0 ORDER BY \"id\"",
@@ -214,11 +224,11 @@ public abstract class ArithmeticRoundTripContract {
                 Statement st = c.createStatement()) {
             st.execute("DROP TABLE IF EXISTS arith_vals");
             st.execute("CREATE TABLE arith_vals (id INT, i INT, j INT, z INT, dx DECIMAL(10,2), dz DECIMAL(10,2), f "
-                    + doubleType() + ", fz " + doubleType() + ", z2 INT)");
-            st.execute("INSERT INTO arith_vals VALUES (1, -7, 2, 0, 2.50, 0.00, 2.5, 0.0, 0)");
-            st.execute("INSERT INTO arith_vals VALUES (2, 7, -2, 0, -2.50, 0.00, -2.5, 0.0, 2)");
-            st.execute("INSERT INTO arith_vals VALUES (3, 5, 3, 0, 1.00, 0.00, 1.0, 0.0, 3)");
-            st.execute("INSERT INTO arith_vals VALUES (4, NULL, 3, 0, NULL, 0.00, NULL, 0.0, 0)");
+                    + doubleType() + ", fz " + doubleType() + ", z2 INT, s VARCHAR(10))");
+            st.execute("INSERT INTO arith_vals VALUES (1, -7, 2, 0, 2.50, 0.00, 2.5, 0.0, 0, 'x')");
+            st.execute("INSERT INTO arith_vals VALUES (2, 7, -2, 0, -2.50, 0.00, -2.5, 0.0, 2, '12')");
+            st.execute("INSERT INTO arith_vals VALUES (3, 5, 3, 0, 1.00, 0.00, 1.0, 0.0, 3, '30')");
+            st.execute("INSERT INTO arith_vals VALUES (4, NULL, 3, 0, NULL, 0.00, NULL, 0.0, 0, 'y')");
         }
     }
 
@@ -393,6 +403,22 @@ public abstract class ArithmeticRoundTripContract {
         }
         try (Connection c = DriverManager.getConnection(factoryUrl(doc))) {
             assertNumbers(GUARDED_AGGREGATES, rows(c, RAW_GUARDED_AGGREGATES), "OssieSchemaFactory");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void rawSqlGuardedCastsInsideAggregatesDoNotFail(String version) throws Exception {
+        String doc = version.equals("0.3.0.dev0") ? CURRENT_DOC : LEGACY_DOC;
+        double[] expected = {42, 30, 42};
+        try (OssieEngine engine = engine(doc)) {
+            assertNumbers(expected, rows(engine.executeSql(RAW_GUARDED_CASTS)), "executeSql");
+            try (Connection c = engine.openConnection()) {
+                assertNumbers(expected, rows(c, RAW_GUARDED_CASTS), "openConnection");
+            }
+        }
+        try (Connection c = DriverManager.getConnection(factoryUrl(doc))) {
+            assertNumbers(expected, rows(c, RAW_GUARDED_CASTS), "OssieSchemaFactory");
         }
     }
 
