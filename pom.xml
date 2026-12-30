@@ -6,7 +6,7 @@
 
     <groupId>bi.saiku.ossie</groupId>
     <artifactId>ossie-parent</artifactId>
-    <version>0.2.1</version>
+    <version>0.2.2-SNAPSHOT</version>
     <packaging>pom</packaging>
 
     <name>ossie (parent)</name>
