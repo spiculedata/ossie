@@ -105,7 +105,8 @@ public final class OssieSqlDialects {
      * DatePartUnparse}, #36); {@code FLOOR(d TO WEEK)} starting weeks on Sunday as Calcite does
      * ({@link WeekStart}, #49); {@code ^}, integer division and division by zero as {@link
      * ArithmeticUnparse} writes them, and DuckDB's unsigned types in casts (#44); the string
-     * semantics of {@link WarehouseStrings} (#38).
+     * semantics of {@link WarehouseStrings} (#38); {@code SIMILAR TO} as a regular expression with
+     * Calcite's meaning ({@link SimilarToUnparse}, #52).
      */
     public static final SqlDialect LEGACY_DUCKDB =
             new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT
@@ -129,6 +130,8 @@ public final class OssieSqlDialects {
                     if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.DUCKDB)) return;
                     if (DatePartUnparse.postgresOrDuckDb(writer, call)) return;
                     if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB)) return;
+                    if (SimilarToUnparse.unparse(writer, call, leftPrec, rightPrec, SimilarToUnparse.Flavor.RE2))
+                        return;
                     super.unparseCall(writer, call, leftPrec, rightPrec);
                 }
             };
@@ -160,6 +163,8 @@ public final class OssieSqlDialects {
                     if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.DUCKDB)) return;
                     if (DatePartUnparse.postgresOrDuckDb(writer, call)) return;
                     if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB)) return;
+                    if (SimilarToUnparse.unparse(writer, call, leftPrec, rightPrec, SimilarToUnparse.Flavor.RE2))
+                        return;
                     super.unparseCall(writer, call, leftPrec, rightPrec);
                 }
             };
@@ -297,7 +302,7 @@ public final class OssieSqlDialects {
         };
     }
 
-    private static SqlDialect postgresNoLikeEscape(SqlDialect.Context context) {
+    static SqlDialect postgresNoLikeEscape(SqlDialect.Context context) {
         return new PostgresqlSqlDialect(context) {
             @Override
             public RexNode prepareUnparse(RexNode rex) {
@@ -309,6 +314,8 @@ public final class OssieSqlDialects {
                 if (DatePartUnparse.postgresOrDuckDb(writer, call)) return;
                 if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
                 if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.POSTGRES)) return;
+                if (SimilarToUnparse.unparse(writer, call, leftPrec, rightPrec, SimilarToUnparse.Flavor.POSTGRES))
+                    return;
                 super.unparseCall(writer, call, leftPrec, rightPrec);
             }
         };

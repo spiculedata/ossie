@@ -17,4 +17,9 @@ class DuckDbLikeRoundTripTest extends LikeRoundTripContract {
     protected String jdbcUrl() {
         return "jdbc:duckdb:" + dir.resolve("likes.duckdb").toAbsolutePath();
     }
+
+    @Override
+    protected boolean runsSimilarTo() {
+        return true;
+    }
 }

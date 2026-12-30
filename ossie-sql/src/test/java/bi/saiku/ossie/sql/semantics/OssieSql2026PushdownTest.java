@@ -239,8 +239,8 @@ class OssieSql2026PushdownTest {
         for (String url : new String[] {"jdbc:duckdb:/x", "jdbc:quack://h"}) {
             // Legacy DuckDB: Calcite's Postgres dialect with DuckDB's real NULL order (#53) and
             // 38-digit DECIMAL casts like the connection (#35); only EXTRACT(DOW) (#36),
-            // FLOOR(d TO WEEK) (#49), arithmetic (#44) and some string operations (#38) are written
-            // differently
+            // FLOOR(d TO WEEK) (#49), arithmetic (#44), some string operations (#38) and SIMILAR TO
+            // (#52) are written differently
             SqlDialect legacyDuckDb =
                     OssieSqlDialects.forJdbcUrl(url, "0.2.0.dev0").create(null);
             assertSame(OssieSqlDialects.LEGACY_DUCKDB, legacyDuckDb, url);
