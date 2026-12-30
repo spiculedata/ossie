@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import bi.saiku.ossie.OssieYamlReader;
 import bi.saiku.ossie.sql.OssieEngine;
+import bi.saiku.ossie.sql.OssieQuery;
 import bi.saiku.ossie.sql.OssieResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -97,6 +98,15 @@ public abstract class UntypedColumnRoundTripContract {
               fields:
               - {name: k, expression: {sql: "k"}}
               - {name: label, expression: {sql: "label"}}
+            metrics:
+            - name: payload_count
+              expression: {sql: "COUNT(untyped_vals.payload)"}
+            - name: payload_sum
+              expression: {sql: "SUM(untyped_vals.payload)"}
+            - name: payload_max
+              expression: {sql: "MAX(untyped_vals.payload)"}
+            - name: payload_abs_sum
+              expression: {sql: "SUM(ABS(untyped_vals.payload))"}
             """;
 
     @TempDir
@@ -121,6 +131,19 @@ public abstract class UntypedColumnRoundTripContract {
 
     /** A value of {@link #untypedType} as a SQL literal of the warehouse. */
     protected abstract String untypedValue();
+
+    /**
+     * The text of {@link #untypedValue} when the column may be compared with a character literal as
+     * text, or null when such a comparison is refused (JSON, whose text is not the value).
+     */
+    protected String untypedText() {
+        return null;
+    }
+
+    /** Whether {@link #untypedText} is compared ignoring case (a UUID, written in lower case). */
+    protected boolean untypedTextIgnoresCase() {
+        return false;
+    }
 
     /** The warehouse's {@code DECIMAL(p, s) UNSIGNED}, or null when it has none. */
     protected String decimalUnsignedType() {
@@ -227,16 +250,117 @@ public abstract class UntypedColumnRoundTripContract {
     }
 
     Stream<String> refusedUses() {
-        return Stream.of(
+        Stream<String> uses = Stream.of(
                 "CAST(\"payload\" AS INTEGER)",
                 "CAST(\"payload\" AS DECIMAL(10,2))",
                 "CAST(\"payload\" AS DATE)",
-                "\"payload\" = 'abc'",
                 "\"payload\" < 'b'",
+                "\"payload\" BETWEEN 'a' AND 'b'",
                 "\"payload\" = \"vc\"",
+                "\"payload\" = 7",
+                "\"payload\" IN (7, 8)",
                 "\"payload\" LIKE 'a%'",
                 "\"payload\" + 1",
-                "- \"payload\"");
+                "- \"payload\"",
+                "\"payload\" + INTERVAL '1' HOUR",
+                "ABS(\"payload\")",
+                "FLOOR(\"payload\")",
+                "ROUND(\"payload\")",
+                "POWER(\"payload\", 1)",
+                "SIGN(\"payload\")",
+                "SQRT(\"payload\")",
+                "UPPER(\"payload\")",
+                "\"payload\" || 'z'",
+                "CASE \"payload\" WHEN 7 THEN 'seven' ELSE 'other' END",
+                "SUM(\"payload\") OVER ()",
+                "\"id\" IN (SELECT CAST(\"payload\" AS INTEGER) FROM \"untyped_vals\")",
+                "(SELECT MAX(\"y\".\"payload\") FROM \"untyped_vals\" AS \"y\")",
+                "EXISTS (SELECT 1 FROM \"untyped_vals\" AS \"y\" WHERE \"y\".\"payload\" = 7)");
+        return untypedText() == null
+                ? Stream.concat(uses, Stream.of("\"payload\" = 'abc'", "\"payload\" IN ('abc', 'def')"))
+                : uses;
+    }
+
+    Stream<String> refusedAggregates() {
+        return Stream.of(
+                "SUM(\"payload\")",
+                "AVG(\"payload\")",
+                "MIN(\"payload\")",
+                "MAX(\"payload\")",
+                "STDDEV_POP(\"payload\")",
+                "SUM(CASE WHEN \"id\" > 0 THEN \"payload\" END)",
+                "SUM(ABS(\"payload\"))",
+                "SUM(\"id\") FILTER (WHERE \"payload\" = 7)");
+    }
+
+    @ParameterizedTest
+    @MethodSource("refusedAggregates")
+    void untypedAggregatesFailOnEveryPath(String aggregate) throws Exception {
+        String sql = "SELECT " + aggregate + " AS v FROM \"untyped_vals\"";
+        try (OssieEngine engine = engine()) {
+            assertRefused(assertThrows(Exception.class, () -> engine.executeSql(sql)), aggregate);
+            try (Connection c = engine.openConnection()) {
+                assertRefused(assertThrows(Exception.class, () -> rows(c, sql)), aggregate);
+            }
+        }
+        try (Connection c = DriverManager.getConnection(factoryUrl())) {
+            assertRefused(assertThrows(Exception.class, () -> rows(c, sql)), aggregate);
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"payload_sum", "payload_max", "payload_abs_sum"})
+    void modelMetricsOverUntypedColumnsFail(String metric) throws Exception {
+        try (OssieEngine engine = engine()) {
+            assertRefused(
+                    assertThrows(
+                            Exception.class,
+                            () -> engine.execute(OssieQuery.builder()
+                                    .factDataset("untyped_vals")
+                                    .values(metric)
+                                    .build())),
+                    metric);
+        }
+    }
+
+    @Test
+    void untypedColumnsCompareWithTextLiteralsAsText() throws Exception {
+        assumeTrue(untypedText() != null, "this warehouse's untyped column is not compared as text");
+        String text = untypedText();
+        String all = "[[1], [2], [3], [4], [6], [7], [8], [9]]";
+        List<String[]> cases = new ArrayList<>(List.of(
+                new String[] {"\"payload\" = '" + text + "'", all},
+                new String[] {"'" + text + "' = \"payload\"", all},
+                new String[] {"\"payload\" IN ('" + text + "', 'zzz')", all},
+                new String[] {"\"payload\" <> '" + text + "'", "[]"},
+                new String[] {"\"payload\" NOT IN ('" + text + "')", "[]"},
+                new String[] {"\"payload\" = 'zzz'", "[]"},
+                new String[] {"\"payload\" IS NOT DISTINCT FROM '" + text + "'", all}));
+        String upper = text.toUpperCase(java.util.Locale.ROOT);
+        if (!upper.equals(text)) {
+            cases.add(new String[] {"\"payload\" = '" + upper + "'", untypedTextIgnoresCase() ? all : "[]"});
+        }
+        try (OssieEngine engine = engine()) {
+            for (String[] c : cases) {
+                String sql = "SELECT \"id\" FROM \"untyped_vals\" WHERE " + c[0] + " ORDER BY \"id\"";
+                assertEquals(c[1], rows(engine.executeSql(sql)).toString(), c[0]);
+                try (Connection open = engine.openConnection()) {
+                    assertEquals(c[1], rows(open, sql).toString(), "openConnection: " + c[0]);
+                }
+            }
+            OssieResult filtered = engine.execute(OssieQuery.builder()
+                    .factDataset("untyped_vals")
+                    .values("payload_count")
+                    .filter("untyped_vals", "payload", "in", List.of(text, "zzz"))
+                    .build());
+            assertEquals("[[8]]", rows(filtered).toString(), "shelf filter in");
+        }
+        try (Connection c = DriverManager.getConnection(factoryUrl())) {
+            assertEquals(
+                    all,
+                    rows(c, "SELECT \"id\" FROM \"untyped_vals\" WHERE \"payload\" = '" + text + "' ORDER BY \"id\"")
+                            .toString());
+        }
     }
 
     @ParameterizedTest
@@ -252,6 +376,8 @@ public abstract class UntypedColumnRoundTripContract {
         try (Connection c = DriverManager.getConnection(factoryUrl())) {
             assertRefused(assertThrows(Exception.class, () -> rows(c, sql)), expression);
         }
+        // A window is not allowed in WHERE, and Calcite simplifies a CASE or EXISTS IS NOT NULL to TRUE.
+        if (expression.contains(" OVER ") || expression.startsWith("CASE") || expression.startsWith("EXISTS")) return;
         String filter = "SELECT \"id\" FROM \"untyped_vals\" WHERE " + expression + " IS NOT NULL";
         try (OssieEngine engine = engine()) {
             assertRefused(assertThrows(Exception.class, () -> engine.executeSql(filter)), expression);
@@ -289,6 +415,19 @@ public abstract class UntypedColumnRoundTripContract {
                             engine,
                             "SELECT COUNT(DISTINCT \"payload\") AS d, COUNT(\"payload\") AS n"
                                     + " FROM \"untyped_vals\""));
+            assertEquals(
+                    "[[8]]",
+                    outcome(
+                            engine,
+                            "SELECT COUNT(*) AS n FROM \"untyped_vals\" WHERE \"id\" IN"
+                                    + " (SELECT \"y\".\"id\" FROM \"untyped_vals\" AS \"y\" WHERE \"y\".\"payload\" IS NOT NULL)"));
+            assertEquals(
+                    "[[8]]",
+                    rows(engine.execute(OssieQuery.builder()
+                                    .factDataset("untyped_vals")
+                                    .values("payload_count")
+                                    .build()))
+                            .toString());
             assertEquals(
                     "[[8]]",
                     outcome(

@@ -11,65 +11,92 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.apache.calcite.rel.RelNode;
-import org.apache.calcite.rel.RelVisitor;
+import org.apache.calcite.rel.core.Aggregate;
+import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexOver;
 import org.apache.calcite.rex.RexShuttle;
+import org.apache.calcite.rex.RexSubQuery;
 import org.apache.calcite.runtime.Hook;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeFamily;
-import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeUtil;
+import org.apache.calcite.tools.Program;
+import org.apache.calcite.util.Holder;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
- * Refuses a cast, comparison or arithmetic on a value Calcite types as {@code ANY}: a warehouse
- * column whose type has no Calcite type ({@link UntypedColumns}). Calcite cannot check such an
- * operation, so it went to the warehouse as written and the warehouse's rules for its own type
- * decided the result: MySQL cast the {@code JSON} value {@code "7abc"} to the integer 7, H2 cast
- * an {@code ENUM} value to its position, Postgres added 1 to an {@code inet}. Each of those was a
- * value with no error.
+ * Refuses every use of a value Calcite types as {@code ANY} (a warehouse column whose type has no
+ * Calcite type, {@link UntypedColumns}) but the few whose result does not depend on the warehouse's
+ * rules for that type. Calcite cannot check any other operation on such a value, so it went to the
+ * warehouse as written: MySQL cast the {@code JSON} value {@code "7abc"} to the integer 7 and gave
+ * {@code ABS} of it as 7, a model metric {@code SUM} over it as 14, H2 cast an {@code ENUM} value
+ * to its position, Postgres added 1 to an {@code inet}. Each was a value with no error.
  *
- * <p>Refused, with a message naming the table's untyped columns:
+ * <p>Allowed, anywhere in the statement, sub-queries included:
  *
  * <ul>
- *   <li>a {@code CAST} of such a value to any type but a character type. A cast to {@code VARCHAR}
- *       or {@code CHAR} is allowed: it is how such a column is read as text, which the other
- *       operations then treat as any text;
- *   <li>a comparison ({@code =}, {@code <>}, {@code <}, {@code <=}, {@code >}, {@code >=}, {@code
- *       IS [NOT] DISTINCT FROM}, {@code LIKE}, {@code SIMILAR TO}) of such a value with a value
- *       Calcite types. Two untyped values (the keys of a join between two such columns) are
- *       compared by the warehouse under one type, and are allowed;
- *   <li>arithmetic ({@code +}, {@code -}, {@code *}, {@code /}, {@code MOD}, unary {@code -}) with
- *       such a value, but for the addition or subtraction of an interval: a time zone or DuckDB
- *       {@code TIMESTAMP_MS} column plus {@code INTERVAL '1' HOUR} is the warehouse's datetime
- *       arithmetic, whose result Ossie's DATE_TRUNC tests already pin.
+ *   <li>reading, grouping and ordering by the value (ordering, in {@code ORDER BY} and in a window's
+ *       {@code ORDER BY}, is the warehouse's order for its type: H2 orders an {@code ENUM} by
+ *       position, MySQL a {@code JSON} string after a number);
+ *   <li>{@code IS [NOT] NULL}, {@code COUNT} and {@code COUNT(DISTINCT ...)};
+ *   <li>a {@code CAST} to a character type, which is how such a column is read as text;
+ *   <li>passing the value through {@code CASE} or {@code COALESCE} while it stays untyped (what is
+ *       then done with the result is checked in turn);
+ *   <li>{@code =}, {@code <>} and {@code IS [NOT] DISTINCT FROM} between two columns of the same
+ *       warehouse type (a join between such columns);
+ *   <li>{@code =}, {@code <>}, {@code IS [NOT] DISTINCT FROM}, {@code IN} and {@code NOT IN} with
+ *       character literals, for the types whose text is their value ({@link UntypedText}): such a
+ *       comparison is made between the column's text and the literal;
+ *   <li>adding an interval to, or subtracting one from, a column of a datetime type Calcite does
+ *       not type (a time zone or DuckDB {@code TIMESTAMP_MS} column), and truncating such a value
+ *       to a unit ({@code FLOOR}/{@code CEIL ... TO}, Ossie's {@code DATE_TRUNC}), the warehouse's
+ *       datetime arithmetic, which Ossie's DATE_TRUNC tests pin. On any other untyped value (a
+ *       MySQL {@code JSON} plus an interval gave NULL) it is refused;
+ *   <li>every use of a DuckDB {@code UBIGINT}, {@code HUGEINT} or {@code UHUGEINT} column, which
+ *       DuckDB computes with as an exact integer ({@link DuckDbUnsignedColumns}).
  * </ul>
  *
- * <p>Reading, grouping, sorting and counting such a column is unchanged. The check runs on every
- * statement Calcite converts, through the global {@link Hook#CONVERTED}, and acts only on a
- * statement that reads a table of the warehouse sub-schema ({@link WarehouseTable}), so it changes
- * nothing for other Calcite connections in the same JVM.
+ * <p>Everything else is refused with a message naming the statement's untyped columns: casts to
+ * other types, other comparisons (with numbers, with other columns, ordering, {@code LIKE}),
+ * arithmetic, functions, {@code MIN}, {@code MAX} and every other aggregate. MIN and MAX are refused
+ * because the warehouse's order of an {@code ENUM} or a {@code JSON} value is not its text's.
+ *
+ * <p>The check runs on every statement Calcite converts, through the global {@link
+ * Hook#CONVERTED}, and acts only on a statement that reads a table of the warehouse sub-schema
+ * ({@link WarehouseTable}), so it changes nothing for other Calcite connections in the same JVM.
+ * The comparisons with literals are made text comparisons by a step put in front of the statement
+ * program ({@link Hook#PROGRAM}, {@link UntypedText#rewrite}).
  */
 final class UntypedColumnUses {
 
     private static final AtomicBoolean INSTALLED = new AtomicBoolean();
 
+    /** Aggregates whose result does not depend on the type of their argument. */
+    private static final Set<SqlKind> TYPE_FREE_AGGREGATES =
+            Set.of(SqlKind.COUNT, SqlKind.SINGLE_VALUE, SqlKind.ANY_VALUE, SqlKind.GROUPING);
+
+    private static final Set<SqlKind> EQUALITIES =
+            Set.of(SqlKind.EQUALS, SqlKind.NOT_EQUALS, SqlKind.IS_DISTINCT_FROM, SqlKind.IS_NOT_DISTINCT_FROM);
+
     private UntypedColumnUses() {}
 
-    /** Registers the check once per JVM. */
+    /** Registers the check and the text comparison step once per JVM. */
     static void install() {
         if (!INSTALLED.compareAndSet(false, true)) return;
         Hook.CONVERTED.add((Consumer<Object>) rel -> {
             if (rel instanceof RelNode node) check(node);
         });
+        Hook.PROGRAM.add((Consumer<Holder<Program>>) UntypedText::wrapProgram);
     }
 
     /**
-     * Throws when {@code rel}, which reads a warehouse table, casts, compares or computes with an
-     * untyped value.
+     * Throws when {@code rel}, which reads a warehouse table, uses an untyped value in a way the
+     * class comment does not allow.
      *
      * @throws UnsupportedOperationException naming the refused operation and the untyped columns
      *     of the tables {@code rel} reads
@@ -77,72 +104,132 @@ final class UntypedColumnUses {
     static void check(RelNode rel) {
         List<TableScan> scans = warehouseScans(rel);
         if (scans.isEmpty()) return;
-        RexShuttle refuser = new RexShuttle() {
-            @Override
-            public RexNode visitCall(RexCall call) {
-                String refused = refusal(call);
-                if (refused != null) throw refuse(refused, scans);
-                return super.visitCall(call);
-            }
-        };
-        new RelVisitor() {
-            @Override
-            public void visit(RelNode node, int ordinal, RelNode parent) {
-                node.accept(refuser);
-                super.visit(node, ordinal, parent);
-            }
-        }.go(rel);
+        UntypedOperands.forEachNode(rel, node -> {
+            String refused = refusal(node);
+            if (refused != null) throw refuse(refused, scans);
+        });
     }
 
-    private static List<TableScan> warehouseScans(RelNode rel) {
+    /** The scans of warehouse tables in {@code rel}, its sub-queries included. */
+    static List<TableScan> warehouseScans(RelNode rel) {
         List<TableScan> scans = new ArrayList<>();
-        new RelVisitor() {
-            @Override
-            public void visit(RelNode node, int ordinal, RelNode parent) {
-                if (node instanceof TableScan scan && scan.getTable().unwrap(WarehouseTable.class) != null) {
-                    scans.add(scan);
-                }
-                super.visit(node, ordinal, parent);
+        UntypedOperands.forEachNode(rel, node -> {
+            if (node instanceof TableScan scan && scan.getTable().unwrap(WarehouseTable.class) != null) {
+                scans.add(scan);
             }
-        }.go(rel);
+        });
         return scans;
     }
 
-    /** What is refused about {@code call}, or null when nothing is. */
-    private static String refusal(RexCall call) {
-        SqlKind kind = call.getKind();
-        if (kind == SqlKind.CAST) {
-            RelDataType from = call.getOperands().get(0).getType();
-            RelDataType to = call.getType();
-            if (isUntyped(from) && !isUntyped(to) && !SqlTypeFamily.CHARACTER.contains(to)) {
-                return "a CAST to " + to.getFullTypeString();
+    /** What {@code node}'s own expressions and aggregates do that is refused, or null. */
+    private static @Nullable String refusal(RelNode node) {
+        if (node instanceof Aggregate aggregate) {
+            for (AggregateCall call : aggregate.getAggCallList()) {
+                String refused = aggregateRefusal(aggregate, call);
+                if (refused != null) return refused;
             }
-            return null;
         }
-        if (kind.belongsTo(SqlKind.COMPARISON) || kind == SqlKind.LIKE || kind == SqlKind.SIMILAR) {
-            boolean anyUntyped = call.getOperands().stream().anyMatch(o -> isUntyped(o.getType()));
-            boolean allUntyped = call.getOperands().stream().allMatch(o -> isUntyped(o.getType()));
-            return anyUntyped && !allUntyped
-                    ? "the comparison " + call.getOperator().getName()
-                    : null;
-        }
-        if (isArithmetic(kind)
-                && call.getOperands().stream().anyMatch(o -> isUntyped(o.getType()))
-                && call.getOperands().stream().noneMatch(o -> SqlTypeUtil.isInterval(o.getType()))) {
-            return "the arithmetic " + call.getOperator().getName();
+        String[] refused = new String[1];
+        node.accept(new RexShuttle() {
+            @Override
+            public RexNode visitCall(RexCall call) {
+                if (refused[0] == null) refused[0] = callRefusal(call, node);
+                return super.visitCall(call);
+            }
+
+            @Override
+            public RexNode visitOver(RexOver over) {
+                if (refused[0] == null && !TYPE_FREE_AGGREGATES.contains(over.getKind())) {
+                    refused[0] = refusedUnlessExempt(over.getOperands(), node, "the window function " + name(over));
+                }
+                return super.visitOver(over);
+            }
+
+            @Override
+            public RexNode visitSubQuery(RexSubQuery subQuery) {
+                if (refused[0] == null && subQuery.getKind() != SqlKind.EXISTS) {
+                    boolean untypedResult = subQuery.rel.getRowType().getFieldList().stream()
+                            .anyMatch(f -> UntypedOperands.isUntyped(f.getType()));
+                    boolean comparesUntyped = subQuery.getKind() != SqlKind.SCALAR_QUERY
+                            && (untypedResult
+                                    || subQuery.getOperands().stream()
+                                            .anyMatch(o -> UntypedOperands.isUntyped(o.getType())));
+                    if (comparesUntyped) refused[0] = "the sub-query comparison " + subQuery.getKind();
+                }
+                return super.visitSubQuery(subQuery);
+            }
+        });
+        return refused[0];
+    }
+
+    private static @Nullable String aggregateRefusal(Aggregate aggregate, AggregateCall call) {
+        if (TYPE_FREE_AGGREGATES.contains(call.getAggregation().getKind())) return null;
+        RelNode input = aggregate.getInput();
+        for (int arg : call.getArgList()) {
+            if (!UntypedOperands.isUntyped(
+                    input.getRowType().getFieldList().get(arg).getType())) continue;
+            String typeName = UntypedOperands.columnTypeName(input, arg);
+            if (!UntypedOperands.isExactInteger(typeName)) {
+                return "the aggregate " + call.getAggregation().getName();
+            }
         }
         return null;
     }
 
-    private static boolean isArithmetic(SqlKind kind) {
-        return switch (kind) {
-            case PLUS, MINUS, TIMES, DIVIDE, MOD, MINUS_PREFIX, PLUS_PREFIX -> true;
-            default -> false;
-        };
+    /** What is refused about {@code call}, whose input refs refer to {@code node}'s inputs, or null. */
+    private static @Nullable String callRefusal(RexCall call, RelNode node) {
+        List<RexNode> operands = call.getOperands();
+        if (operands.stream().noneMatch(o -> UntypedOperands.isUntyped(o.getType()))) return null;
+        if (UntypedOperands.allUntypedAreExactIntegers(operands, node)) return null;
+        SqlKind kind = call.getKind();
+        switch (kind) {
+            case CAST -> {
+                RelDataType to = call.getType();
+                return UntypedOperands.isUntyped(to) || SqlTypeFamily.CHARACTER.contains(to)
+                        ? null
+                        : "a CAST to " + to.getFullTypeString();
+            }
+            case IS_NULL, IS_NOT_NULL -> {
+                return null;
+            }
+            case CASE, COALESCE -> {
+                return UntypedOperands.isUntyped(call.getType()) ? null : "the conditional " + name(call);
+            }
+            case SEARCH -> {
+                return UntypedText.isTextSearch(call, node) ? null : "the comparison IN";
+            }
+            case FLOOR, CEIL -> {
+                return UntypedOperands.isDatetimeTruncation(call, node) ? null : "the function " + name(call);
+            }
+            case PLUS, MINUS -> {
+                if (UntypedOperands.isDatetimeIntervalArithmetic(call, node)) return null;
+                return "the arithmetic " + name(call);
+            }
+            default -> {
+                if (EQUALITIES.contains(kind)) {
+                    if (UntypedOperands.comparesSameColumnType(call, node) || UntypedText.isTextEquality(call, node)) {
+                        return null;
+                    }
+                    return "the comparison " + name(call);
+                }
+                if (kind.belongsTo(SqlKind.COMPARISON) || kind == SqlKind.LIKE || kind == SqlKind.SIMILAR) {
+                    return "the comparison " + name(call);
+                }
+                if (SqlTypeUtil.isInterval(call.getType()) || kind.belongsTo(SqlKind.BINARY_ARITHMETIC)) {
+                    return "the arithmetic " + name(call);
+                }
+                return "the function " + name(call);
+            }
+        }
     }
 
-    private static boolean isUntyped(RelDataType type) {
-        return type.getSqlTypeName() == SqlTypeName.ANY;
+    private static @Nullable String refusedUnlessExempt(List<RexNode> operands, RelNode node, String refusal) {
+        if (operands.stream().noneMatch(o -> UntypedOperands.isUntyped(o.getType()))) return null;
+        return UntypedOperands.allUntypedAreExactIntegers(operands, node) ? null : refusal;
+    }
+
+    private static String name(RexCall call) {
+        return call.getOperator().getName();
     }
 
     private static UnsupportedOperationException refuse(String refused, List<TableScan> scans) {
@@ -151,7 +238,7 @@ final class UntypedColumnUses {
             WarehouseTable table = scan.getTable().unwrap(WarehouseTable.class);
             List<String> name = scan.getTable().getQualifiedName();
             for (RelDataTypeField field : scan.getRowType().getFieldList()) {
-                if (!isUntyped(field.getType())) continue;
+                if (!UntypedOperands.isUntyped(field.getType())) continue;
                 String typeName = table == null ? null : table.warehouseTypeName(field.getName());
                 columns.add(name.get(name.size() - 1) + "." + field.getName()
                         + (typeName == null ? "" : " (" + typeName + ")"));

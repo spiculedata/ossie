@@ -54,4 +54,14 @@ class MariaDbUntypedColumnRoundTripTest extends UntypedColumnRoundTripContract {
     protected String textCastType() {
         return "CHAR";
     }
+
+    @Override
+    protected String untypedText() {
+        return "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    }
+
+    @Override
+    protected boolean untypedTextIgnoresCase() {
+        return true;
+    }
 }

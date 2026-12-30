@@ -36,4 +36,9 @@ class H2UntypedColumnRoundTripTest extends UntypedColumnRoundTripContract {
     protected String untypedValue() {
         return "'a'";
     }
+
+    @Override
+    protected String untypedText() {
+        return "a";
+    }
 }
