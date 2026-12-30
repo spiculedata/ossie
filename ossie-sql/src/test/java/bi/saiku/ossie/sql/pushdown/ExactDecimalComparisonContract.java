@@ -394,6 +394,54 @@ public abstract class ExactDecimalComparisonContract {
         assertEquals(List.of(), wrong, version);
     }
 
+    /**
+     * Windowed quotients given the common type of a CASE or COALESCE with a DECIMAL(38, 0): no
+     * DECIMAL holds both, so each fails with a clear error on every path, as any other quotient
+     * does, rather than giving the quotient rounded to a whole number (row 7's mean -0.25 as 0,
+     * -1.5 as -2). Only Calcite's own expansion of a windowed STDDEV or VAR is exempt.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void windowedQuotientsInACommonTypeFail(String version) throws Exception {
+        boolean legacy = !version.equals("0.3.0.dev0");
+        String doc = legacy ? LEGACY_DOC : CURRENT_DOC;
+        List<String> queries = List.of(
+                "SELECT id, COALESCE(k, SUM(s) OVER () / COUNT(*) OVER ()) FROM xc ORDER BY id",
+                "SELECT id, COALESCE(k, AVG(s) OVER ()) FROM xc ORDER BY id",
+                "SELECT id, CASE WHEN id > 4 THEN k ELSE s / COUNT(*) OVER () END FROM xc ORDER BY id",
+                "SELECT id, CASE WHEN id > 4 THEN k ELSE s / (COUNT(*) OVER () - 5) END FROM xc ORDER BY id",
+                "SELECT id, CASE WHEN id > 4 THEN k ELSE s / (1 + 0 * COUNT(*) OVER ()) END FROM xc ORDER BY id");
+        List<String> wrong = new ArrayList<>();
+        try (OssieEngine engine = OssieEngine.builder()
+                        .semanticModelYaml(doc)
+                        .jdbcUrl(jdbcUrl())
+                        .credentials(user(), password())
+                        .build();
+                Connection viaEngine = engine.openConnection();
+                Connection viaFactory = DriverManager.getConnection(
+                        factoryUrl(doc), OssieSchemaFactory.connectionProperties(version))) {
+            for (String query : queries) {
+                String sql = quote(query);
+                Map<String, Rows> paths = new LinkedHashMap<>();
+                paths.put("executeSql", () -> rows(engine.executeSql(sql).getRecords()));
+                paths.put("openConnection", () -> rows(viaEngine, sql));
+                paths.put("factory", () -> rows(viaFactory, sql));
+                for (Map.Entry<String, Rows> path : paths.entrySet()) {
+                    try {
+                        String got = path.getValue().run();
+                        wrong.add(path.getKey() + " SILENT: " + query + " -> " + got.replace('\n', ' '));
+                    } catch (Exception e) {
+                        String m = messages(e);
+                        if (!m.contains("decimal places") && !m.contains("cannot type exactly")) {
+                            wrong.add(path.getKey() + " UNCLEAR: " + query + " -> " + m.split("\n")[0]);
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(List.of(), wrong, version);
+    }
+
     /** Whether {@code got} is within one unit in the last of {@code places} places of exact. */
     private static boolean within(Object got, BigDecimal exact, int places) {
         if (got == null) return false;

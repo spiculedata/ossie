@@ -106,7 +106,7 @@ final class ExactDecimalResidue {
         rel.accept(new RexShuttle() {
             @Override
             public RexNode visitCall(RexCall call) {
-                checkCall(rel, call);
+                checkCall(rel, call, Set.of());
                 return super.visitCall(call);
             }
 
@@ -120,10 +120,11 @@ final class ExactDecimalResidue {
     }
 
     private void checkExpression(RelNode node, RexNode expression) {
+        Set<RexNode> expansion = VarianceExpansion.casts(expression);
         expression.accept(new RexShuttle() {
             @Override
             public RexNode visitCall(RexCall call) {
-                checkCall(node, call);
+                checkCall(node, call, expansion);
                 return super.visitCall(call);
             }
 
@@ -135,35 +136,29 @@ final class ExactDecimalResidue {
         });
     }
 
-    private void checkCall(RelNode node, RexCall call) {
+    private void checkCall(RelNode node, RexCall call, Set<RexNode> expansion) {
         if (ExactDecimalForms.narrows(node.getCluster().getRexBuilder(), call)
                 && !guarded.contains(call)
-                && !isWindowArithmetic(call)
+                && !expansion.contains(call)
+                && !isExactProduct(call)
                 && !GuardReads.reads(node, ExactDecimalForms.operand(call))) {
             throw notExact(call);
         }
     }
 
     /**
-     * Whether a narrowing {@code cast} is Calcite's arithmetic for a windowed {@code AVG}, {@code
-     * STDDEV} or {@code VAR} (which it writes as sums and counts cast to the result's type) rather
-     * than a common type: a product whose operands' own places fit the cast's ({@code x * x}, and {@code SUM(x) * SUM(x)}, with
-     * {@code x} widened to the variance's type, have twice the places of the type but no more than
-     * twice {@code x}'s), so nothing is dropped; or a quotient by a windowed {@code COUNT}, rounded
-     * once at the result's scale as any quotient is. Without this, {@code STDDEV_POP(x) OVER (...)}
-     * failed for every column type.
+     * Whether a narrowing {@code cast} is of a product whose operands' own places fit the cast's:
+     * Calcite's {@code x * x} and {@code SUM(x) * SUM(x)} in a windowed {@code STDDEV} or {@code
+     * VAR}, with {@code x} widened to the variance's type, have twice the places of the type but no
+     * more than twice {@code x}'s, so nothing is dropped. The variance's quotients are exempted by
+     * {@link VarianceExpansion} instead, only where Calcite's expansion wrote them.
      */
-    private static boolean isWindowArithmetic(RexCall cast) {
+    private static boolean isExactProduct(RexCall cast) {
         RexNode operand = cast.getOperands().get(0);
-        int target = cast.getType().getScale();
-        if (operand.getKind() == SqlKind.TIMES && operand instanceof RexCall product) {
-            int places = 0;
-            for (RexNode factor : product.getOperands()) places += ownPlaces(factor);
-            return places <= target;
-        }
-        return operand.getKind() == SqlKind.DIVIDE
-                && operand instanceof RexCall quotient
-                && countsWindow(quotient.getOperands().get(1));
+        if (operand.getKind() != SqlKind.TIMES || !(operand instanceof RexCall product)) return false;
+        int places = 0;
+        for (RexNode factor : product.getOperands()) places += ownPlaces(factor);
+        return places <= cast.getType().getScale();
     }
 
     /**
@@ -198,13 +193,6 @@ final class ExactDecimalResidue {
     }
 
     private static final Set<SqlKind> WINDOW_KEEPS_PLACES = Set.of(SqlKind.SUM, SqlKind.SUM0, SqlKind.MIN, SqlKind.MAX);
-
-    /** Whether {@code node} is, or holds, a windowed {@code COUNT}. */
-    private static boolean countsWindow(RexNode node) {
-        if (node instanceof RexOver over) return over.getAggOperator().getKind() == SqlKind.COUNT;
-        if (!(node instanceof RexCall call)) return false;
-        return call.getOperands().stream().anyMatch(ExactDecimalResidue::countsWindow);
-    }
 
     private static IllegalStateException notExact(RexCall cast) {
         RelDataType source = cast.getOperands().get(0).getType();
