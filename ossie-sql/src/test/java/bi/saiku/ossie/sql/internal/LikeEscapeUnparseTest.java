@@ -54,6 +54,29 @@ class LikeEscapeUnparseTest {
     }
 
     @Test
+    void mariaDbPatternUsesBangAsItsEscapeInEitherSqlMode() throws Exception {
+        for (boolean backslashEscapes : new boolean[] {true, false}) {
+            for (DatabaseMetaData metaData :
+                    new DatabaseMetaData[] {metaData("MySQL", "11.8.2-MariaDB-ubu2404"), metaData("MariaDB", "11.8.2")
+                    }) {
+                SqlDialect dialect = OssieMysqlSqlDialect.create(metaData, backslashEscapes);
+                String backslash = backslashEscapes ? "\\\\" : "\\";
+                assertEquals("`A` LIKE 'x" + backslash + "_' ESCAPE '!'", unparse("a LIKE 'x\\_'", dialect));
+                assertEquals("`A` NOT LIKE 'a!!b%' ESCAPE '!'", unparse("a NOT LIKE 'a!b%'", dialect));
+                assertEquals("`A` LIKE REPLACE(`B`, '!', '!!') ESCAPE '!'", unparse("a LIKE b", dialect));
+                assertEquals("`A` LIKE REPLACE(?, '!', '!!') ESCAPE '!'", unparse("a LIKE ?", dialect));
+                assertEquals("`A` LIKE 'x#_' ESCAPE '#'", unparse("a LIKE 'x#_' ESCAPE '#'", dialect));
+            }
+        }
+    }
+
+    @Test
+    void mysqlIsNotMariaDb() throws Exception {
+        assertEquals(false, OssieMysqlSqlDialect.isMariaDb(metaData("MySQL")));
+        assertEquals(true, OssieMysqlSqlDialect.isMariaDb(metaData("MySQL", "10.11.6-MariaDB")));
+    }
+
+    @Test
     void duckDbHasNoDefaultEscapeAndKeepsLikeAsIs() throws Exception {
         for (String version : new String[] {"0.3.0.dev0", "0.2.0.dev0"}) {
             SqlDialect dialect =
@@ -69,7 +92,11 @@ class LikeEscapeUnparseTest {
 
     /** Metadata of a server with no live connection behind it. */
     private static DatabaseMetaData metaData(String product) {
-        String quote = product.equals("MySQL") ? "`" : "\"";
+        return metaData(product, "8.4.0");
+    }
+
+    private static DatabaseMetaData metaData(String product, String version) {
+        String quote = product.equals("MySQL") || product.equals("MariaDB") ? "`" : "\"";
         return (DatabaseMetaData) Proxy.newProxyInstance(
                 LikeEscapeUnparseTest.class.getClassLoader(),
                 new Class<?>[] {DatabaseMetaData.class},
@@ -77,7 +104,7 @@ class LikeEscapeUnparseTest {
                     Class<?> type = method.getReturnType();
                     return switch (method.getName()) {
                         case "getDatabaseProductName" -> product;
-                        case "getDatabaseProductVersion" -> "8.4.0";
+                        case "getDatabaseProductVersion" -> version;
                         case "getDatabaseMajorVersion" -> 8;
                         case "getIdentifierQuoteString" -> quote;
                         case "nullsAreSortedLow" -> true;

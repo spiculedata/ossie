@@ -50,7 +50,10 @@ import org.slf4j.LoggerFactory;
  * <p>For the same reason a {@code LIKE} without {@code ESCAPE} is written with {@code ESCAPE ''}
  * ({@link LikeEscapeUnparse}): MySQL's default {@code LIKE} escape is a backslash. With {@code
  * NO_BACKSLASH_ESCAPES} it has none (and rejects {@code ESCAPE ''}), so the {@code LIKE} is left as
- * is.
+ * is. MariaDB, which uses this dialect too, reads a backslash in a pattern as an escape even with
+ * {@code ESCAPE ''} and under {@code NO_BACKSLASH_ESCAPES}; on MariaDB (its product name or version
+ * says so) a {@code LIKE} without {@code ESCAPE} is written with {@code ESCAPE '!'} and each {@code
+ * !} in the pattern doubled ({@link LikeEscapeUnparse#withBangEscape}), in either sql_mode.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -58,11 +61,16 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
     private static final String NO_BACKSLASH_ESCAPES = "NO_BACKSLASH_ESCAPES";
 
+    private static final String MARIADB = "MARIADB";
+
     private final boolean backslashEscapes;
 
-    private OssieMysqlSqlDialect(SqlDialect.Context context, boolean backslashEscapes) {
+    private final boolean mariaDb;
+
+    private OssieMysqlSqlDialect(SqlDialect.Context context, boolean backslashEscapes, boolean mariaDb) {
         super(context);
         this.backslashEscapes = backslashEscapes;
+        this.mariaDb = mariaDb;
     }
 
     /** The dialect for a MySQL or MariaDB server, reading its sql_mode through {@code metaData}. */
@@ -79,7 +87,23 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
     static OssieMysqlSqlDialect create(DatabaseMetaData metaData, boolean backslashEscapes) {
         SqlDialect.Context context =
                 SqlDialects.createContext(metaData).withDataTypeSystem(MysqlSqlDialect.MYSQL_TYPE_SYSTEM);
-        return new OssieMysqlSqlDialect(context, backslashEscapes);
+        return new OssieMysqlSqlDialect(context, backslashEscapes, isMariaDb(metaData));
+    }
+
+    /**
+     * Whether the server is MariaDB: MariaDB's driver names the product MariaDB, and MySQL's
+     * Connector/J reports MySQL with a version such as {@code 11.8.2-MariaDB-ubu2404}.
+     */
+    static boolean isMariaDb(DatabaseMetaData metaData) {
+        try {
+            String product = metaData.getDatabaseProductName();
+            String version = metaData.getDatabaseProductVersion();
+            return (product != null && product.toUpperCase(Locale.ROOT).contains(MARIADB))
+                    || (version != null && version.toUpperCase(Locale.ROOT).contains(MARIADB));
+        } catch (SQLException e) {
+            log.warn("Could not read the database product ({}); assuming MySQL", e.getMessage());
+            return false;
+        }
     }
 
     /** Whether a server with this sql_mode reads backslashes in string literals as escapes. */
@@ -111,7 +135,9 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
                     .unparse(writer, leftPrec, rightPrec);
             return;
         }
-        if (backslashEscapes && LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
+        if (mariaDb) {
+            if (LikeEscapeUnparse.withBangEscape(writer, call, leftPrec, rightPrec)) return;
+        } else if (backslashEscapes && LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
         super.unparseCall(writer, call, leftPrec, rightPrec);
     }
 

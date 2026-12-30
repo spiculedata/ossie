@@ -620,6 +620,11 @@ special). On Postgres, H2 and MySQL / MariaDB, which read a backslash in
 a pattern as an escape by default, it is pushed down as
 `LIKE pattern ESCAPE ''`, for documents of every version (on MySQL with
 `NO_BACKSLASH_ESCAPES`, which has no default escape, it is left as is).
+MariaDB still reads a backslash as the escape with `ESCAPE ''`, and under
+`NO_BACKSLASH_ESCAPES` too, so on MariaDB the pattern is written with `!`
+as its escape and each `!` in it doubled (`LIKE 'a\\_b!!' ESCAPE '!'` for
+`LIKE 'a\_b!'`; `REPLACE(pattern, '!', '!!')` when the pattern is not a
+literal).
 
 ---
 
