@@ -12,12 +12,9 @@ import bi.saiku.ossie.sql.OssieResult;
 import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.DriverManager;
-import java.sql.DriverPropertyInfo;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
-import java.util.Properties;
-import java.util.logging.Logger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -29,8 +26,6 @@ import org.junit.jupiter.params.provider.ValueSource;
  * set.
  */
 class MySqlWrapperUrlFilterTest {
-
-    private static final String PREFIX = "jdbc:ossie-wrapper:";
 
     private static final String MODEL =
             """
@@ -49,7 +44,7 @@ class MySqlWrapperUrlFilterTest {
             """;
 
     private final LiveDatabase db = LiveDatabase.require("mysql");
-    private final Driver wrapper = new Wrapper();
+    private final Driver wrapper = new WrapperDriver();
 
     @BeforeEach
     void seed() throws SQLException {
@@ -76,7 +71,7 @@ class MySqlWrapperUrlFilterTest {
     void filterValuesMatchOnlyThemselves(String version) throws Exception {
         try (OssieEngine engine = OssieEngine.builder()
                 .semanticModelYaml(MODEL.formatted(version))
-                .jdbcUrl(PREFIX + db.url().substring("jdbc:".length()))
+                .jdbcUrl(WrapperDriver.wrap(db.url()))
                 .credentials(db.user(), db.password())
                 .build()) {
             assertEquals(0, count(engine, List.of("\\') OR note IN ('a", "zz")));
@@ -94,44 +89,5 @@ class MySqlWrapperUrlFilterTest {
                 .filter("notes", "note", "IN", values)
                 .build());
         return ((Number) result.getRecords().get(0).get("n")).longValue();
-    }
-
-    /** Stands in for a wrapping driver: delegates to the MySQL driver under another URL prefix. */
-    private static final class Wrapper implements Driver {
-        @Override
-        public boolean acceptsURL(String url) {
-            return url.startsWith(PREFIX);
-        }
-
-        @Override
-        public Connection connect(String url, Properties info) throws SQLException {
-            if (!acceptsURL(url)) return null;
-            return DriverManager.getConnection("jdbc:" + url.substring(PREFIX.length()), info);
-        }
-
-        @Override
-        public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {
-            return new DriverPropertyInfo[0];
-        }
-
-        @Override
-        public int getMajorVersion() {
-            return 1;
-        }
-
-        @Override
-        public int getMinorVersion() {
-            return 0;
-        }
-
-        @Override
-        public boolean jdbcCompliant() {
-            return false;
-        }
-
-        @Override
-        public Logger getParentLogger() {
-            return Logger.getGlobal();
-        }
     }
 }

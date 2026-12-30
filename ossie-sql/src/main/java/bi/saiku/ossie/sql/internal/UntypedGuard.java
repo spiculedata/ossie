@@ -30,13 +30,14 @@ import org.apache.calcite.sql.type.InferTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.validate.SqlUserDefinedFunction;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * A guard around a warehouse column that the connection cannot type exactly ({@link
- * UndeclaredDecimals#in}): {@code OSSIE_UNTYPED_DECIMAL(column)}, whose function carries the
+ * UndeclaredDecimals}): {@code OSSIE_UNTYPED_DECIMAL(column)}, whose function carries the
  * error for that column.
  *
- * <p>{@link WarehouseTable#toRel} projects every such column through the guard. A query that does
+ * <p>{@link UndeclaredDecimals#guard} projects every such column through the guard. A query that does
  * not read the column drops the projection (Calcite merges and trims projections), so it pushes the
  * same SQL as without the guard. A query that reads it keeps the guard, which no warehouse dialect
  * can push down (Calcite's JDBC rules leave user-defined functions to Calcite). The plan Calcite
@@ -52,6 +53,15 @@ final class UntypedGuard {
 
     private static final AtomicBoolean INSTALLED = new AtomicBoolean();
 
+    private static final RexShuttle FAIL_ON_GUARD = new RexShuttle() {
+        @Override
+        public RexNode visitCall(RexCall call) {
+            Guard guard = guardOf(call);
+            if (guard != null) throw new IllegalStateException(guard.message);
+            return super.visitCall(call);
+        }
+    };
+
     private UntypedGuard() {}
 
     /** Registers the check of plans about to be implemented, once per JVM. */
@@ -64,23 +74,32 @@ final class UntypedGuard {
 
     /** Throws the error of the first guard left in {@code rel}. */
     static void check(RelNode rel) {
-        RexShuttle failOnGuard = new RexShuttle() {
-            @Override
-            public RexNode visitCall(RexCall call) {
-                if (call.getOperator() instanceof SqlUserDefinedFunction udf
-                        && udf.getFunction() instanceof Guard guard) {
-                    throw new IllegalStateException(guard.message);
-                }
-                return super.visitCall(call);
-            }
-        };
         new RelVisitor() {
             @Override
             public void visit(RelNode node, int ordinal, RelNode parent) {
-                node.accept(failOnGuard);
+                node.accept(FAIL_ON_GUARD);
                 super.visit(node, ordinal, parent);
             }
         }.go(rel);
+    }
+
+    /**
+     * The column {@code node} guards when it is exactly a guard, else {@code node} itself.
+     *
+     * @throws IllegalStateException the guard's error, when {@code node} computes with a guarded
+     *     column
+     */
+    static RexNode guarded(RexNode node) {
+        if (node instanceof RexCall call && guardOf(call) != null)
+            return call.getOperands().get(0);
+        node.accept(FAIL_ON_GUARD);
+        return node;
+    }
+
+    private static @Nullable Guard guardOf(RexCall call) {
+        return call.getOperator() instanceof SqlUserDefinedFunction udf && udf.getFunction() instanceof Guard guard
+                ? guard
+                : null;
     }
 
     /** {@code column} through the guard, which fails with {@code message} when a query reads it. */

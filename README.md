@@ -729,7 +729,7 @@ placement. Move the document to `0.3.0.dev0` for the full semantics.
   `NUMERIC` cast, so this does not cap its casts.
 - A text value with a backslash is refused, with an error, on a warehouse that may read the
   backslash as an escape and that Ossie has no dialect of its own for (Snowflake, BigQuery,
-  ClickHouse, Redshift, Hive, Spark, Firebolt, ParAccel and databases it does not recognise).
+  ClickHouse, Redshift, Hive, Spark, Firebolt, ParAccel, Phoenix, Netezza and databases it does not recognise).
   MySQL and MariaDB are recognised by product name when another driver's URL is used, and
   escape it.
 - A `NUMERIC` column without a declared precision (Postgres, H2) cannot be read: a query that

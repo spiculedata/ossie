@@ -157,6 +157,8 @@ public class OssieAutoJoinRule extends RelOptRule {
         List<String> leftKeyCols = keyColumns(left.schema, relationship, left.datasetName);
         List<String> rightKeyCols = keyColumns(left.schema, relationship, right.datasetName);
         requirePairedKeys(relationship, leftKeyCols, rightKeyCols);
+        UndeclaredDecimals.requireDeclared(leftScan, leftKeyCols);
+        UndeclaredDecimals.requireDeclared(rightScan, rightKeyCols);
 
         int leftFieldCount = leftScanRow.getFieldCount();
         List<RexNode> conjuncts = new ArrayList<>();
@@ -177,7 +179,12 @@ public class OssieAutoJoinRule extends RelOptRule {
         // original join was producing (each traced back to its dataset column, see
         // projectOriginalColumns).
         builder.push(leftScan).push(rightScan).join(org.apache.calcite.rel.core.JoinRelType.INNER, condition);
-        projectOriginalColumns(builder, join, List.of(left.datasetName, right.datasetName), List.of(0, leftFieldCount));
+        projectOriginalColumns(
+                builder,
+                join,
+                List.of(left.datasetName, right.datasetName),
+                List.of(leftScan, rightScan),
+                List.of(0, leftFieldCount));
         RelNode rewritten = builder.build();
         log.debug(
                 "OssieAutoJoinRule: injecting relationship '{}' predicate into Cartesian join {}↔{}",
@@ -260,6 +267,8 @@ public class OssieAutoJoinRule extends RelOptRule {
             List<String> linkedCols = keyColumns(schemaHolder[0], relationship, linkedName);
             List<String> nextCols = keyColumns(schemaHolder[0], relationship, nextName);
             requirePairedKeys(relationship, linkedCols, nextCols);
+            UndeclaredDecimals.requireDeclared(linkedScan, linkedCols);
+            UndeclaredDecimals.requireDeclared(next, nextCols);
             List<RexNode> conjuncts = new ArrayList<>();
             for (int k = 0; k < linkedCols.size(); k++) {
                 Integer li = fieldOrdinal(linkedRow, linkedCols.get(k));
@@ -279,7 +288,7 @@ public class OssieAutoJoinRule extends RelOptRule {
         }
 
         // Outer Project restricting to the columns the current outer Join was producing.
-        projectOriginalColumns(builder, join, joinedNames, baseOffsets);
+        projectOriginalColumns(builder, join, joinedNames, uniqueScans, baseOffsets);
         RelNode rewritten = builder.build();
 
         log.debug("OssieAutoJoinRule: n-way rebuild over datasets {} — outer Cartesian → chained Joins", joinedNames);
@@ -297,9 +306,17 @@ public class OssieAutoJoinRule extends RelOptRule {
      * NULL) because DUMMY columns are NOT NULL and transformTo rejects nullability mismatches.
      */
     private static void projectOriginalColumns(
-            RelBuilder builder, LogicalJoin join, List<String> datasetNames, List<Integer> offsets) {
+            RelBuilder builder,
+            LogicalJoin join,
+            List<String> datasetNames,
+            List<TableScan> scans,
+            List<Integer> offsets) {
         RexBuilder rex = builder.getRexBuilder();
         RelDataType joinedRow = builder.peek().getRowType();
+        // The rebuilt join reads the raw scans, so columns the warehouse declares no precision for need
+        // their guard again; only the columns the join produces, which are those the query reads.
+        List<String> failures = new ArrayList<>();
+        for (TableScan scan : scans) failures.addAll(UndeclaredDecimals.failures(scan));
         List<RexNode> projections = new ArrayList<>();
         List<String> projectionNames = new ArrayList<>();
         List<RelDataTypeField> originalFields = join.getRowType().getFieldList();
@@ -307,11 +324,14 @@ public class OssieAutoJoinRule extends RelOptRule {
             RelDataTypeField original = originalFields.get(i);
             int foundIdx = joinedIndex(originOf(join, i), datasetNames, offsets);
             if (foundIdx < 0) foundIdx = indexByName(joinedRow, original.getName());
-            projections.add(
-                    foundIdx < 0
-                            ? rex.makeZeroLiteral(original.getType())
-                            : rex.makeInputRef(
-                                    joinedRow.getFieldList().get(foundIdx).getType(), foundIdx));
+            if (foundIdx < 0) {
+                projections.add(rex.makeZeroLiteral(original.getType()));
+            } else {
+                RexNode column =
+                        rex.makeInputRef(joinedRow.getFieldList().get(foundIdx).getType(), foundIdx);
+                String failure = failures.get(foundIdx);
+                projections.add(failure == null ? column : UntypedGuard.guard(rex, column, failure));
+            }
             projectionNames.add(original.getName());
         }
         builder.project(projections, projectionNames);
@@ -344,7 +364,7 @@ public class OssieAutoJoinRule extends RelOptRule {
                 return name.isEmpty() ? null : new ColumnOrigin(name.get(name.size() - 1), index);
             }
             if (cursor instanceof org.apache.calcite.rel.core.Project project) {
-                if (!(project.getProjects().get(index) instanceof RexInputRef ref)) return null;
+                if (!(UntypedGuard.guarded(project.getProjects().get(index)) instanceof RexInputRef ref)) return null;
                 index = ref.getIndex();
                 cursor = unwrapSubset(project.getInput());
             } else if (cursor instanceof org.apache.calcite.rel.core.Filter filter) {

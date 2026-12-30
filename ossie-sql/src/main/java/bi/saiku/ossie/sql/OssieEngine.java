@@ -74,6 +74,9 @@ public final class OssieEngine implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(OssieEngine.class);
 
+    /** SQLSTATE of a function or operator that does not exist. */
+    private static final String UNDEFINED_FUNCTION = "42883";
+
     private final OssieDocument document;
     private final SemanticModel semantic;
     private final String jdbcUrl;
@@ -154,17 +157,48 @@ public final class OssieEngine implements AutoCloseable {
      * OssieResult#getGeneratedSql()} carries the {@link #compile(OssieQuery)} preview.
      */
     public OssieResult execute(OssieQuery query) throws SQLException {
+        try {
+            return execute(query, false);
+        } catch (SQLException e) {
+            // A Postgres ENUM column does not compare with a bound text value, only with a literal
+            if (!isUndefinedOperator(e) || filtersARange(query)) throw e;
+            return execute(query, true);
+        }
+    }
+
+    private OssieResult execute(OssieQuery query, boolean untypedLiterals) throws SQLException {
         String sql = compile(query);
         long start = System.currentTimeMillis();
         try (Connection conn = openConnection();
                 PreparedStatement stmt = FilterParameters.prepare(
                         conn,
                         values -> translator.withFilterValues(values).translate(query, semantic, document.getVersion()),
-                        OssieSql2026Rewriter.TargetEngine.fromJdbcUrl(jdbcUrl)
-                                == OssieSql2026Rewriter.TargetEngine.POSTGRES);
+                        untypedLiterals);
                 ResultSet rs = stmt.executeQuery()) {
             return materialise(sql, rs, System.currentTimeMillis() - start, metricKeys(query));
         }
+    }
+
+    /** Whether the warehouse failed the query with Postgres's "operator does not exist". */
+    private static boolean isUndefinedOperator(SQLException e) {
+        Throwable cause = e;
+        for (int depth = 0; cause != null && depth < 20; depth++, cause = cause.getCause()) {
+            if (cause instanceof SQLException sql && UNDEFINED_FUNCTION.equals(sql.getSQLState())) return true;
+        }
+        return false;
+    }
+
+    /** Whether a filter compares a column by order, so that two values may bound a range. */
+    private static boolean filtersARange(OssieQuery query) {
+        long bounds = query.getFilters().stream()
+                .map(f -> f.getOp() == null ? "EQ" : f.getOp().toUpperCase(Locale.ROOT))
+                .mapToLong(op -> switch (op) {
+                    case "LT", "LTE", "GT", "GTE" -> 1;
+                    case "BETWEEN" -> 2;
+                    default -> 0;
+                })
+                .sum();
+        return bounds > 1;
     }
 
     /**

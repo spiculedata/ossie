@@ -44,6 +44,8 @@ class UnrecognisedUrlLiteralTest {
                 "Spark SQL",
                 "ParAccel",
                 "Firebolt",
+                "Phoenix",
+                "Netezza",
                 "Impala",
                 "Something Else"
             })

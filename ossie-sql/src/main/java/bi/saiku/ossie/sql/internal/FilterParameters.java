@@ -30,8 +30,7 @@ import java.util.regex.Pattern;
  * <ul>
  *   <li>A single value compared with a character column stays a bind parameter: Calcite's JDBC
  *       adapter passes it on to the warehouse, so any character (including those outside
- *       ISO-8859-1, which Calcite string literals cannot hold) round-trips. On Postgres it is a
- *       string literal instead where it can be, so that it compares with ENUM columns too.
+ *       ISO-8859-1, which Calcite string literals cannot hold) round-trips.
  *   <li>An IN list on a character column is written as string literals, which the pushdown
  *       dialects escape for each warehouse and which Calcite plans as one IN/range predicate
  *       whatever the list's length. Values that cannot be a literal (characters outside
@@ -81,7 +80,8 @@ public final class FilterParameters {
      * character column is written as a string literal, as IN lists are. Postgres needs that for its
      * ENUM columns, which Calcite sees as VARCHAR: it gives a bare literal the column's type, but has
      * no comparison between an ENUM and a VARCHAR parameter. Values with a backslash, or that cannot
-     * be a literal, stay bound.
+     * be a literal, stay bound. Not for a range on one column: Calcite compares the two literals in
+     * its own order and drops a range it finds empty.
      */
     public static PreparedStatement prepare(
             Connection connection, Function<FilterValueWriter, String> translate, boolean untypedLiterals)

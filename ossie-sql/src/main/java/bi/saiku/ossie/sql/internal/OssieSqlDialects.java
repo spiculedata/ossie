@@ -134,7 +134,7 @@ public final class OssieSqlDialects {
                 case MYSQL -> OssieMysqlSqlDialect::create;
                 case POSTGRES -> OssieSqlDialects::legacyPostgres;
                 case H2 -> OssieSqlDialects::legacyH2;
-                case OTHER -> UnrecognisedWarehouse::dialect;
+                case OTHER -> metaData -> widened(UnrecognisedWarehouse.dialect(metaData), metaData);
             };
         }
         return switch (engine) {

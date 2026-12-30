@@ -68,6 +68,13 @@ class BlankKeyTest {
         check(CURRENT + "    " + key + ":\n");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"instructions", "synonyms", "examples"})
+    void aiContextKeys(String key) throws Exception {
+        check(LEGACY + "  ai_context:\n    " + key + ":\n");
+        check(CURRENT + "ai_context:\n  " + key + ":\n");
+    }
+
     @Test
     void ontologyKey() throws Exception {
         check(LEGACY + "ontology:\n");

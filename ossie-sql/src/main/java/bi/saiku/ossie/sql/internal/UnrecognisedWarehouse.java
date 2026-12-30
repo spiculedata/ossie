@@ -17,7 +17,9 @@ import org.apache.calcite.sql.dialect.BigQuerySqlDialect;
 import org.apache.calcite.sql.dialect.ClickHouseSqlDialect;
 import org.apache.calcite.sql.dialect.FireboltSqlDialect;
 import org.apache.calcite.sql.dialect.HiveSqlDialect;
+import org.apache.calcite.sql.dialect.NetezzaSqlDialect;
 import org.apache.calcite.sql.dialect.ParaccelSqlDialect;
+import org.apache.calcite.sql.dialect.PhoenixSqlDialect;
 import org.apache.calcite.sql.dialect.RedshiftSqlDialect;
 import org.apache.calcite.sql.dialect.SnowflakeSqlDialect;
 import org.apache.calcite.sql.dialect.SparkSqlDialect;
@@ -58,6 +60,8 @@ final class UnrecognisedWarehouse {
         if (type == BigQuerySqlDialect.class) return rebuilt(detected, metaData, BigQuery::new);
         if (type == ParaccelSqlDialect.class) return rebuilt(detected, metaData, Paraccel::new);
         if (type == FireboltSqlDialect.class) return rebuilt(detected, metaData, Firebolt::new);
+        if (type == PhoenixSqlDialect.class) return rebuilt(detected, metaData, Phoenix::new);
+        if (type == NetezzaSqlDialect.class) return rebuilt(detected, metaData, Netezza::new);
         if (type == AnsiSqlDialect.class && !STANDARD_LITERALS.contains(product)) {
             return rebuilt(detected, metaData, Ansi::new);
         }
@@ -175,6 +179,30 @@ final class UnrecognisedWarehouse {
     /** Firebolt with {@link #requireNoBackslash}. */
     static final class Firebolt extends FireboltSqlDialect {
         public Firebolt(SqlDialect.Context context) {
+            super(context);
+        }
+
+        @Override
+        public void quoteStringLiteral(StringBuilder buf, @Nullable String charsetName, String val) {
+            super.quoteStringLiteral(buf, charsetName, requireNoBackslash(val));
+        }
+    }
+
+    /** Phoenix with {@link #requireNoBackslash}. */
+    static final class Phoenix extends PhoenixSqlDialect {
+        public Phoenix(SqlDialect.Context context) {
+            super(context);
+        }
+
+        @Override
+        public void quoteStringLiteral(StringBuilder buf, @Nullable String charsetName, String val) {
+            super.quoteStringLiteral(buf, charsetName, requireNoBackslash(val));
+        }
+    }
+
+    /** Netezza with {@link #requireNoBackslash}. */
+    static final class Netezza extends NetezzaSqlDialect {
+        public Netezza(SqlDialect.Context context) {
             super(context);
         }
 

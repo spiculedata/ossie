@@ -85,6 +85,7 @@ public class AiContext {
     private static List<String> strings(JsonNode node, String what) {
         List<String> out = new ArrayList<>();
         if (node == null || node.isNull()) return out;
+        if (node.isTextual() && node.textValue().isEmpty()) return out; // a key with nothing after it
         if (!node.isArray()) {
             throw new IllegalArgumentException(what + " must be a list of strings, got " + node.getNodeType());
         }

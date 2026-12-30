@@ -34,7 +34,10 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
 
     private final Set<String> modelTables;
     private final boolean charAsVarchar;
-    private final UndeclaredDecimals undeclaredDecimals = new UndeclaredDecimals();
+
+    /** Finds the DECIMAL columns the warehouse declares no precision for, read once per table. */
+    final UndeclaredDecimals undeclaredDecimals = new UndeclaredDecimals();
+
     private final Lookup<Table> tables = new ModelTablesLookup();
 
     private ModelTablesJdbcSchema(
@@ -100,9 +103,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
         public Table get(String name) {
             if (!isModelTable(name)) return null;
             Table table = ModelTablesJdbcSchema.super.tables().get(name);
-            return table instanceof TranslatableTable jdbcTable
-                    ? new WarehouseTable(jdbcTable, charAsVarchar, undeclaredDecimals)
-                    : table;
+            return table instanceof TranslatableTable jdbcTable ? new WarehouseTable(jdbcTable, charAsVarchar) : table;
         }
 
         @Override
