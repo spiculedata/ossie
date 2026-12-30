@@ -57,6 +57,8 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *       to a unit ({@code FLOOR}/{@code CEIL ... TO}, Ossie's {@code DATE_TRUNC}), the warehouse's
  *       datetime arithmetic, which Ossie's DATE_TRUNC tests pin. On any other untyped value (a
  *       MySQL {@code JSON} plus an interval gave NULL) it is refused;
+ *   <li>an Ossie operator that returns the value at the same warehouse type ({@link
+ *       UntypedPassThrough});
  *   <li>every use of a DuckDB {@code UBIGINT}, {@code HUGEINT} or {@code UHUGEINT} column, which
  *       DuckDB computes with as an exact integer ({@link DuckDbUnsignedColumns}).
  * </ul>
@@ -181,6 +183,7 @@ final class UntypedColumnUses {
         List<RexNode> operands = call.getOperands();
         if (operands.stream().noneMatch(o -> UntypedOperands.isUntyped(o.getType()))) return null;
         if (UntypedOperands.allUntypedAreExactIntegers(operands, node)) return null;
+        if (call.getOperator() instanceof UntypedPassThrough) return null;
         SqlKind kind = call.getKind();
         switch (kind) {
             case CAST -> {

@@ -11,6 +11,7 @@ import java.util.function.Consumer;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelVisitor;
+import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.metadata.RelColumnOrigin;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexCall;
@@ -66,7 +67,7 @@ final class UntypedOperands {
         RexNode e = operand;
         while (e.getKind() == SqlKind.CAST && isUntyped(e.getType()))
             e = ((RexCall) e).getOperands().get(0);
-        if (e instanceof RexCall call && isIntervalArithmetic(call)) {
+        if (e instanceof RexCall call && keepsOperandType(call)) {
             for (RexNode o : call.getOperands()) {
                 if (isUntyped(o.getType())) return typeName(o, node);
             }
@@ -81,8 +82,27 @@ final class UntypedOperands {
         return null;
     }
 
-    /** The warehouse's type name of field {@code index} of {@code rel}, or null when not known. */
+    /**
+     * Whether {@code call}'s value has the warehouse type of its untyped operand: interval
+     * arithmetic, a truncation to a unit ({@code FLOOR}/{@code CEIL ... TO}), an {@link
+     * UntypedPassThrough} operator.
+     */
+    private static boolean keepsOperandType(RexCall call) {
+        if (call.getOperator() instanceof UntypedPassThrough) return true;
+        boolean isTruncation = (call.getKind() == SqlKind.FLOOR || call.getKind() == SqlKind.CEIL)
+                && call.getOperands().size() == 2;
+        return isTruncation || isIntervalArithmetic(call);
+    }
+
+    /**
+     * The warehouse's type name of field {@code index} of {@code rel}, or null when not known. A
+     * field of a projection is followed through its expression ({@link #typeName}), so a column read
+     * through an {@link UntypedPassThrough} call keeps its type; other nodes use the plan's column
+     * origins.
+     */
     static @Nullable String columnTypeName(RelNode rel, int index) {
+        if (rel instanceof Project project)
+            return typeName(project.getProjects().get(index), project);
         RelColumnOrigin origin = rel.getCluster().getMetadataQuery().getColumnOrigin(rel, index);
         if (origin == null || origin.isDerived()) return null;
         RelOptTable table = origin.getOriginTable();
