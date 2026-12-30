@@ -699,9 +699,18 @@ raw `executeSql` included:
   `NUMERIC`; more digits than the limit; a scale above it) fails, naming the column, in any query
   that reads it; other queries on its table run. Comparing two exact numbers whose common DECIMAL
   type would need more digits than the limit (a `DECIMAL(38, 0)` column with `1.2345`) is made
-  exactly when one side is a literal (`k = 1.2345` is false, `k < 1.2345` is `k <= 1`), and fails
-  with an error saying it `cannot be compared exactly` when both are columns or expressions, or
-  when the statement casts to a DECIMAL of 19 or more digits itself.
+  exact: with a literal (`k = 1.2345` is false, `k < 1.2345` is `k <= 1`, also in `HAVING`), and
+  when the common type has no decimal places, with a column, subquery or join key too (`k = s`
+  compares `k` with `s` only where `s` is whole, `k > s` is `k > FLOOR(s)`, and `IN`, `NOT IN`,
+  `ALL` and `SOME` subqueries are rewritten the same way). It fails with an error saying it
+  `cannot be compared exactly` when the common type keeps some decimal places (a `DECIMAL(38, 2)`
+  with a `DECIMAL(10, 4)` column), or when the statement casts to a DECIMAL of 19 or more digits
+  itself. Giving such values one type anywhere else (`COALESCE(k, 1.5)`, a `CASE`, `NULLIF`, the
+  columns of a `UNION`, `INTERSECT`, `EXCEPT` or `VALUES`, a cast of the full precision with
+  fewer places) fails with an error saying it `would drop decimal places`; so does
+  `COALESCE(b, 1.5)` on a BIGINT on a legacy connection, whose limit is 19 digits. These checks
+  apply only to statements over an Ossie schema; other Calcite connections in the same JVM are
+  unchanged.
   `AVG` of a floating-point argument stays floating-point. `STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`
   and `VAR_SAMP`, which Calcite computes from the same mean, keep their fractions too
   (`STDDEV_POP` of 1, 2, 2, 2 is `0.433013`). DuckDB divides the DECIMAL sum by the count in
