@@ -109,8 +109,10 @@ class DuckDbTimestampTzTest {
         return "jdbc:duckdb:" + dir.resolve("tz.duckdb").toAbsolutePath();
     }
 
+    /** The stored instants, read at milliseconds as Calcite holds them ({@code MillisecondTruncation}). */
     private static List<Instant> expected() {
-        List<Instant> expected = new ArrayList<>(INSTANTS);
+        List<Instant> expected = new ArrayList<>();
+        for (Instant instant : INSTANTS) expected.add(instant.truncatedTo(java.time.temporal.ChronoUnit.MILLIS));
         expected.add(null);
         return expected;
     }
