@@ -11,7 +11,8 @@ import java.util.List;
  * warehouse: the result is the characters at positions {@code start} to {@code start + length - 1}
  * that exist, so a start of zero or less does not count from the end of the string and shortens the
  * result; a negative length is an error. MySQL, H2 and DuckDB count a negative start from the end
- * (MySQL also returns '' for a start of 0) and return a value for a negative length.
+ * (MySQL also returns '' for a start of 0) and return a value for a negative length. H2 returns ''
+ * when start + length is beyond the INTEGER range.
  */
 public abstract class SubstringRoundTripContract extends ExpressionRoundTripContract {
 
@@ -28,7 +29,8 @@ public abstract class SubstringRoundTripContract extends ExpressionRoundTripCont
                 new Column("z", "INT", "0"),
                 new Column("m", "INT", "2"),
                 new Column("k", "INT", "-2"),
-                new Column("nn", "INT", "NULL"));
+                new Column("nn", "INT", "NULL"),
+                new Column("imax", "INT", "2147483647"));
     }
 
     @Override
@@ -56,6 +58,16 @@ public abstract class SubstringRoundTripContract extends ExpressionRoundTripCont
                 new Case("SUBSTRING(s FROM nn)", null),
                 new Case("SUBSTRING(s FROM 2 FOR -1)", ERROR),
                 new Case("SUBSTRING(s FROM 2 FOR k)", ERROR),
-                new Case("SUBSTRING(s FROM n FOR k)", ERROR));
+                new Case("SUBSTRING(s FROM n FOR k)", ERROR),
+                // start + length beyond the INTEGER range (H2 returned '')
+                new Case("SUBSTRING(s FROM 2 FOR 2147483647)", "bc"),
+                new Case("SUBSTRING(s FROM 1 FOR 2147483647)", "abc"),
+                new Case("SUBSTRING(s FROM m FOR imax)", "bc"),
+                new Case("SUBSTRING(s FROM 2 FOR imax)", "bc"),
+                new Case("SUBSTRING(s FROM m FOR 2147483647)", "bc"),
+                new Case("SUBSTRING(s FROM 2147483647 FOR 2147483647)", ""),
+                new Case("SUBSTRING(s FROM imax FOR imax)", ""),
+                new Case("SUBSTRING(s FROM z FOR imax)", "abc"),
+                new Case("SUBSTRING(s FROM m FOR nn)", null));
     }
 }

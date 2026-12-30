@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlWriter;
@@ -23,8 +24,10 @@ import org.apache.calcite.sql.SqlWriter;
  *       truncates ({@link NumericTruncation}).
  *   <li>Trailing spaces in comparisons of strings on MySQL and MariaDB, whose PAD SPACE collations
  *       ignore them ({@link PadSpaceComparison}).
- *   <li>A cast of an invalid character string to a number or a date, which MySQL and DuckDB answer
- *       with a value ({@link StringCastGuard}).
+ *   <li>A cast of a character string that is not a valid number, date, time or timestamp in Calcite,
+ *       which each warehouse can answer with a value ({@link StringCastGuard}).
+ *   <li>{@code SUBSTRING} whose start + length is beyond the INTEGER range on H2 ({@link
+ *       SubstringUnparse}).
  * </ul>
  */
 final class WarehouseStrings {
@@ -52,5 +55,13 @@ final class WarehouseStrings {
         RexNode guarded = StringCastGuard.prepare(CharPadding.prepare(CharComparison.prepare(rex)), engine);
         RexNode prepared = NumericTruncation.prepare(guarded, engine);
         return engine == TargetEngine.MYSQL ? PadSpaceComparison.prepare(prepared) : prepared;
+    }
+
+    /**
+     * The dialect's {@code supportsImplicitTypeCoercion}: whether a cast in a comparison may be
+     * written as its operand alone ({@link StringCastGuard#allowsImplicitCoercion}).
+     */
+    static boolean allowsImplicitCoercion(RexCall cast) {
+        return StringCastGuard.allowsImplicitCoercion(cast);
     }
 }

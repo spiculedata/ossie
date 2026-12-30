@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql.pushdown;
 
 import bi.saiku.ossie.sql.filters.LiveDatabase;
+import java.util.List;
 
 class MySqlStringCastRoundTripTest extends StringCastRoundTripContract {
 
@@ -23,5 +24,11 @@ class MySqlStringCastRoundTripTest extends StringCastRoundTripContract {
     @Override
     protected String password() {
         return db.password();
+    }
+
+    /** MySQL has no infinite DOUBLE: Calcite's infinite result must fail rather than be clamped. */
+    @Override
+    protected List<Case> cases() {
+        return withCases(List.of(new Case("CAST(dbig AS DOUBLE)", ERROR), new Case("CAST(infinity AS DOUBLE)", ERROR)));
     }
 }

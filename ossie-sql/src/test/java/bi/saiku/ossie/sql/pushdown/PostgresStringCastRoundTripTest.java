@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql.pushdown;
 
 import bi.saiku.ossie.sql.filters.LiveDatabase;
+import java.util.List;
 
 class PostgresStringCastRoundTripTest extends StringCastRoundTripContract {
 
@@ -23,5 +24,12 @@ class PostgresStringCastRoundTripTest extends StringCastRoundTripContract {
     @Override
     protected String password() {
         return db.password();
+    }
+
+    @Override
+    protected List<Case> cases() {
+        return withCases(List.of(
+                new Case("CASE WHEN CAST(infinity AS DOUBLE) > 1e308 THEN 'inf' END", "inf"),
+                new Case("CASE WHEN CAST(nan AS DOUBLE) <> 0 THEN 'nan' END", "nan")));
     }
 }

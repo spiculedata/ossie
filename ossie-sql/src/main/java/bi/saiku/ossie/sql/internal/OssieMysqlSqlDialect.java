@@ -13,6 +13,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
@@ -55,7 +56,8 @@ import org.slf4j.LoggerFactory;
  * is.
  *
  * <p>String operations whose MySQL result differs from Calcite's, such as {@code SUBSTRING} with a
- * start of zero or less, are written by {@link WarehouseStrings}.
+ * start of zero or less or a cast of a string to a number or a date, are written by {@link
+ * WarehouseStrings}; a character column compared with a number or a date keeps its cast.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -111,6 +113,11 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
     @Override
     public RexNode prepareUnparse(RexNode rex) {
         return WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.MYSQL);
+    }
+
+    @Override
+    public boolean supportsImplicitTypeCoercion(RexCall call) {
+        return WarehouseStrings.allowsImplicitCoercion(call);
     }
 
     @Override

@@ -34,10 +34,16 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * is an integer literal; the error is a {@link WarehouseError}. A call whose start is a literal of
  * at least 1 and whose length is absent or a non-negative literal is written unchanged. A NULL start
  * or length still gives NULL.
+ *
+ * <p>On H2 the length is also shortened so that start + length does not exceed 2147483647: beyond
+ * that H2 returns '' ({@code SUBSTRING('abc' FROM 2 FOR 2147483647)} is 'bc' in Calcite).
  */
 final class SubstringUnparse {
 
     private static final SqlParserPos POS = SqlParserPos.ZERO;
+
+    /** Largest start + length H2 handles; beyond it H2's SUBSTRING returns ''. */
+    private static final BigDecimal H2_LIMIT = BigDecimal.valueOf(Integer.MAX_VALUE);
 
     /** Calcite's message for a negative length. */
     static final String NEGATIVE_LENGTH = "Substring error: negative substring length not allowed: ";
@@ -58,16 +64,57 @@ final class SubstringUnparse {
         BigDecimal startValue = integerValue(start);
         BigDecimal lengthValue = length == null ? null : integerValue(length);
         boolean startIsSafe = startValue != null && startValue.signum() > 0;
-        if (startIsSafe && (length == null || (lengthValue != null && lengthValue.signum() >= 0))) return false;
+        boolean lengthIsSafe = length == null || (lengthValue != null && lengthValue.signum() >= 0);
+        if (startIsSafe && lengthIsSafe && fitsH2(startValue, lengthValue, length, engine)) return false;
 
         SqlNode newStart =
                 startValue != null ? literal(startValue.max(BigDecimal.ONE)) : whenBelowOne(start, one(), start);
-        SqlCall rewritten = length == null
-                ? SqlStdOperatorTable.SUBSTRING.createCall(POS, call.operand(0), newStart)
-                : SqlStdOperatorTable.SUBSTRING.createCall(
-                        POS, call.operand(0), newStart, newLength(start, startValue, length, lengthValue, engine));
+        SqlCall rewritten;
+        if (length == null) {
+            rewritten = SqlStdOperatorTable.SUBSTRING.createCall(POS, call.operand(0), newStart);
+        } else {
+            SqlNode newLength = newLength(start, startValue, length, lengthValue, engine);
+            if (engine == TargetEngine.H2) newLength = clampForH2(newStart, newLength);
+            rewritten = SqlStdOperatorTable.SUBSTRING.createCall(POS, call.operand(0), newStart, newLength);
+        }
         SqlStdOperatorTable.SUBSTRING.unparse(writer, rewritten, leftPrec, rightPrec);
         return true;
+    }
+
+    /** Whether H2 gives the standard result for these operands: start + length within the INTEGER range. */
+    private static boolean fitsH2(
+            @Nullable BigDecimal startValue,
+            @Nullable BigDecimal lengthValue,
+            @Nullable SqlNode length,
+            TargetEngine engine) {
+        if (engine != TargetEngine.H2 || length == null) return true;
+        return startValue != null
+                && lengthValue != null
+                && startValue.add(lengthValue).compareTo(H2_LIMIT) <= 0;
+    }
+
+    /**
+     * {@code length} shortened so that {@code start + length} is at most 2147483647, which H2 needs
+     * (beyond it H2 returns ''): {@code CASE WHEN start > 2147483647 THEN 0 WHEN length > 2147483647
+     * - start THEN 2147483647 - start ELSE length END}, folded where {@code start} or both are
+     * literals. {@code start} is at least 1, so no character is lost: a string has fewer than 2^31
+     * characters.
+     */
+    private static SqlNode clampForH2(SqlNode start, SqlNode length) {
+        BigDecimal startValue = integerValue(start);
+        BigDecimal lengthValue = integerValue(length);
+        if (startValue != null) {
+            BigDecimal room = H2_LIMIT.subtract(startValue).max(BigDecimal.ZERO);
+            if (lengthValue != null) return literal(lengthValue.min(room));
+            return caseWhen(greaterThan(length, literal(room)), literal(room), length);
+        }
+        SqlNode room = SqlStdOperatorTable.MINUS.createCall(POS, literal(H2_LIMIT), start);
+        return new SqlCase(
+                POS,
+                null,
+                SqlNodeList.of(greaterThan(start, literal(H2_LIMIT)), greaterThan(length, room)),
+                SqlNodeList.of(literal(BigDecimal.ZERO), room),
+                length);
     }
 
     /** The length once the start is raised to 1: {@code length} less the positions before 1. */
@@ -101,6 +148,10 @@ final class SubstringUnparse {
 
     private static SqlNode caseWhen(SqlNode condition, SqlNode then, SqlNode otherwise) {
         return new SqlCase(POS, null, SqlNodeList.of(condition), SqlNodeList.of(then), otherwise);
+    }
+
+    private static SqlNode greaterThan(SqlNode left, SqlNode right) {
+        return SqlStdOperatorTable.GREATER_THAN.createCall(POS, left, right);
     }
 
     private static SqlNode lessThan(SqlNode left, SqlNode right) {
