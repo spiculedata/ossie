@@ -104,6 +104,19 @@ public abstract class NumericCastContract {
         {"CAST(\"z\" AS BIGINT)", ERR},
         {"CAST(\"z\" * 1 AS BIGINT)", ERR},
         {"CAST(\"f\" * 1e10 AS BIGINT)", ERR},
+        // a DOUBLE is truncated in its shortest decimal form (0.29, not 0.28999999999999998)
+        {"CAST(\"g\" AS DECIMAL(8, 2))", "0.29"},
+        {"CAST(-\"g\" AS DECIMAL(8, 2))", "-0.29"},
+        {"CAST(\"h\" AS DECIMAL(8, 2))", "4.35"},
+        {"CAST(\"g\" AS DECIMAL(8, 1))", "0.2"},
+        {"CAST(\"h\" + \"h\" AS DECIMAL(8, 2))", "8.7"},
+        {"CAST(\"g\" * 100 AS INTEGER)", "28"},
+        {"CASE WHEN CAST(\"h\" AS DECIMAL(8, 2)) IN (0.57, 4.35) THEN 1 ELSE 0 END", "1"},
+        {"CAST(\"k\" / 3 AS DECIMAL(8, 3))", "0.19"},
+        // a DECIMAL(38, 0) holds 38 digits, not more
+        {"CAST(\"f\" * 1e40 AS DECIMAL(38, 0))", ERR},
+        {"CAST(-\"f\" * 1e28 AS DECIMAL(38, 0))", ERR},
+        {"CAST(\"z\" * \"z\" AS DECIMAL(38, 0))", ERR},
         // arithmetic narrowed to a DECIMAL it does not fit
         {"CAST(\"b\" * 10 AS DECIMAL(12, 2))", ERR},
         {"CAST(\"d\" * \"d\" AS DECIMAL(10, 2))", ERR},
@@ -148,9 +161,11 @@ public abstract class NumericCastContract {
             st.execute("CREATE TABLE edge_vals (id INT, s VARCHAR(40))");
             st.execute("DROP TABLE IF EXISTS num_vals");
             st.execute("CREATE TABLE num_vals (id INT, d DECIMAL(10, 2), f " + doubleType() + ", b BIGINT, i INT, u "
-                    + wideDecimalType() + ", x DECIMAL(10, 3), y " + doubleType() + ", z DECIMAL(25, 2))");
+                    + wideDecimalType() + ", x DECIMAL(10, 3), y " + doubleType() + ", z DECIMAL(25, 2), g "
+                    + doubleType()
+                    + ", h " + doubleType() + ", k DECIMAL(10, 2))");
             st.execute("INSERT INTO num_vals VALUES (1, 12345.67, 1e10, 99999999999, 123456, 18446744073709551615,"
-                    + " 123.456, -2.75, 100000000000000000000.25)");
+                    + " 123.456, -2.75, 100000000000000000000.25, 0.29, 4.35, 0.57)");
             try (PreparedStatement ps = c.prepareStatement("INSERT INTO edge_vals VALUES (?, ?)")) {
                 for (int i = 0; i < STRINGS.size(); i++) {
                     ps.setInt(1, i + 1);
