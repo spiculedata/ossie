@@ -113,7 +113,10 @@ public abstract class SourceSchemaContract {
     protected boolean createCaseTwinTables(Statement st) throws SQLException {
         String q = st.getConnection().getMetaData().getIdentifierQuoteString().trim();
         String[][] twins = {
-            {"", "sq_tu", "1"}, {"", "SQ_TU", "2"}, {otherSchema() + ".", "sq_tq", "3"}, {otherSchema() + ".", "SQ_TQ", "4"}
+            {"", "sq_tu", "1"},
+            {"", "SQ_TU", "2"},
+            {otherSchema() + ".", "sq_tq", "3"},
+            {otherSchema() + ".", "SQ_TQ", "4"}
         };
         for (String[] twin : twins) {
             String table = twin[0] + q + twin[1] + q;
