@@ -616,15 +616,15 @@ warehouses that cap its length: Oracle rejects more than 1000 values in one
 IN list (ORA-01795).
 
 A `LIKE` without `ESCAPE` has no escape character (only `%` and `_` are
-special). On Postgres, H2 and MySQL / MariaDB, which read a backslash in
-a pattern as an escape by default, it is pushed down as
-`LIKE pattern ESCAPE ''`, for documents of every version (on MySQL with
-`NO_BACKSLASH_ESCAPES`, which has no default escape, it is left as is).
-MariaDB still reads a backslash as the escape with `ESCAPE ''`, and under
-`NO_BACKSLASH_ESCAPES` too, so on MariaDB the pattern is written with `!`
-as its escape and each `!` in it doubled (`LIKE 'a\\_b!!' ESCAPE '!'` for
+special). On Postgres and H2, which read a backslash in a pattern as an
+escape by default, it is pushed down as `LIKE pattern ESCAPE ''`, for
+documents of every version. MariaDB still reads a backslash as the escape
+with `ESCAPE ''`, and under `NO_BACKSLASH_ESCAPES` too, so on MySQL and
+MariaDB, in either sql_mode, the pattern is written with `!` as its escape
+and each `!` in it doubled (`LIKE 'a\\_b!!' ESCAPE '!'` for
 `LIKE 'a\_b!'`; `REPLACE(pattern, '!', '!!')` when the pattern is not a
-literal).
+literal). This does not depend on what the server reports itself as, so a
+proxy that rewrites the server version does not change it.
 
 ---
 

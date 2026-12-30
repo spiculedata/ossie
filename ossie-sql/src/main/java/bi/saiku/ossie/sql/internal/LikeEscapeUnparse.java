@@ -24,10 +24,11 @@ import org.apache.calcite.sql.parser.SqlParserPos;
  * of {@code a\_b}. {@code ESCAPE ''} tells them the pattern has no escape character. {@code NOT
  * LIKE} and {@code ILIKE} are written the same way; an explicit {@code ESCAPE} is kept.
  *
- * <p>MariaDB does not take {@code ESCAPE ''} that way: it still reads a backslash as the escape (and
- * rejects {@code ESCAPE ''} under {@code NO_BACKSLASH_ESCAPES}, where its default escape is still a
- * backslash). On MariaDB the pattern is written with {@code !} as its escape and each {@code !} in
- * it doubled ({@link #withBangEscape}), which matches what the pattern means with no escape.
+ * <p>MariaDB, which uses the MySQL dialect, does not take {@code ESCAPE ''} that way: it still reads a
+ * backslash as the escape (and rejects {@code ESCAPE ''} under {@code NO_BACKSLASH_ESCAPES}, where
+ * its default escape is still a backslash). The MySQL dialect, for MySQL and MariaDB alike, writes
+ * the pattern with {@code !} as its escape and each {@code !} in it doubled ({@link
+ * #withBangEscape}), which matches what the pattern means with no escape.
  */
 final class LikeEscapeUnparse {
 
