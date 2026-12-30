@@ -10,10 +10,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.function.Predicate;
+import org.apache.calcite.plan.RelOptLattice;
+import org.apache.calcite.plan.RelOptMaterialization;
 import org.apache.calcite.plan.RelOptPlanner;
 import org.apache.calcite.plan.RelOptRule;
 import org.apache.calcite.plan.RelOptRuleCall;
+import org.apache.calcite.plan.RelTraitSet;
 import org.apache.calcite.plan.hep.HepProgramBuilder;
+import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Project;
@@ -31,6 +35,7 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.tools.Program;
 import org.apache.calcite.tools.Programs;
 import org.apache.calcite.tools.RelBuilder;
+import org.apache.calcite.util.Holder;
 
 /**
  * Keeps the condition of {@code AGG(CASE WHEN c THEN e END)} and {@code AGG(e) FILTER (WHERE c)}
@@ -50,7 +55,7 @@ import org.apache.calcite.tools.RelBuilder;
  * CASE form, which every warehouse evaluates lazily, for the aggregates that ignore NULL (where the
  * two forms are equal).
  *
- * <p>That rewrite runs before the cost-based planner ({@link #PROGRAM}), not only inside it: there
+ * <p>That rewrite runs before the cost-based planner ({@link #wrapProgram}), not only inside it: there
  * the aggregate with the FILTER and the rewritten one are alternatives, and when Calcite aggregates
  * either itself (as when a {@code COUNT(*) FILTER} next to it cannot be pushed to MySQL) the cheaper
  * plan can be the original, which computes {@code e} for every row.
@@ -90,16 +95,34 @@ final class DivisionGuardRules {
 
     private DivisionGuardRules() {}
 
+    /** {@link #FILTER_TO_CASE} on the logical plan, before the cost-based planner. */
+    private static final Program FILTER_TO_CASE_STEP = Programs.of(
+            new HepProgramBuilder().addRuleInstance(FILTER_TO_CASE).build(), true, DefaultRelMetadataProvider.INSTANCE);
+
     /**
-     * The statement program: {@link #FILTER_TO_CASE} on the logical plan, then Calcite's standard
-     * program.
+     * Puts {@link #FILTER_TO_CASE} in front of the statement program in {@code holder}: the program
+     * another {@link org.apache.calcite.runtime.Hook#PROGRAM} handler set, or Calcite's standard
+     * program when none did. A program this method made is left as it is, so the step runs once.
      */
-    static final Program PROGRAM = Programs.sequence(
-            Programs.of(
-                    new HepProgramBuilder().addRuleInstance(FILTER_TO_CASE).build(),
-                    true,
-                    DefaultRelMetadataProvider.INSTANCE),
-            Programs.standard());
+    static void wrapProgram(Holder<Program> holder) {
+        Program current = holder.get();
+        if (current instanceof FilterToCaseFirst) return;
+        holder.set(new FilterToCaseFirst(
+                Programs.sequence(FILTER_TO_CASE_STEP, current == null ? Programs.standard() : current)));
+    }
+
+    /** A statement program that starts with {@link #FILTER_TO_CASE}. */
+    private record FilterToCaseFirst(Program program) implements Program {
+        @Override
+        public RelNode run(
+                RelOptPlanner planner,
+                RelNode rel,
+                RelTraitSet requiredOutputTraits,
+                List<RelOptMaterialization> materializations,
+                List<RelOptLattice> lattices) {
+            return program.run(planner, rel, requiredOutputTraits, materializations, lattices);
+        }
+    }
 
     /** Replaces the stock rule in {@code planner} and adds {@link #FILTER_TO_CASE}. */
     static void apply(RelOptPlanner planner) {
