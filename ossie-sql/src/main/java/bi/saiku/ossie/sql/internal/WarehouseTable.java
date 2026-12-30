@@ -41,6 +41,12 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * trailing spaces, as MySQL returns them. Other warehouses keep {@code CHAR}, whose padded
  * literals they compare as {@code CHAR}: Postgres and H2 ignore trailing spaces there, and H2
  * would not match an IN list of unpadded values with a {@code CHAR} column at all.
+ *
+ * <p>On H2, DuckDB, Postgres and MySQL / MariaDB a time or timestamp column that can hold more
+ * than milliseconds is read as {@code FLOOR(col TO MILLISECOND)} ({@link MillisecondTruncation}),
+ * pushed down with the scan. Calcite holds times and timestamps in milliseconds; read at full
+ * precision, the warehouse compared, grouped and joined microseconds while Calcite returned and
+ * compared milliseconds, so a returned value did not always filter back to its row.
  */
 final class WarehouseTable implements TranslatableTable, Wrapper {
 

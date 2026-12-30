@@ -621,19 +621,25 @@ a pattern as an escape by default, it is pushed down as
 `LIKE pattern ESCAPE ''`, for documents of every version (on MySQL with
 `NO_BACKSLASH_ESCAPES`, which has no default escape, it is left as is).
 
-Calcite's `TIMESTAMP` and `TIME` have millisecond precision. Comparisons that
-Calcite pushes down are exact against the stored value: on DuckDB and MySQL /
-MariaDB, whose JDBC drivers report no fractional digits for a microsecond
-`TIMESTAMP` / `DATETIME(6)` / `TIME(6)` column, the column reaches Calcite as
-`TIMESTAMP(3)` / `TIME(3)`, so it is no longer cast down before a comparison
-(DuckDB truncated it to milliseconds, MySQL rounded it to whole seconds). A
-time or timestamp literal with more than three fractional digits is rejected
-in SQL on an Ossie connection, because Calcite would truncate it; shelf filter
-values with more than milliseconds were already rejected. Known limits: values
-are returned at millisecond precision (`10:00:00.123456` is read as
-`10:00:00.123`, so distinct values can print alike), and a comparison that
-Calcite evaluates itself rather than pushing down (for example over a window
-function result on H2) sees milliseconds only.
+Calcite's `TIMESTAMP` and `TIME` have millisecond precision, so Ossie reads
+times and timestamps at milliseconds on every warehouse. A time or timestamp
+column that can hold more than three fractional digits (Postgres and H2 above
+precision 3, every DuckDB `TIMESTAMP` and `TIME`, MySQL / MariaDB `DATETIME`,
+`TIMESTAMP` and `TIME` above fsp 3) is read truncated to milliseconds in the
+SQL sent to the warehouse, so a value is the same wherever it is used: returned,
+grouped, joined, counted, or compared, whether the warehouse or Calcite does the
+comparison. `10:00:00.123456` and `10:00:00.123457` are the same value,
+`10:00:00.123`. A comparison of such a column with a literal is sent as a range
+on the column (`ts = TIMESTAMP '… .123'` as `ts >= '… .123' AND ts < '… .124'`),
+so an index on the column still serves it. A cast to a smaller precision
+(`CAST(ts AS TIMESTAMP)` is `TIMESTAMP(0)`) truncates, as Calcite does, on every
+warehouse; the warehouses themselves round. A time or timestamp literal with
+more than three fractional digits is rejected in SQL on an Ossie connection,
+because Calcite would truncate it: typed (`TIMESTAMP '… .123456'`), a character
+literal cast to or compared with a time or timestamp (`ts = '… .123456'`,
+`CAST('… .123456' AS TIMESTAMP(6))`, an IN list), and an interval literal with
+more than three fractional second digits (`INTERVAL '0.123456' SECOND`). Shelf
+filter values with more than milliseconds are rejected too.
 
 ---
 
