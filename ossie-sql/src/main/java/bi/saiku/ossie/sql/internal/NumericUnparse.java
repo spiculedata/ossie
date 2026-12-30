@@ -22,6 +22,7 @@ import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
+import org.apache.calcite.sql.SqlNumericLiteral;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlSpecialOperator;
 import org.apache.calcite.sql.SqlWriter;
@@ -58,7 +59,8 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
  *       zero first, as Postgres, MySQL and H2 cast ({@link #isDecimalDownscale}), so a legacy
  *       {@code AVG} of a DECIMAL column, which Calcite casts to the column's type, comes out as on
  *       those warehouses.
- *   <li>H2 keeps DECIMAL division exact enough and is left as is.
+ *   <li>H2 gives a quotient a few more places than its dividend, which can be fewer than {@code s}
+ *       ({@code n / 0.3} of an INTEGER had 1); its dividend is widened as on Postgres.
  * </ul>
  *
  * <p><b>ROUND of an approximate number.</b> Calcite's {@code ROUND} breaks ties half away from
@@ -103,6 +105,14 @@ final class NumericUnparse {
         RexNode widened = widenedQuotient(rex);
         if (widened != rex || !isApproximateRound(rex)) return widened;
         return new ExpandedCall((RexCall) rex, new Expansion("OSSIE_ROUND", NumericUnparse::postgresRound));
+    }
+
+    /**
+     * H2: DECIMAL quotients keep their scale. H2 gives a quotient only a few more places than its
+     * dividend ({@code n / 0.3} of an INTEGER has 1, so 1 / 0.3 was 3.3, not 3.333333).
+     */
+    static RexNode h2Prepare(RexNode rex) {
+        return widenedQuotient(rex);
     }
 
     /** MySQL and MariaDB: as {@link #postgresPrepare}, ROUND as {@link MySqlRound} writes it. */
@@ -341,14 +351,110 @@ final class NumericUnparse {
         return negated ? -d : d;
     }
 
-    /** {@code CAST(ROUND(CAST(CAST(x AS TEXT) AS NUMERIC)[, d]) AS DOUBLE PRECISION)}. */
+    /** Smallest DOUBLE magnitude whose neighbours are 2 or more apart (2^53). */
+    private static final String POSTGRES_WIDE_ULP = "9007199254740992";
+
+    /** 2^-52: a DOUBLE {@code x} is less than {@code |x| * 2^-52} from its neighbours. */
+    private static final String TWO_TO_MINUS_52 = "0.0000000000000002220446049250313080847263336181640625";
+
+    private static final String POSTGRES_ROUND_ERROR =
+            "ROUND of this DOUBLE to negative places cannot be done exactly on PostgreSQL: ";
+
+    /**
+     * {@code CAST(ROUND(CAST(CAST(x AS TEXT) AS NUMERIC)[, d]) AS DOUBLE PRECISION)}.
+     *
+     * <p>From 2^53 up, Postgres's text {@code t} of a DOUBLE is not always its shortest form, which
+     * Calcite rounds: where a shorter decimal lies exactly halfway to a neighbour (and reads back as
+     * the DOUBLE), Postgres writes a longer one ({@code -2.1021628631604998e+17} for {@code
+     * -2.1021628631605E17}). That can only change a {@code ROUND} to negative places {@code d} when
+     * the shorter form is a tie at {@code d} places, {@code (n + 0.5) * 10^-d}, that {@code t}
+     * rounds away from: {@code t} has a digit below the {@code (d + 1)}-th place, and a tie lies
+     * within {@code |t| * 2^-52} of it. Then the {@code ROUND} fails with an error that says so
+     * rather than guess. A DOUBLE that large is whole, so other places need no check.
+     *
+     * <p>The check writes {@code x} several times. When {@code x} holds another expansion (a nested
+     * {@code ROUND} or division), which would make the SQL grow with each level, {@code x} is
+     * written once and the {@code ROUND} to negative places fails from 2^53 up instead.
+     */
     private static SqlNode postgresRound(List<SqlNode> operands) {
-        SqlNode numeric =
-                cast(cast(operands.get(0), alien("TEXT", SqlTypeName.VARCHAR)), alien("NUMERIC", SqlTypeName.DECIMAL));
-        SqlNode rounded = operands.size() == 1
-                ? call(SqlStdOperatorTable.ROUND, numeric)
-                : call(SqlStdOperatorTable.ROUND, numeric, operands.get(1));
-        return cast(rounded, alien("DOUBLE PRECISION", SqlTypeName.DOUBLE));
+        SqlNode x = operands.get(0);
+        SqlDataTypeSpec doubleType = alien("DOUBLE PRECISION", SqlTypeName.DOUBLE);
+        if (operands.size() == 1) return cast(call(SqlStdOperatorTable.ROUND, postgresNumeric(x)), doubleType);
+        SqlNode places = operands.get(1);
+        Integer constant = sqlConstantPlaces(places);
+        if (constant != null && constant >= 0) {
+            return cast(call(SqlStdOperatorTable.ROUND, postgresNumeric(x), places), doubleType);
+        }
+        SqlNode negative = constant != null ? null : call(SqlStdOperatorTable.LESS_THAN, places, exact("0"));
+        if (holdsExpansion(x)) {
+            // x once: a DOUBLE from 2^53 up fails, as its rounding cannot be checked
+            SqlNode text = cast(x, alien("TEXT", SqlTypeName.VARCHAR));
+            SqlNode value = cast(text, alien("NUMERIC", SqlTypeName.DECIMAL));
+            SqlNode wide = call(
+                    SqlStdOperatorTable.GREATER_THAN_OR_EQUAL,
+                    call(SqlStdOperatorTable.ABS, value),
+                    exact(POSTGRES_WIDE_ULP));
+            SqlNode guarded = postgresRoundOrFail(value, places, negative, wide, text);
+            return cast(guarded, doubleType);
+        }
+        SqlNode t = postgresNumeric(x);
+        SqlNode width = times(call(SqlStdOperatorTable.ABS, postgresNumeric(x)), exact(TWO_TO_MINUS_52));
+        SqlNode below =
+                call(SqlStdOperatorTable.ROUND, call(SqlStdOperatorTable.MINUS, postgresNumeric(x), width), places);
+        SqlNode above =
+                call(SqlStdOperatorTable.ROUND, call(SqlStdOperatorTable.PLUS, postgresNumeric(x), width), places);
+        SqlNode finer = call(
+                SqlStdOperatorTable.NOT_EQUALS,
+                call(SqlStdOperatorTable.ROUND, postgresNumeric(x), call(SqlStdOperatorTable.PLUS, places, exact("1"))),
+                postgresNumeric(x));
+        SqlNode ambiguous = and(
+                call(
+                        SqlStdOperatorTable.GREATER_THAN_OR_EQUAL,
+                        call(SqlStdOperatorTable.ABS, x),
+                        exact(POSTGRES_WIDE_ULP)),
+                and(finer, call(SqlStdOperatorTable.NOT_EQUALS, below, above)));
+        SqlNode text = cast(x, alien("TEXT", SqlTypeName.VARCHAR));
+        return cast(postgresRoundOrFail(t, places, negative, ambiguous, text), doubleType);
+    }
+
+    /** {@code CASE WHEN [d < 0 AND] fails THEN <error naming text> ELSE ROUND(value, d) END}, as NUMERIC. */
+    private static SqlNode postgresRoundOrFail(
+            SqlNode value, SqlNode places, SqlNode negative, SqlNode fails, SqlNode text) {
+        SqlNode condition = negative == null ? fails : and(negative, fails);
+        SqlNode error = cast(
+                call(SqlStdOperatorTable.CONCAT, SqlLiteral.createCharString(POSTGRES_ROUND_ERROR, POS), text),
+                alien("INTEGER", SqlTypeName.INTEGER));
+        return caseWhen(condition, error, call(SqlStdOperatorTable.ROUND, value, places));
+    }
+
+    private static SqlNode and(SqlNode left, SqlNode right) {
+        return call(SqlStdOperatorTable.AND, left, right);
+    }
+
+    /** Whether {@code node} holds a call of an {@link Expansion}. */
+    private static boolean holdsExpansion(SqlNode node) {
+        if (!(node instanceof SqlCall call)) return false;
+        if (call.getOperator() instanceof Expansion) return true;
+        for (SqlNode operand : call.getOperandList()) {
+            if (operand != null && holdsExpansion(operand)) return true;
+        }
+        return false;
+    }
+
+    /** {@code CAST(CAST(x AS TEXT) AS NUMERIC)}: a DOUBLE's text as a NUMERIC. */
+    private static SqlNode postgresNumeric(SqlNode x) {
+        return cast(cast(x, alien("TEXT", SqlTypeName.VARCHAR)), alien("NUMERIC", SqlTypeName.DECIMAL));
+    }
+
+    /** The places of a ROUND as unparsed, when they are an integer literal. */
+    private static Integer sqlConstantPlaces(SqlNode places) {
+        SqlNode node = places;
+        boolean negated = node.getKind() == SqlKind.MINUS_PREFIX;
+        if (negated) node = ((SqlCall) node).operand(0);
+        if (!(node instanceof SqlNumericLiteral literal) || !literal.isExact()) return null;
+        BigDecimal value = literal.getValueAs(BigDecimal.class);
+        if (value.stripTrailingZeros().scale() > 0) return null;
+        return negated ? -value.intValueExact() : value.intValueExact();
     }
 
     /** DuckDB's {@code error(message)}, typed NULL, raised only when it is evaluated. */

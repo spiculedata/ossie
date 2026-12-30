@@ -149,7 +149,7 @@ public final class OssieSqlDialects {
                     .withDataTypeSystem(OssieTypeSystem.INSTANCE)) {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
-                    return ArithmeticUnparse.prepare(super.prepareUnparse(rex), Style.H2);
+                    return ArithmeticUnparse.prepare(NumericUnparse.h2Prepare(super.prepareUnparse(rex)), Style.H2);
                 }
 
                 @Override
@@ -168,7 +168,8 @@ public final class OssieSqlDialects {
      * DECIMAL quotient is computed exactly, NULL for a zero divisor, and that quotient is guarded
      * against division by zero ({@link DivisionGuard#guardQuotient}).
      */
-    private static RexNode duckDbArithmetic(RexNode rex) {
+    private static RexNode duckDbArithmetic(RexNode original) {
+        RexNode rex = DuckDbWorkingScale.widen(original);
         RexNode numeric = NumericUnparse.duckDbPrepare(rex);
         if (numeric == rex) return ArithmeticUnparse.prepare(rex, Style.DUCKDB);
         if (rex.getKind() == SqlKind.DIVIDE) return DivisionGuard.guardQuotient((RexCall) rex, numeric);
@@ -269,7 +270,7 @@ public final class OssieSqlDialects {
         return new H2SqlDialect(SqlDialects.createContext(metaData)) {
             @Override
             public RexNode prepareUnparse(RexNode rex) {
-                return ArithmeticUnparse.prepare(super.prepareUnparse(rex), Style.H2);
+                return ArithmeticUnparse.prepare(NumericUnparse.h2Prepare(super.prepareUnparse(rex)), Style.H2);
             }
 
             @Override

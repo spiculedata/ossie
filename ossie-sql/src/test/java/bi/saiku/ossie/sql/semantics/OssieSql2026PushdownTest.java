@@ -141,7 +141,10 @@ class OssieSql2026PushdownTest {
         assertEquals(
                 "SELECT CAST(\"BI\" AS DECIMAL(21, 1)) * 1.000000000000 / \"B\" AS \"R\" FROM \"T\"",
                 pushed("BI / B", POSTGRES, OssieSqlDialects.postgres(PostgresMetaData.create())));
-        assertEquals(expected, pushed("BI / B", H2, OssieSqlDialects.H2));
+        // H2: as Postgres, as H2 gives a quotient only a few more places than its dividend
+        assertEquals(
+                "SELECT CAST(\"BI\" AS DECIMAL(21, 1)) * 1.000000000000 / \"B\" AS \"R\" FROM \"T\"",
+                pushed("BI / B", H2, OssieSqlDialects.H2));
     }
 
     @Test

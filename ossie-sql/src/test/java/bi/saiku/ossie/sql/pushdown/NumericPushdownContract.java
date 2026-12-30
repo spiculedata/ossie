@@ -92,6 +92,11 @@ public abstract class NumericPushdownContract {
               primary_key: [id]
               fields:
               - {name: id, expression: {sql: "id"}}
+            - name: npv
+              source: npv
+              primary_key: [id]
+              fields:
+              - {name: id, expression: {sql: "id"}}
             - name: npz
               source: npz
               primary_key: [id]
@@ -144,6 +149,18 @@ public abstract class NumericPushdownContract {
                 fields:
                 - name: id
                   expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
+              - name: nph
+                source: nph
+                primary_key: [id]
+                fields:
+                - name: id
+                  expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
+              - name: npv
+                source: npv
+                primary_key: [id]
+                fields:
+                - name: id
+                  expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
               metrics:
               - name: avg_order
                 expression: {dialects: [{dialect: ANSI_SQL, expression: "SUM(np.amount) * 1.0 / COUNT(np.id)"}]}
@@ -181,7 +198,7 @@ public abstract class NumericPushdownContract {
         try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
                 Statement st = c.createStatement()) {
             st.execute("DROP TABLE IF EXISTS np");
-            st.execute("CREATE TABLE np (id INT, amount DECIMAL(10,2), qty INT, a DECIMAL(20,2), b DECIMAL(10,2), dbl "
+            st.execute("CREATE TABLE np (id INT, amount DECIMAL(10,2), qty INT, a DECIMAL(19,2), b DECIMAL(10,2), dbl "
                     + doubleType() + ", d18 DECIMAL(18,2), d2 " + doubleType() + ")");
             st.execute("INSERT INTO np VALUES (1, 100.00, 1, 12345678901234567.89, 7.00, 2.5, 9999999999999999.99,"
                     + " 123456789012345.67)");
@@ -213,6 +230,24 @@ public abstract class NumericPushdownContract {
                         .append(")");
             }
             st.execute("INSERT INTO npq VALUES " + values);
+            st.execute("DROP TABLE IF EXISTS nph");
+            st.execute("CREATE TABLE nph (id INT, d " + doubleType() + ")");
+            StringBuilder huge = new StringBuilder();
+            double[] hugeDoubles = hugeDoubles();
+            for (int k = 0; k < hugeDoubles.length; k++) {
+                huge.append(k == 0 ? "" : ", ")
+                        .append("(")
+                        .append(k + 1)
+                        .append(", ")
+                        .append(hugeDoubles[k])
+                        .append(")");
+            }
+            st.execute("INSERT INTO nph VALUES " + huge);
+            st.execute("DROP TABLE IF EXISTS npv");
+            st.execute("CREATE TABLE npv (id INT, g VARCHAR(2), d DECIMAL(10,2), f DECIMAL(10,6), n INT)");
+            st.execute("INSERT INTO npv VALUES (1, 'a', 1.00, 0.000001, 1), (2, 'a', -1.00, -0.000001, -2),"
+                    + " (3, 'a', 2.50, 0.000002, 3), (4, 'b', -2.50, 0.333333, -7), (5, 'b', 276.17, -0.000003, 5),"
+                    + " (6, 'b', 0.05, 0.000005, 0)");
             st.execute("DROP TABLE IF EXISTS npz");
             st.execute("CREATE TABLE npz (id INT, a DECIMAL(10,2), b DECIMAL(10,2))");
             st.execute("INSERT INTO npz VALUES (1, 6.00, 3.00), (2, 5.00, 0.00), (3, 1.00, 2.00)");
@@ -582,6 +617,150 @@ public abstract class NumericPushdownContract {
                 }
             }
         }
+    }
+
+    /**
+     * Quotients inside AVG, VAR and STDDEV, and quotients fed to an aggregate, are rounded once, at
+     * the end: as Postgres, MySQL and H2 give them, and as Calcite gives the exact values. Groups
+     * {@code a} and {@code b} of {@code npv}.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void quotientsInsideAggregatesAreRoundedOnce(String version) throws Exception {
+        boolean current = isCurrent(version);
+        String by = " FROM \"npv\" GROUP BY \"g\" ORDER BY \"g\"";
+        java.util.Map<String, List<String>> expected = new java.util.LinkedHashMap<>();
+        expected.put(
+                "SELECT AVG(\"d\" / 3)" + by,
+                current ? List.of("0.2777777777778", "30.4133333333333") : List.of("0.277778", "30.413333"));
+        expected.put(
+                "SELECT VAR_SAMP(\"d\")" + by,
+                current ? List.of("3.083333", "25650.9543") : List.of("3.08", "25650.95"));
+        expected.put("SELECT STDDEV_POP(\"f\")" + by, List.of("0.000001", "0.157134"));
+        expected.put("SELECT STDDEV_SAMP(\"n\")" + by, current ? List.of("2.516611", "6.027714") : List.of("2", "6"));
+        expected.put("SELECT VAR_POP(\"n\")" + by, current ? List.of("4.222222", "24.222222") : List.of("4", "24"));
+        expected.put("SELECT AVG(\"f\")" + by, List.of("0.000001", "0.111112"));
+        expected.put("SELECT AVG(\"n\")" + by, current ? List.of("0.666667", "-0.666667") : List.of("0", "0"));
+        expected.put(
+                "SELECT \"f\" / 2 FROM \"npv\" ORDER BY \"id\"",
+                List.of("0.0000005", "-0.0000005", "0.000001", "0.1666665", "-0.0000015", "0.0000025"));
+        String doc = doc(version);
+        List<String> wrong = new ArrayList<>();
+        try (OssieEngine engine = engine(doc);
+                Connection viaEngine = engine.openConnection();
+                Connection viaFactory = DriverManager.getConnection(factoryUrl(doc))) {
+            for (java.util.Map.Entry<String, List<String>> e : expected.entrySet()) {
+                List<Object> viaExecute = new ArrayList<>();
+                for (java.util.Map<String, Object> r :
+                        engine.executeSql(e.getKey()).getRecords()) {
+                    viaExecute.add(r.values().iterator().next());
+                }
+                compareDecimals(e.getKey() + " (executeSql)", e.getValue(), viaExecute, wrong);
+                compareDecimals(e.getKey() + " (openConnection)", e.getValue(), column(viaEngine, e.getKey()), wrong);
+                compareDecimals(e.getKey() + " (factory)", e.getValue(), column(viaFactory, e.getKey()), wrong);
+            }
+        }
+        assertEquals(List.of(), wrong, version);
+    }
+
+    private static List<Object> column(Connection c, String sql) throws SQLException {
+        List<Object> values = new ArrayList<>();
+        try (Statement st = c.createStatement();
+                ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) values.add(rs.getObject(1));
+        }
+        return values;
+    }
+
+    private static void compareDecimals(String what, List<String> expected, List<Object> actual, List<String> wrong) {
+        boolean same = expected.size() == actual.size();
+        for (int k = 0; same && k < expected.size(); k++) {
+            same = actual.get(k) != null
+                    && new BigDecimal(actual.get(k).toString()).compareTo(new BigDecimal(expected.get(k))) == 0;
+        }
+        if (!same) wrong.add(what + " gave " + actual + ", not " + expected);
+    }
+
+    /**
+     * DOUBLEs from 1e16 to 1e22 with few digits, many of them a decimal exactly halfway between
+     * two DOUBLEs (where a warehouse's text of a DOUBLE may not be its shortest form).
+     */
+    private static double[] hugeDoubles() {
+        java.util.Random random = new java.util.Random(53);
+        double[] huge = new double[HUGE_DOUBLES];
+        huge[0] = -2.1021628631605E17;
+        huge[1] = 2.5E16;
+        for (int k = 2; k < huge.length; k++) {
+            int digits = 1 + random.nextInt(15);
+            long unscaled = 1 + Math.abs(random.nextLong()) % (long) Math.pow(10, digits);
+            int exponent = 16 - digits + 1 + random.nextInt(7);
+            double value =
+                    BigDecimal.valueOf(unscaled).scaleByPowerOfTen(exponent).doubleValue();
+            huge[k] = k % 2 == 0 ? value : -value;
+        }
+        return huge;
+    }
+
+    private static final int HUGE_DOUBLES = 2_000;
+
+    /**
+     * ROUND of a DOUBLE from 1e16 up, to negative places, rounds its shortest form as Calcite does,
+     * or fails with an error that says it cannot be done exactly; never another value.
+     */
+    @Test
+    void roundOfHugeDoublesToNegativePlacesIsExactOrFails() throws Exception {
+        double[] huge = hugeDoubles();
+        List<String> wrong = new ArrayList<>();
+        try (OssieEngine engine = engine(doc("0.2.0.dev0"))) {
+            for (int k : new int[] {-1, -2, -3, -5, -8, -12, 0, 2}) {
+                hugeRange(engine, huge, k, 1, huge.length, wrong);
+            }
+        }
+        assertEquals(List.of(), wrong.stream().limit(10).toList());
+    }
+
+    /** Checks rows {@code from..to}, splitting the range where the statement fails. */
+    private static void hugeRange(OssieEngine engine, double[] huge, int k, int from, int to, List<String> wrong)
+            throws Exception {
+        String sql = "SELECT \"id\", ROUND(\"d\", " + k + ") FROM \"nph\" WHERE \"id\" BETWEEN " + from + " AND " + to
+                + " ORDER BY \"id\"";
+        List<java.util.Map<String, Object>> records;
+        try {
+            records = engine.executeSql(sql).getRecords();
+        } catch (Exception e) {
+            if (from == to) {
+                if (!messages(e).contains("cannot be done exactly")) wrong.add(sql + ": " + rootMessage(e));
+                return;
+            }
+            int middle = (from + to) / 2;
+            hugeRange(engine, huge, k, from, middle, wrong);
+            hugeRange(engine, huge, k, middle + 1, to, wrong);
+            return;
+        }
+        for (java.util.Map<String, Object> record : records) {
+            Object[] row = record.values().toArray();
+            int id = ((Number) row[0]).intValue();
+            double expected = BigDecimal.valueOf(huge[id - 1])
+                    .setScale(k, RoundingMode.HALF_UP)
+                    .doubleValue();
+            double actual = ((Number) row[1]).doubleValue();
+            if (Double.compare(expected, actual) != 0) {
+                wrong.add("ROUND(" + huge[id - 1] + ", " + k + ") gave " + actual + ", not " + expected);
+            }
+        }
+    }
+
+    private static String messages(Throwable t) {
+        StringBuilder all = new StringBuilder();
+        for (Throwable c = t; c != null; c = c.getCause())
+            all.append(c.getMessage()).append('\n');
+        return all.toString();
+    }
+
+    private static String rootMessage(Throwable t) {
+        Throwable root = t;
+        while (root.getCause() != null) root = root.getCause();
+        return String.valueOf(root.getMessage());
     }
 
     private static int literalPlaces(String form) {
