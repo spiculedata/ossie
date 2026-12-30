@@ -431,7 +431,10 @@ An application that opens its own `jdbc:calcite:` connection with a
 Calcite model naming `bi.saiku.ossie.sql.internal.OssieSchemaFactory`
 (operands `ossieYaml` or `ossieDocumentInline`, `modelName`, `jdbcUrl`,
 `jdbcUser`, `jdbcPassword`) gets the same schema, pushdown dialects and
-planner rules as `openConnection()`. Calcite fixes a connection's type
+planner rules as `openConnection()`. It has no operand for warehouse
+driver properties (`OssieEngine.Builder#jdbcProperties` on the engine):
+put driver settings, such as a default schema or SSL options, in
+`jdbcUrl`. Calcite fixes a connection's type
 system before it reads the model, so the factory cannot set it: for a
 document of any version (`0.3.0.dev0`, and since 0.2.0 legacy `0.1.x` and
 `0.2.0.dev0` documents too), open the connection with the properties
