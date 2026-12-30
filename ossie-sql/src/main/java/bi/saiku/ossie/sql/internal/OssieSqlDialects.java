@@ -10,6 +10,7 @@ import java.sql.DatabaseMetaData;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.calcite.config.NullCollation;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlBasicTypeNameSpec;
@@ -28,6 +29,7 @@ import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * Pushdown dialects that tell Calcite each warehouse's real native NULL ordering, so that Calcite
@@ -99,6 +101,12 @@ public final class OssieSqlDialects {
                 }
 
                 @Override
+                public @Nullable SqlNode getCastSpec(RelDataType type) {
+                    SqlNode unsigned = DuckDbUnsignedColumns.castSpec(type);
+                    return unsigned != null ? unsigned : super.getCastSpec(type);
+                }
+
+                @Override
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                     if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.DUCKDB)) return;
                     super.unparseCall(writer, call, leftPrec, rightPrec);
@@ -113,6 +121,12 @@ public final class OssieSqlDialects {
         @Override
         public RexNode prepareUnparse(RexNode rex) {
             return ArithmeticUnparse.prepare(super.prepareUnparse(rex), Style.DUCKDB);
+        }
+
+        @Override
+        public @Nullable SqlNode getCastSpec(RelDataType type) {
+            SqlNode unsigned = DuckDbUnsignedColumns.castSpec(type);
+            return unsigned != null ? unsigned : super.getCastSpec(type);
         }
 
         @Override

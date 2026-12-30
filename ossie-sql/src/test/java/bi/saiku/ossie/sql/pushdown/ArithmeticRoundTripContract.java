@@ -718,31 +718,39 @@ public abstract class ArithmeticRoundTripContract {
         }
     }
 
-    /**
-     * Whether Calcite sees the warehouse's unsigned columns as integers. DuckDB's JDBC driver reports
-     * UBIGINT and UINTEGER columns as type OTHER, which Calcite reads as ANY: Calcite has no integer
-     * division for them, and DuckDB divides them exactly.
-     */
-    protected boolean typesUnsignedColumns() {
-        return true;
-    }
-
-    @Test
-    void unsignedIntegerDivisionTruncatesTowardZero() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void unsignedIntegerDivisionTruncatesTowardZero(String version) throws Exception {
         String[] types = unsignedTypes();
         Assumptions.assumeTrue(types != null, "no unsigned types");
-        Assumptions.assumeTrue(typesUnsignedColumns(), "unsigned columns reach Calcite as ANY");
+        boolean current = version.equals("0.3.0.dev0");
         try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
                 Statement st = c.createStatement()) {
             st.execute("DROP TABLE IF EXISTS arith_unsigned");
-            st.execute("CREATE TABLE arith_unsigned (id INT, u " + types[0] + ", i INT, w " + types[0] + ")");
-            st.execute("INSERT INTO arith_unsigned VALUES (1, 7, -2, 18446744073709551615)");
-            st.execute("INSERT INTO arith_unsigned VALUES (2, 10, 3, 18446744073709551615)");
-            st.execute("INSERT INTO arith_unsigned VALUES (3, 1, 4, 18446744073709551615)");
+            st.execute("CREATE TABLE arith_unsigned (id INT, u " + types[0] + ", ui " + types[1] + ", i INT, w "
+                    + types[0] + ")");
+            st.execute("INSERT INTO arith_unsigned VALUES (1, 7, 7, -2, 18446744073709551615)");
+            st.execute("INSERT INTO arith_unsigned VALUES (2, 10, 10, 3, 18446744073709551615)");
+            st.execute("INSERT INTO arith_unsigned VALUES (3, 1, 1, 4, 18446744073709551615)");
         }
-        // an unsigned operand is still an integer: Calcite truncates the quotient toward zero
-        String doc =
+        // an unsigned column is still an integer: Calcite truncates the quotient toward zero (raw SQL
+        // and legacy metrics); a 0.3 metric divides exactly, as OSSIE_SQL_2026 does
+        String doc = current
+                ? """
+                version: 0.3.0.dev0
+                name: Arith
+                datasets:
+                - name: arith_unsigned
+                  source: arith_unsigned
+                  primary_key: [id]
+                  fields:
+                  - {name: id, expression: {sql: "id"}}
+                  - {name: u, expression: {sql: "u"}}
+                  - {name: i, expression: {sql: "i"}}
+                  metrics:
+                  - {name: sum_u_div_i, expression: {sql: "SUM(u / i)"}}
                 """
+                : """
                 version: 0.2.0.dev0
                 semantic_model:
                 - name: Arith
@@ -757,31 +765,79 @@ public abstract class ArithmeticRoundTripContract {
                   - name: sum_u_div_i
                     expression: {dialects: [{dialect: ANSI_SQL, expression: "SUM(arith_unsigned.u / arith_unsigned.i)"}]}
                 """;
+        // (ui / i is not here: on MySQL Calcite types it INTEGER UNSIGNED and Avatica cannot read -3)
+        String quotients = "SELECT \"u\" / \"i\", \"u\" / 3 FROM \"arith_unsigned\" ORDER BY \"id\"";
+        Double[][] expectedQuotients = {{-3.0, 2.0}, {3.0, 3.0}, {0.0, 0.0}};
+        String aggregates = "SELECT SUM(\"u\" / \"i\"), SUM(\"u\"), AVG(\"u\"), MAX(\"ui\") FROM \"arith_unsigned\"";
+        double[] expectedAggregates = {0, 18, 6, 10};
+        String equal = "SELECT \"id\" FROM \"arith_unsigned\" WHERE \"u\" / \"i\" = 3";
+        String compare = "SELECT \"id\" FROM \"arith_unsigned\" WHERE \"u\" > 5 AND \"ui\" < 10 ORDER BY \"id\"";
+        String big = "SELECT \"w\", \"w\" / 5 FROM \"arith_unsigned\" WHERE \"id\" = 1";
         try (OssieEngine engine = engine(doc)) {
-            List<List<Object>> quotients =
-                    rows(engine.executeSql("SELECT \"u\" / \"i\", \"u\" / 3 FROM \"arith_unsigned\" ORDER BY \"id\""));
-            assertRows(new Double[][] {{-3.0, 2.0}, {3.0, 3.0}, {0.0, 0.0}}, quotients, "u / i, u / 3");
-            assertNumbers(
-                    new double[] {0},
-                    rows(engine.executeSql("SELECT SUM(\"u\" / \"i\") FROM \"arith_unsigned\"")),
-                    "SUM(u / i)");
-            assertEquals(
-                    List.of(List.of(2L)),
-                    rows(engine.executeSql("SELECT \"id\" FROM \"arith_unsigned\" WHERE \"u\" / \"i\" = 3")),
-                    "WHERE u / i = 3");
-            Object big = rows(engine.executeSql("SELECT \"w\" / 5 FROM \"arith_unsigned\" WHERE \"id\" = 1"))
-                    .get(0)
-                    .get(0);
-            assertEquals(
-                    0,
-                    new BigDecimal("3689348814741910323").compareTo(new BigDecimal(big.toString())),
-                    "w / 5: " + big);
+            assertUnsignedResults(
+                    rows(engine.executeSql(quotients)),
+                    rows(engine.executeSql(aggregates)),
+                    rows(engine.executeSql(equal)),
+                    rows(engine.executeSql(compare)),
+                    rows(engine.executeSql(big)),
+                    expectedQuotients,
+                    expectedAggregates,
+                    "executeSql");
+            try (Connection c = engine.openConnection()) {
+                assertUnsignedResults(
+                        rows(c, quotients),
+                        rows(c, aggregates),
+                        rows(c, equal),
+                        rows(c, compare),
+                        rows(c, big),
+                        expectedQuotients,
+                        expectedAggregates,
+                        "openConnection");
+            }
             OssieResult metric = engine.execute(OssieQuery.builder()
                     .factDataset("arith_unsigned")
-                    .values("sum_u_div_i")
+                    .values((current ? "arith_unsigned." : "") + "sum_u_div_i")
                     .build());
-            assertNumbers(new double[] {0}, rows(metric), "metric SUM(u / i)");
+            double exact = -3.5 + 10.0 / 3 + 0.25;
+            assertNumbers(new double[] {current ? exact : 0}, rows(metric), "metric SUM(u / i)");
         }
+        try (Connection c = DriverManager.getConnection(factoryUrl(doc))) {
+            assertUnsignedResults(
+                    rows(c, quotients),
+                    rows(c, aggregates),
+                    rows(c, equal),
+                    rows(c, compare),
+                    rows(c, big),
+                    expectedQuotients,
+                    expectedAggregates,
+                    "OssieSchemaFactory");
+        }
+    }
+
+    private static void assertUnsignedResults(
+            List<List<Object>> quotients,
+            List<List<Object>> aggregates,
+            List<List<Object>> equal,
+            List<List<Object>> compare,
+            List<List<Object>> big,
+            Double[][] expectedQuotients,
+            double[] expectedAggregates,
+            String what) {
+        assertRows(expectedQuotients, quotients, what + ": u / i, u / 3");
+        assertNumbers(expectedAggregates, aggregates, what + ": SUM(u / i), SUM(u), AVG(u), MAX(ui)");
+        assertEquals(List.of(List.of(2L)), equal, what + ": WHERE u / i = 3");
+        assertEquals(List.of(List.of(1L)), compare, what + ": WHERE u > 5 AND ui < 10");
+        assertEquals(1, big.size(), what + ": " + big);
+        assertEquals(
+                0,
+                new BigDecimal("18446744073709551615")
+                        .compareTo(new BigDecimal(big.get(0).get(0).toString())),
+                what + ": w = " + big);
+        assertEquals(
+                0,
+                new BigDecimal("3689348814741910323")
+                        .compareTo(new BigDecimal(big.get(0).get(1).toString())),
+                what + ": w / 5 = " + big);
     }
 
     /** {@code i / j / j / ...} or {@code i / (j / (j / ...))} with {@code n} divisions. */

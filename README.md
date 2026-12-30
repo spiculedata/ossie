@@ -638,10 +638,11 @@ of every version, the shelf, raw SQL and `OssieSchemaFactory` connections:
   `WHERE i / z > 4 OR z = 0` return rows where Postgres, which does not
   reorder `OR`, raises the error.
 - Dividing an integer by an integer truncates toward zero (`-7 / 2` is
-  `-3`), unsigned integers included on MySQL / MariaDB. On DuckDB, unsigned
-  columns (`UBIGINT`, `UINTEGER`) reach Calcite untyped, so they are divided
-  exactly. `OSSIE_SQL_2026` expressions in 0.3 documents use true division
-  instead (below).
+  `-3`), unsigned integers included. DuckDB's unsigned columns, which its
+  JDBC driver reports untyped, are typed from their type names (`UTINYINT`,
+  `USMALLINT` and `UINTEGER` as the signed type that holds every value,
+  `UBIGINT` as Calcite's `UBIGINT`). `OSSIE_SQL_2026` expressions in 0.3
+  documents use true division instead (below).
 - `MOD` keeps the sign of the dividend and the fraction of a DECIMAL or
   DOUBLE dividend (`MOD(-7.50, 2)` is `-1.50`, also on H2).
 - `^` is bitwise XOR, as in Calcite, not POWER (`2 ^ 3` is `1`); use

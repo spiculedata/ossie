@@ -27,9 +27,4 @@ class DuckDbArithmeticRoundTripTest extends ArithmeticRoundTripContract {
     protected boolean skipsDivisionInOr() {
         return true;
     }
-
-    @Override
-    protected boolean typesUnsignedColumns() {
-        return false;
-    }
 }
