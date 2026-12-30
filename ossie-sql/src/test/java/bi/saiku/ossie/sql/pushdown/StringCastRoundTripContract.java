@@ -96,6 +96,7 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
     protected final List<Case> commonCases() {
         List<Case> all = new ArrayList<>(baseCases());
         all.addAll(precisionCases());
+        all.addAll(millisecondCases());
         all.addAll(whitespaceCases());
         return List.copyOf(all);
     }
@@ -143,7 +144,19 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
                 new Column("ptshalf", "VARCHAR(60)", "'2023-02-03 10:11:12.7885'"),
                 new Column("ptsold", "VARCHAR(60)", "'1960-02-03 10:11:12.7885'"),
                 new Column("ptscarry", "VARCHAR(60)", "'2023-12-31 23:59:59.9999'"),
-                new Column("ptsfive", "VARCHAR(60)", "'2023-02-03 10:11:12.5'"));
+                new Column("ptsfive", "VARCHAR(60)", "'2023-02-03 10:11:12.5'"),
+                new Column("pday", "VARCHAR(60)", "'2023-02-03'"),
+                new Column("pms1234", "VARCHAR(60)", "'2024-01-01 10:00:00.1234'"),
+                new Column("pms1235", "VARCHAR(60)", "'2024-01-01 10:00:00.1235'"),
+                new Column("pms1239", "VARCHAR(60)", "'2024-01-01 10:00:00.1239'"),
+                new Column("pms9995", "VARCHAR(60)", "'2024-01-01 10:00:00.9995'"),
+                new Column("ppre1235", "VARCHAR(60)", "'1969-12-31 23:59:59.1235'"),
+                new Column("ppre9995", "VARCHAR(60)", "'1969-12-31 23:59:59.9995'"),
+                new Column("p1900", "VARCHAR(60)", "'1900-01-01 00:00:00.0005'"),
+                new Column("ptm1234", "VARCHAR(60)", "'10:00:00.1234'"),
+                new Column("ptm1235", "VARCHAR(60)", "'10:00:00.1235'"),
+                new Column("ptm0005", "VARCHAR(60)", "'00:00:00.0005'"),
+                new Column("ptm9995", "VARCHAR(60)", "'10:00:00.9995'"));
     }
 
     private List<Case> precisionCases() {
@@ -175,6 +188,60 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
                 new Case("CAST(ptscarry AS TIMESTAMP)", Timestamp.valueOf("2024-01-01 00:00:00")),
                 new Case("EXTRACT(SECOND FROM CAST(ptsfive AS TIMESTAMP))", 12L),
                 new Case("CAST(ptsfive AS TIMESTAMP) > TIMESTAMP '2023-02-03 10:11:12'", true));
+    }
+
+    /**
+     * Calcite's milliseconds for text with more fractional digits (Avatica keeps the first three and
+     * adds one when the fourth is 5 or more, carrying into the next second; Calcite 1.41 and 1.42
+     * agree), at every precision: a column's text cast to TIMESTAMP(0), TIMESTAMP(2), TIME(0) or
+     * TIME(2) keeps them (COUNT(DISTINCT CAST(s AS TIMESTAMP(2))) counts .123 and .124 apart), a
+     * literal's is cut to whole seconds when Calcite folds it. And Calcite's text for a TIME or
+     * TIMESTAMP: whole seconds, the milliseconds dropped.
+     */
+    private static List<Case> millisecondCases() {
+        List<Case> cases = new ArrayList<>();
+        String[][] timestamps = {
+            {"pms1234", "2024-01-01 10:00:00.123"},
+            {"pms1235", "2024-01-01 10:00:00.124"},
+            {"pms1239", "2024-01-01 10:00:00.124"},
+            {"pms9995", "2024-01-01 10:00:01"},
+            {"ppre1235", "1969-12-31 23:59:59.124"},
+            {"ppre9995", "1970-01-01 00:00:00"},
+            {"p1900", "1900-01-01 00:00:00.001"}
+        };
+        for (String[] t : timestamps) {
+            for (String type : new String[] {"TIMESTAMP", "TIMESTAMP(0)", "TIMESTAMP(2)", "TIMESTAMP(3)"}) {
+                cases.add(new Case("CAST(" + t[0] + " AS " + type + ")", Timestamp.valueOf(t[1])));
+            }
+        }
+        String[][] times = {
+            {"ptm1234", "10:00:00.123"},
+            {"ptm1235", "10:00:00.124"},
+            {"ptm0005", "00:00:00.001"},
+            {"ptm9995", "10:00:01"}
+        };
+        for (String[] t : times) {
+            for (String type : new String[] {"TIME", "TIME(0)", "TIME(2)", "TIME(3)"}) {
+                cases.add(new Case("CAST(" + t[0] + " AS " + type + ") = TIME '" + t[1] + "'", true));
+            }
+        }
+        cases.add(new Case(
+                "CAST('2024-01-01 10:00:00.1239' AS TIMESTAMP(3))", Timestamp.valueOf("2024-01-01 10:00:00.124")));
+        cases.add(new Case("CAST('2024-01-01 10:00:00.1239' AS TIMESTAMP)", Timestamp.valueOf("2024-01-01 10:00:00")));
+        cases.add(
+                new Case("CAST('1969-12-31 23:59:59.9995' AS TIMESTAMP(3))", Timestamp.valueOf("1970-01-01 00:00:00")));
+        // Calcite reads only a date as a DATE: the text of a timestamp fails, column or literal
+        cases.add(new Case("CAST(pms1234 AS DATE)", ERROR));
+        cases.add(new Case("CAST('2024-01-01 10:00:00.123' AS DATE)", ERROR));
+        cases.add(new Case("CAST(CAST(pts AS TIMESTAMP) AS VARCHAR(30))", "2023-02-03 10:11:12"));
+        cases.add(new Case("CAST(CAST(pts AS TIMESTAMP(3)) AS VARCHAR(30))", "2023-02-03 10:11:12"));
+        cases.add(new Case("CAST(CAST(pday AS TIMESTAMP) AS VARCHAR(30))", "2023-02-03 00:00:00"));
+        cases.add(new Case("CAST(CAST(ppre1235 AS TIMESTAMP) AS VARCHAR(30))", "1969-12-31 23:59:59"));
+        cases.add(new Case("CAST(CAST(pms9995 AS TIMESTAMP(3)) AS VARCHAR(30))", "2024-01-01 10:00:01"));
+        cases.add(new Case("CAST(CAST(ptime AS TIME) AS VARCHAR(30))", "10:11:12"));
+        cases.add(new Case("CAST(CAST(ptime AS TIME(3)) AS VARCHAR(30))", "10:11:12"));
+        cases.add(new Case("CAST(CAST(ptm9995 AS TIME(3)) AS VARCHAR(30))", "10:00:01"));
+        return cases;
     }
 
     /** ASCII whitespace Calcite trims, and Unicode spaces and a control character it does not. */

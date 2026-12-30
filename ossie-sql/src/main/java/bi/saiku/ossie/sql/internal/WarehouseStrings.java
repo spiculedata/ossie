@@ -28,6 +28,8 @@ import org.apache.calcite.sql.SqlWriter;
  *       which each warehouse can answer with a value ({@link StringCastGuard}).
  *   <li>{@code SUBSTRING} whose start + length is beyond the INTEGER range on H2 ({@link
  *       SubstringUnparse}).
+ *   <li>A {@code TIME} or {@code TIMESTAMP} cast to text, which the warehouses print with its
+ *       fraction of a second where Calcite drops it ({@link DatetimeText}).
  * </ul>
  */
 final class WarehouseStrings {
@@ -53,7 +55,7 @@ final class WarehouseStrings {
     static RexNode prepare(RexNode rex, TargetEngine engine) {
         if (engine == TargetEngine.OTHER) return rex;
         RexNode guarded = StringCastGuard.prepare(CharPadding.prepare(CharComparison.prepare(rex)), engine);
-        RexNode prepared = NumericTruncation.prepare(guarded, engine);
+        RexNode prepared = NumericTruncation.prepare(DatetimeText.prepare(guarded, engine), engine);
         return engine == TargetEngine.MYSQL ? PadSpaceComparison.prepare(prepared) : prepared;
     }
 
