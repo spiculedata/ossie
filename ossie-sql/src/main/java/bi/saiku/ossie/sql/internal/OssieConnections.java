@@ -58,6 +58,7 @@ public final class OssieConnections implements AutoCloseable {
         ReadOnlyTables.install();
         UntypedGuard.install();
         InListConversion.install();
+        LiteralTimeTruncation.install();
     }
 
     /**

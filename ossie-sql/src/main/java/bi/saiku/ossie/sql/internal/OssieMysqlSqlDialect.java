@@ -13,6 +13,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
@@ -65,7 +66,8 @@ import org.slf4j.LoggerFactory;
  * zero guarded so that the query fails instead of returning NULL.
  *
  * <p>String operations whose MySQL result differs from Calcite's, such as {@code SUBSTRING} with a
- * start of zero or less, are written by {@link WarehouseStrings}.
+ * start of zero or less or a cast of a string to a number or a date, are written by {@link
+ * WarehouseStrings}; a character column compared with a number or a date keeps its cast.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -121,13 +123,20 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
     /**
      * {@code FLOOR(d TO WEEK)} starts weeks on Sunday, as Calcite's does ({@link WeekStart}); {@code
      * ^}, integer division and division by zero as {@link ArithmeticUnparse} writes them; narrowing
-     * integer casts range-checked ({@link MysqlIntegerCasts}).
+     * integer casts range-checked ({@link MysqlIntegerCasts}); string semantics as {@link
+     * WarehouseStrings} writes them.
      */
     @Override
     public RexNode prepareUnparse(RexNode rex) {
         return ArithmeticUnparse.prepare(
-                MysqlIntegerCasts.prepare(WeekStart.prepare(TargetEngine.MYSQL, super.prepareUnparse(rex))),
+                MysqlIntegerCasts.prepare(WarehouseStrings.prepare(
+                        WeekStart.prepare(TargetEngine.MYSQL, super.prepareUnparse(rex)), TargetEngine.MYSQL)),
                 ArithmeticUnparse.Style.MYSQL);
+    }
+
+    @Override
+    public boolean supportsImplicitTypeCoercion(RexCall call) {
+        return WarehouseStrings.allowsImplicitCoercion(call);
     }
 
     @Override

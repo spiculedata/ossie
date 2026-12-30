@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.sql.SqlBasicTypeNameSpec;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDataTypeSpec;
@@ -19,6 +20,7 @@ import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.OperandTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * An expression that makes the warehouse fail the statement, with a message, when it is evaluated:
@@ -35,30 +37,20 @@ import org.apache.calcite.sql.type.SqlTypeName;
  *       CHAR_LENGTH(CONCAT(message, value)))} overflows BIGINT, and MySQL's error quotes the
  *       expression, message included.
  *   <li>DuckDB: {@code error(message || CAST(value AS VARCHAR))}.
- *   <li>H2 has no such function either: {@code CAST(message || CAST(value AS VARCHAR) AS INTEGER)}
- *       fails with a conversion error that quotes the message.
+ *   <li>H2 and Postgres have no such function either: {@code CAST(message || CAST(value AS VARCHAR)
+ *       AS INTEGER)} fails with a conversion error that quotes the message.
  * </ul>
  */
 final class WarehouseError {
 
     private static final SqlParserPos POS = SqlParserPos.ZERO;
 
-    private static final SqlFunction MYSQL = new ErrorFunction() {
-        @Override
-        public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-            SqlWriter.Frame difference = writer.startList("(", ")");
-            writer.literal("-9223372036854775807");
-            writer.sep("-");
-            SqlWriter.Frame length = writer.startFunCall("CHAR_LENGTH");
-            SqlWriter.Frame concat = writer.startFunCall("CONCAT");
-            call.operand(0).unparse(writer, 0, 0);
-            writer.sep(",", true);
-            call.operand(1).unparse(writer, 0, 0);
-            writer.endFunCall(concat);
-            writer.endFunCall(length);
-            writer.endList(difference);
-        }
-    };
+    private static final SqlFunction MYSQL = new MySqlError(null);
+
+    /** MySQL's largest DECIMAL precision and scale. */
+    private static final int MYSQL_MAX_PRECISION = 65;
+
+    private static final int MYSQL_MAX_SCALE = 30;
 
     private static final SqlFunction DUCKDB = new ErrorFunction() {
         @Override
@@ -81,11 +73,49 @@ final class WarehouseError {
     /**
      * The expression that fails on {@code engine} with {@code message} followed by {@code value}.
      *
-     * @throws IllegalArgumentException for an engine without one (Postgres reports these errors
-     *     itself; other warehouses are not rewritten)
+     * @throws IllegalArgumentException for an engine without one (other warehouses are not
+     *     rewritten)
      */
     static SqlCall call(TargetEngine engine, String message, SqlNode value) {
         return function(engine).createCall(POS, SqlLiteral.createCharString(message, POS), value);
+    }
+
+    /**
+     * The error function for {@code engine} in an expression of type {@code type}, for a RexCall. On
+     * MySQL the error is cast to {@code type} where MySQL would otherwise give a CASE of the value
+     * and the error another type: a CASE of a DATE and a BIGINT is a VARCHAR on MySQL and MariaDB.
+     */
+    static SqlFunction function(TargetEngine engine, RelDataType type) {
+        if (engine != TargetEngine.MYSQL) return function(engine);
+        String castType = mysqlType(type);
+        return castType == null ? MYSQL : new MySqlError(castType);
+    }
+
+    /**
+     * The MySQL type to cast an error to so that a CASE of a value of Calcite type {@code type} and
+     * the error keeps that type, or null where the error's BIGINT does not change it (integers,
+     * strings).
+     */
+    static @Nullable String mysqlType(RelDataType type) {
+        return switch (type.getSqlTypeName()) {
+            case DATE -> "DATE";
+            case TIME -> "TIME" + fraction(type);
+            case TIMESTAMP -> "DATETIME" + fraction(type);
+            case FLOAT, REAL, DOUBLE -> "DOUBLE";
+            case DECIMAL -> {
+                int precision = Math.min(type.getPrecision(), MYSQL_MAX_PRECISION);
+                int scale = Math.min(Math.min(type.getScale(), MYSQL_MAX_SCALE), precision);
+                yield "DECIMAL(" + precision + ", " + scale + ")";
+            }
+            default -> null;
+        };
+    }
+
+    private static String fraction(RelDataType type) {
+        int precision = type.getPrecision();
+        return precision > 0 && precision != RelDataType.PRECISION_NOT_SPECIFIED
+                ? "(" + Math.min(precision, 6) + ")"
+                : "";
     }
 
     /** The error function for {@code engine}, for use in a RexCall or a SqlCall. */
@@ -93,7 +123,7 @@ final class WarehouseError {
         return switch (engine) {
             case MYSQL -> MYSQL;
             case DUCKDB -> DUCKDB;
-            case H2 -> H2;
+            case H2, POSTGRES -> H2;
             default -> throw new IllegalArgumentException("No error expression for " + engine);
         };
     }
@@ -106,6 +136,36 @@ final class WarehouseError {
     private static SqlNode cast(SqlNode value, SqlTypeName type) {
         SqlDataTypeSpec spec = new SqlDataTypeSpec(new SqlBasicTypeNameSpec(type, POS), POS);
         return SqlStdOperatorTable.CAST.createCall(POS, value, spec);
+    }
+
+    /** MySQL's error, cast to {@code castType} when that is not null. */
+    private static final class MySqlError extends ErrorFunction {
+        private final @Nullable String castType;
+
+        MySqlError(@Nullable String castType) {
+            this.castType = castType;
+        }
+
+        @Override
+        public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+            SqlWriter.Frame cast = castType == null ? null : writer.startFunCall("CAST");
+            SqlWriter.Frame difference = writer.startList("(", ")");
+            writer.literal("-9223372036854775807");
+            writer.sep("-");
+            SqlWriter.Frame length = writer.startFunCall("CHAR_LENGTH");
+            SqlWriter.Frame concat = writer.startFunCall("CONCAT");
+            call.operand(0).unparse(writer, 0, 0);
+            writer.sep(",", true);
+            call.operand(1).unparse(writer, 0, 0);
+            writer.endFunCall(concat);
+            writer.endFunCall(length);
+            writer.endList(difference);
+            if (cast != null) {
+                writer.sep("AS");
+                writer.keyword(castType);
+                writer.endFunCall(cast);
+            }
+        }
     }
 
     /** A function that has no result of its own: it is never evaluated by Calcite, only unparsed. */

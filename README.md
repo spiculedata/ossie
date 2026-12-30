@@ -675,12 +675,70 @@ is range-checked on MySQL / MariaDB. MySQL's `CAST(x AS SIGNED)`
 reinterprets the bits of an unsigned value (2^64 - 1 came back as -1),
 and Calcite wrote casts to `SMALLINT` / `TINYINT`, which MySQL does not
 parse. A value that does not fit now raises an error that says so. This
-applies to integer and scale-0 `DECIMAL` operands. MySQL still clamps a
-narrowing cast to a `DECIMAL` type, such as `CAST(u AS DECIMAL(19, 0))`,
-and the general DECIMAL cast check is to fix that.
+applies to integer and scale-0 `DECIMAL` operands.
 
 DuckDB's unsigned and `HUGEINT` columns reach Calcite untyped, and their
 values pass through as the driver returns them.
+
+`CHAR(n)` values follow Postgres's model on every warehouse, for documents
+of every version:
+
+- A `CHAR(n)` value keeps its pad inside expressions: concatenation,
+  `CHAR_LENGTH`, `POSITION`, `SUBSTRING` and the value returned
+  (`c || '|'` is `'ab   |'` for a `CHAR(5)` column holding `'ab'`, on
+  warehouses that store the pad: H2 and Postgres).
+- A cast or conversion of a `CHAR(n)` value to `VARCHAR`, written in the
+  query or added by Calcite (as when a `CHAR` value is compared with a
+  `VARCHAR` one, or combined with one in `COALESCE`, `CASE` or `UNION`),
+  drops the pad, as Postgres converts `bpchar` to `text`:
+  `CAST(c AS VARCHAR(5)) || '|'` is `'ab|'`. A cast to a shorter
+  `VARCHAR(m)` keeps the pad up to `m` characters.
+- In comparisons the `CHAR` side's pad never counts, so a `CHAR(5)` key
+  joins a `VARCHAR(5)` key holding the same text, and `UPPER(c) = 'AB'`
+  is true. Trailing spaces in a `VARCHAR` value do count: `c = v` is false
+  when `v` holds `'ab '`, as on Postgres, MySQL and DuckDB.
+- Trailing characters in a `VARCHAR` value also count on MySQL and
+  MariaDB where the column's collation pads with spaces (every MariaDB
+  default, MySQL's `utf8mb4_bin`): `=`, `<>` and `IS DISTINCT FROM`
+  compare `CHAR_LENGTH` too, so `v = 'abc'` no longer matches `'abc  '`;
+  `<`, `<=`, `>` and `>=` (and `IN`, `BETWEEN`) decide by length when one
+  string's bytes begin the other's, as in Calcite, so `'abc'` sorts below
+  `'abc  '` and below `'abc'` followed by a tab, whatever the column's
+  character set. Against a literal of printable ASCII characters MySQL
+  still reads an index range; against other literals and columns it reads
+  the whole index, and every ordering comparison costs some time per row.
+- **Grouping, `DISTINCT`, `UNION`, joins and every other comparison of
+  strings follow the warehouse's collation**, with its case, accent and
+  pad rules, where Calcite compares the characters themselves. On MySQL
+  8.4's default collation (`utf8mb4_0900_ai_ci`) `'abc' = 'ABC'` and
+  `'e' = 'é'` are true, `'ß' < 'ss'` is false, and `GROUP BY` puts each
+  pair in one group; on MariaDB's defaults (PAD SPACE) `GROUP BY` and
+  `DISTINCT` also put `'abc'` and `'abc  '` in one group. Use a binary
+  collation (`utf8mb4_bin`, `utf8mb4_0900_bin`) on the columns where that
+  matters.
+
+MySQL strips the pad when it reads a `CHAR` column and DuckDB has no `CHAR`
+type, so there `c || '|'` is `'ab|'`. Value changes for existing 0.1 / 0.2
+documents and raw SQL (`c` a `CHAR(5)` column holding `'ab'`, `v` and `s`
+`VARCHAR` columns):
+
+- Postgres: `CHAR_LENGTH(c)` is 5 (was 2), so a filter such as
+  `CHAR_LENGTH(c) = 2` keeps no rows (it kept the row); `c || s` keeps the
+  pad (`'ab   abc'`, was `'ababc'`); `UPPER(c) = 'AB'`,
+  `LOWER(c) IN ('ab', 'cd')` and `c || '' = 'ab'` are true (were false).
+- H2: a `CHAR` key joined to a `VARCHAR` key now matches (it matched no
+  rows); trailing spaces in a `VARCHAR` value now count when it is compared
+  with a `CHAR` value, so `c = v` is false when `v` holds `'ab '` (it was
+  true) and `c < v` is then true (it was false); `CAST(c AS VARCHAR(5)) =
+  'ab   '` is false (was true); `UPPER(c) = UPPER(v)` is true for equal
+  text (it was false); values converted to `VARCHAR` lose the pad, so
+  `COALESCE(c, v) || '|'` and `CASE WHEN ... THEN c ELSE v END || '|'` are `'ab|'` (were `'ab   |'`), a
+  `UNION` of `c` and `v` no longer keeps `'ab   '` and `'ab'` as two
+  values, and `GROUP BY CASE WHEN ... THEN c ELSE v END` puts them in one
+  group; `c LIKE 'ab'` is false (was true).
+- MySQL, Postgres and DuckDB: `CAST(s AS CHAR(5)) || '|'` is padded
+  (`'abc  |'`), `CHAR_LENGTH(CAST(s AS CHAR(5)))` is 5, and on DuckDB
+  `CAST(s AS CHAR(2))` truncates to `'ab'`.
 
 IN lists stay predicates, pushed to the warehouse as `IN (...)`, in shelf
 filters, in raw SQL run on a connection that holds an Ossie schema (engine or

@@ -81,6 +81,7 @@ public class OssieSchemaFactory implements SchemaFactory {
         ReadOnlyTables.install();
         UntypedGuard.install();
         InListConversion.install();
+        LiteralTimeTruncation.install();
     }
 
     public static final String OP_OSSIE_YAML = "ossieYaml";

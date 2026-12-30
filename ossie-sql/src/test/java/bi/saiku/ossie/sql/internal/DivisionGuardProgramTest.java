@@ -38,7 +38,8 @@ class DivisionGuardProgramTest {
 
         // Act
         Hook.PROGRAM.run(holder);
-        holder.get().run(null, aggregateWithDividingFilter(), null, List.of(), List.of());
+        RelNode query = aggregateWithDividingFilter();
+        holder.get().run(query.getCluster().getPlanner(), query, null, List.of(), List.of());
 
         // Assert
         assertEquals(1, seen.size(), "the earlier program still runs, once");

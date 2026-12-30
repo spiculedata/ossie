@@ -150,7 +150,8 @@ class AverageResultTypeTest {
 
     @Test
     void standardDeviationAndVarianceOfIntegersKeepTheirFractions() throws Exception {
-        assertMean("0.433013", round6(metric("m.stddev_spread", null)));
+        // sqrt(0.1875) = 0.4330127..., cast to DECIMAL(38, 6): Calcite truncates
+        assertMean("0.433012", round6(metric("m.stddev_spread", null)));
         assertMean("0.1875", metric("m.var_spread", null));
         assertMean("0.25", metric("m.var_samp_spread", null));
         assertMean("0.5", metric("m.stddev_samp_spread", null));

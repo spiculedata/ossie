@@ -45,7 +45,7 @@ final class InListConversion {
     }
 
     /** Whether the statement Calcite is preparing on this thread is on a connection with an Ossie schema. */
-    private static boolean preparingOnOssieConnection() {
+    static boolean preparingOnOssieConnection() {
         CalcitePrepare.Context context = CalcitePrepare.Dummy.peek();
         if (context == null) return false;
         return holdsOssieSchema(context.getRootSchema());

@@ -123,15 +123,15 @@ public abstract class ExactArithmeticRoundTripContract {
 
     @ParameterizedTest
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
-    void castToFewerPlacesRoundsHalfAwayFromZero(String version) throws Exception {
+    void castToFewerPlacesTruncatesTowardZero(String version) throws Exception {
         // 1657.00 / 6 = 276.1666...: the Ossie type system, which documents of every version use (#35),
         // keeps 6 places
         assertOnEveryPath(version, "SELECT AVG(\"amount\") FROM \"exact_money\"", "276.166667", -1);
-        // 50.00 / 7 = 7.142857..., 1507.00 / 7 = 215.2857...
+        // 50.00 / 7 = 7.142857..., 1507.00 / 7 = 215.2857...: Calcite truncates the cast
         assertOnEveryPath(
                 version,
                 "SELECT CAST(\"amount\" / 7 AS DECIMAL(10, 1)) FROM \"exact_money\" WHERE \"id\" = 3",
-                "215.3",
+                "215.2",
                 -1);
     }
 

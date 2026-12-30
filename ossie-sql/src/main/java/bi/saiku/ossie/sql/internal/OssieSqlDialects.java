@@ -12,6 +12,7 @@ import java.util.List;
 import org.apache.calcite.config.NullCollation;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
+import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlBasicTypeNameSpec;
 import org.apache.calcite.sql.SqlCall;
@@ -85,9 +86,10 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * integer division and division by zero are written so the warehouse gives Calcite's value or an
  * error ({@link ArithmeticUnparse}), {@link #LEGACY_DUCKDB} included.
  *
- * <p>On H2, DuckDB and MySQL, for documents of every version, string operations whose native result
+ * <p>On every warehouse, for documents of every version, string operations whose native result
  * differs from Calcite's are written so that the warehouse returns Calcite's value or fails ({@link
- * WarehouseStrings}).
+ * WarehouseStrings}); on MySQL and H2 a character column compared with a number or a date keeps its
+ * cast ({@link StringCastGuard#allowsImplicitCoercion}).
  */
 public final class OssieSqlDialects {
 
@@ -117,20 +119,21 @@ public final class OssieSqlDialects {
                 public RexNode prepareUnparse(RexNode rex) {
                     RexNode prepared = DatetimeFloorUnparse.duckDbWeekPrepare(
                             WeekStart.prepare(TargetEngine.DUCKDB, super.prepareUnparse(rex)));
-                    return ArithmeticUnparse.prepare(prepared, Style.DUCKDB);
+                    return ArithmeticUnparse.prepare(
+                            WarehouseStrings.prepare(prepared, TargetEngine.DUCKDB), Style.DUCKDB);
                 }
 
                 @Override
                 public @Nullable SqlNode getCastSpec(RelDataType type) {
                     SqlNode unsigned = DuckDbUnsignedColumns.castSpec(type);
-                    return unsigned != null ? unsigned : super.getCastSpec(type);
+                    return unsigned != null ? unsigned : duckDbCastSpec(type, super.getCastSpec(type));
                 }
 
                 @Override
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                    if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB)) return;
                     if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.DUCKDB)) return;
                     if (DatePartUnparse.postgresOrDuckDb(writer, call)) return;
-                    if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB)) return;
                     if (SimilarToUnparse.unparse(writer, call, leftPrec, rightPrec, SimilarToUnparse.Flavor.RE2))
                         return;
                     super.unparseCall(writer, call, leftPrec, rightPrec);
@@ -150,20 +153,21 @@ public final class OssieSqlDialects {
                 public RexNode prepareUnparse(RexNode rex) {
                     RexNode prepared = DatetimeFloorUnparse.duckDbPrepare(
                             WeekStart.prepare(TargetEngine.DUCKDB, super.prepareUnparse(rex)));
-                    return ArithmeticUnparse.prepare(prepared, Style.DUCKDB);
+                    return ArithmeticUnparse.prepare(
+                            WarehouseStrings.prepare(prepared, TargetEngine.DUCKDB), Style.DUCKDB);
                 }
 
                 @Override
                 public @Nullable SqlNode getCastSpec(RelDataType type) {
                     SqlNode unsigned = DuckDbUnsignedColumns.castSpec(type);
-                    return unsigned != null ? unsigned : super.getCastSpec(type);
+                    return unsigned != null ? unsigned : duckDbCastSpec(type, super.getCastSpec(type));
                 }
 
                 @Override
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                    if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB)) return;
                     if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.DUCKDB)) return;
                     if (DatePartUnparse.postgresOrDuckDb(writer, call)) return;
-                    if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB)) return;
                     if (SimilarToUnparse.unparse(writer, call, leftPrec, rightPrec, SimilarToUnparse.Flavor.RE2))
                         return;
                     super.unparseCall(writer, call, leftPrec, rightPrec);
@@ -181,7 +185,14 @@ public final class OssieSqlDialects {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
                     return ArithmeticUnparse.prepare(
-                            WeekStart.prepare(TargetEngine.H2, super.prepareUnparse(rex)), Style.H2);
+                            WarehouseStrings.prepare(
+                                    WeekStart.prepare(TargetEngine.H2, super.prepareUnparse(rex)), TargetEngine.H2),
+                            Style.H2);
+                }
+
+                @Override
+                public boolean supportsImplicitTypeCoercion(RexCall call) {
+                    return WarehouseStrings.allowsImplicitCoercion(call);
                 }
 
                 @Override
@@ -289,7 +300,13 @@ public final class OssieSqlDialects {
         return new H2SqlDialect(SqlDialects.createContext(metaData).withDataTypeSystem(LEGACY_H2_TYPES)) {
             @Override
             public RexNode prepareUnparse(RexNode rex) {
-                return ArithmeticUnparse.prepare(super.prepareUnparse(rex), Style.H2);
+                return ArithmeticUnparse.prepare(
+                        WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.H2), Style.H2);
+            }
+
+            @Override
+            public boolean supportsImplicitTypeCoercion(RexCall call) {
+                return WarehouseStrings.allowsImplicitCoercion(call);
             }
 
             @Override
@@ -303,11 +320,22 @@ public final class OssieSqlDialects {
         };
     }
 
+    /**
+     * DuckDB's cast type for {@code type}: {@code TIME} without a precision, which DuckDB rejects
+     * ("Type TIME does not support any modifiers"); otherwise {@code spec}, the Postgres dialect's.
+     */
+    private static @Nullable SqlNode duckDbCastSpec(RelDataType type, @Nullable SqlNode spec) {
+        if (type.getSqlTypeName() != SqlTypeName.TIME) return spec;
+        SqlParserPos pos = SqlParserPos.ZERO;
+        return new SqlDataTypeSpec(new SqlBasicTypeNameSpec(SqlTypeName.TIME, pos), pos);
+    }
+
     static SqlDialect postgresNoLikeEscape(SqlDialect.Context context) {
         return new PostgresqlSqlDialect(context) {
             @Override
             public RexNode prepareUnparse(RexNode rex) {
-                return WeekStart.prepare(TargetEngine.POSTGRES, super.prepareUnparse(rex));
+                return WarehouseStrings.prepare(
+                        WeekStart.prepare(TargetEngine.POSTGRES, super.prepareUnparse(rex)), TargetEngine.POSTGRES);
             }
 
             @Override
