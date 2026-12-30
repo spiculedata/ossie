@@ -617,15 +617,23 @@ of every version:
   joins a `VARCHAR(5)` key holding the same text, and `UPPER(c) = 'AB'`
   is true. Trailing spaces in a `VARCHAR` value do count: `c = v` is false
   when `v` holds `'ab '`, as on Postgres, MySQL and DuckDB.
-- Trailing spaces in a `VARCHAR` value also count on MySQL and MariaDB
-  where the column's collation pads with spaces (every MariaDB default,
-  MySQL's `utf8mb4_bin`): comparisons of two strings (`=`, `<>`, `<`,
-  `IN`, `BETWEEN`, `IS DISTINCT FROM`) are written with their
-  `CHAR_LENGTH` as a tie-break, so `v = 'abc'` no longer matches
-  `'abc  '` there, and `v < 'abc '` holds for `'abc'`. `GROUP BY`,
-  `DISTINCT` and `UNION` evaluated by the warehouse still use the
-  collation's equality and put `'abc'` and `'abc  '` in one group, as
-  they put `'abc'` and `'ABC'` in one under a case-insensitive collation.
+- Trailing characters in a `VARCHAR` value also count on MySQL and
+  MariaDB where the column's collation pads with spaces (every MariaDB
+  default, MySQL's `utf8mb4_bin`): `=`, `<>` and `IS DISTINCT FROM`
+  compare `CHAR_LENGTH` too, so `v = 'abc'` no longer matches `'abc  '`;
+  `<`, `<=`, `>` and `>=` (and `IN`, `BETWEEN`) decide by length when one
+  string's bytes begin the other's, as in Calcite, so `'abc'` sorts below
+  `'abc  '` and below `'abc'` followed by a tab. MySQL can no longer use an
+  index range for such an ordering comparison of strings.
+- **Grouping, `DISTINCT`, `UNION`, joins and every other comparison of
+  strings follow the warehouse's collation**, with its case, accent and
+  pad rules, where Calcite compares the characters themselves. On MySQL
+  8.4's default collation (`utf8mb4_0900_ai_ci`) `'abc' = 'ABC'` and
+  `'e' = 'é'` are true, `'ß' < 'ss'` is false, and `GROUP BY` puts each
+  pair in one group; on MariaDB's defaults (PAD SPACE) `GROUP BY` and
+  `DISTINCT` also put `'abc'` and `'abc  '` in one group. Use a binary
+  collation (`utf8mb4_bin`, `utf8mb4_0900_bin`) on the columns where that
+  matters.
 
 MySQL strips the pad when it reads a `CHAR` column and DuckDB has no `CHAR`
 type, so there `c || '|'` is `'ab|'`. Value changes for existing 0.1 / 0.2
