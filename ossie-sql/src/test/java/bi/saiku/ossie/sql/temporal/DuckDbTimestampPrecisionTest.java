@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql.temporal;
 
 import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.io.TempDir;
 
 /** {@link TimestampPrecisionContract} on an embedded DuckDB database. */
@@ -27,5 +28,10 @@ class DuckDbTimestampPrecisionTest extends TimestampPrecisionContract {
     @Override
     protected String timeType() {
         return "TIME";
+    }
+
+    @Override
+    protected List<String> otherTimestampTypes() {
+        return List.of("TIMESTAMP_NS", "TIMESTAMPTZ");
     }
 }

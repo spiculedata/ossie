@@ -165,7 +165,7 @@ public class OssieSchemaFactory implements SchemaFactory {
         JdbcSchema jdbc = null;
         String hiddenName = null;
         if (jdbcUrl != null && !jdbcUrl.isBlank()) {
-            DataSource ds = DatetimeParameters.wrap(DuckDbTimestampTzReads.wrapIfDuckDb(
+            DataSource ds = WarehouseDatetimeBinds.wrap(DuckDbTimestampTzReads.wrapIfDuckDb(
                     JdbcSchema.dataSource(jdbcUrl, null, jdbcUser, jdbcPassword), jdbcUrl));
             hiddenName = OssieConnections.warehouseSchemaName(name);
             // Pick the pushdown SQL dialect. Calcite's default factory can't identify DuckDB

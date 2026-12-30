@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql.temporal;
 
 import bi.saiku.ossie.sql.filters.LiveDatabase;
+import java.util.List;
 
 /**
  * {@link TimestampPrecisionContract} on a live MySQL server; skipped unless {@code
@@ -32,5 +33,10 @@ class MySqlTimestampPrecisionTest extends TimestampPrecisionContract {
     @Override
     protected String timestampType() {
         return "DATETIME(6)";
+    }
+
+    @Override
+    protected List<String> otherTimestampTypes() {
+        return List.of("TIMESTAMP(6) NULL");
     }
 }

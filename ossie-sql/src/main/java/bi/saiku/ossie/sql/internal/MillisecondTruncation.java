@@ -79,19 +79,46 @@ final class MillisecondTruncation {
     private MillisecondTruncation() {}
 
     /**
-     * {@code scan} with each time or timestamp column of more than {@link #MAX_DIGITS} fractional
-     * digits read as {@code FLOOR(col TO MILLISECOND)}; {@code scan} itself when there is none.
+     * The time and timestamp columns of a warehouse table.
      *
-     * @param fractionDigits the fractional second digits the warehouse stores, by column name
+     * @param fractionDigits the fractional second digits the warehouse stores for each column
+     *     Calcite types as TIME or TIMESTAMP; a column not in the map is assumed to hold more than
+     *     milliseconds
+     * @param untyped the columns Calcite types as ANY (a time zone, or DuckDB's nanosecond
+     *     TIMESTAMP_NS) that hold more than milliseconds, each mapped to whether it is a time of day
      */
-    static RelNode truncatedScan(RelNode scan, Map<String, Integer> fractionDigits) {
+    record TemporalColumns(Map<String, Integer> fractionDigits, Map<String, Boolean> untyped) {
+        static final TemporalColumns NONE = new TemporalColumns(Map.of(), Map.of());
+    }
+
+    /**
+     * {@code scan} with each time or timestamp column of more than {@link #MAX_DIGITS} fractional
+     * digits read as {@code FLOOR(col TO MILLISECOND)}, and each such untyped column read
+     * truncated to milliseconds in the warehouse ({@link TruncateFraction}); {@code scan} itself
+     * when there is none.
+     */
+    static RelNode truncatedScan(RelNode scan, TargetEngine engine, TemporalColumns columns) {
         RexBuilder rexBuilder = scan.getCluster().getRexBuilder();
         List<RexNode> projects = new ArrayList<>();
         boolean truncatesTime = false;
         boolean truncates = false;
         for (RelDataTypeField field : scan.getRowType().getFieldList()) {
             RexNode ref = rexBuilder.makeInputRef(scan, field.getIndex());
-            if (!holdsSubMilliseconds(field, fractionDigits)) {
+            Boolean untypedIsTime = field.getType().getSqlTypeName() == SqlTypeName.ANY
+                    ? columns.untyped().get(field.getName())
+                    : null;
+            if (untypedIsTime != null) {
+                projects.add(rexBuilder.makeCall(
+                        field.getType(),
+                        new TruncateFraction(engine),
+                        List.of(
+                                ref,
+                                rexBuilder.makeExactLiteral(java.math.BigDecimal.valueOf(MAX_DIGITS)),
+                                rexBuilder.makeLiteral(untypedIsTime))));
+                truncates = true;
+                continue;
+            }
+            if (!holdsSubMilliseconds(field, columns.fractionDigits())) {
                 projects.add(ref);
                 continue;
             }
@@ -160,22 +187,35 @@ final class MillisecondTruncation {
         return name == SqlTypeName.TIMESTAMP || name == SqlTypeName.TIME;
     }
 
-    /** {@code CAST(x AS TIMESTAMP(p))} or {@code TIME(p)} of a more precise x, as truncate-then-cast. */
+    /**
+     * {@code CAST(x AS TIMESTAMP(p))} or {@code TIME(p)} of a more precise x, as truncate-then-cast;
+     * x may be an untyped column read at milliseconds ({@link #truncatedScan}).
+     */
     private static RexNode narrowingCast(TargetEngine engine, RexCall call) {
         if (call.getKind() != SqlKind.CAST || call.getOperands().size() != 1) return call;
         RexNode operand = call.getOperands().get(0);
         RelDataType target = call.getType();
-        if (!isTemporal(target) || !isTemporal(operand.getType())) return call;
+        boolean isUntyped = operand instanceof RexCall c && c.getOperator() instanceof TruncateFraction;
+        if (!isTemporal(target) || !(isTemporal(operand.getType()) || isUntyped)) return call;
         int precision = target.getPrecision();
-        if (precision < 0 || precision >= operand.getType().getPrecision()) return call;
-        RelDataType truncatedType =
-                REX.getTypeFactory().createSqlType(operand.getType().getSqlTypeName(), precision);
+        int operandPrecision = isUntyped ? MAX_DIGITS : operand.getType().getPrecision();
+        if (precision < 0 || precision >= operandPrecision) return call;
+        RelDataType truncatedType = isUntyped
+                ? operand.getType()
+                : REX.getTypeFactory().createSqlType(operand.getType().getSqlTypeName(), precision);
+        boolean isTime = target.getSqlTypeName() == SqlTypeName.TIME;
         return new PreparedCall(
-                target, SqlStdOperatorTable.CAST, List.of(truncation(engine, truncatedType, operand, precision)));
+                target,
+                SqlStdOperatorTable.CAST,
+                List.of(truncation(engine, truncatedType, operand, precision, isTime)));
     }
 
-    private static RexNode truncation(TargetEngine engine, RelDataType type, RexNode operand, int digits) {
-        boolean isTime = operand.getType().getSqlTypeName() == SqlTypeName.TIME;
+    static RexNode truncation(TargetEngine engine, RelDataType type, RexNode operand, int digits) {
+        return truncation(engine, type, operand, digits, type.getSqlTypeName() == SqlTypeName.TIME);
+    }
+
+    private static RexNode truncation(
+            TargetEngine engine, RelDataType type, RexNode operand, int digits, boolean isTime) {
         return new PreparedCall(
                 type,
                 new TruncateFraction(engine),

@@ -20,8 +20,8 @@ class DatetimeParametersTest {
 
     @Test
     void markedParametersAreFoundInOrder() {
-        String sql = "SELECT 1 FROM t WHERE a = ? AND b = /* ossie:timestamp */ ? AND c = CAST(/* ossie:time */ ?"
-                + " AS TIME(3)) AND d = /* ossie:date */ ?";
+        String sql = "SELECT 1 FROM t WHERE a = ? AND b = CAST(/* ossie:timestamp */ ? AS TIMESTAMP(3)) AND c ="
+                + " CAST(/* ossie:time */ ? AS TIME(3)) AND d = CAST(/* ossie:date */ ? AS DATE)";
         assertEquals(
                 Arrays.asList(null, SqlTypeName.TIMESTAMP, SqlTypeName.TIME, SqlTypeName.DATE),
                 DatetimeParameters.parameterKinds(sql));
@@ -41,12 +41,12 @@ class DatetimeParametersTest {
 
     @Test
     void parametersWithMoreThanMillisecondsAreRejected() throws SQLException {
-        MillisecondParameters.requireMilliseconds(Timestamp.valueOf("2024-01-01 10:00:00.123"));
-        MillisecondParameters.requireMilliseconds(LocalTime.parse("10:00:00.123"));
-        MillisecondParameters.requireMilliseconds("2024-01-01 10:00:00.123456");
+        TemporalValues.requireMilliseconds(Timestamp.valueOf("2024-01-01 10:00:00.123"));
+        TemporalValues.requireMilliseconds(LocalTime.parse("10:00:00.123"));
+        TemporalValues.requireMilliseconds("2024-01-01 10:00:00.123456");
         SQLException e = assertThrows(
                 SQLException.class,
-                () -> MillisecondParameters.requireMilliseconds(LocalDateTime.parse("2024-01-01T10:00:00.1234")));
+                () -> TemporalValues.requireMilliseconds(LocalDateTime.parse("2024-01-01T10:00:00.1234")));
         assertEquals(true, e.getMessage().contains("millisecond"));
     }
 }

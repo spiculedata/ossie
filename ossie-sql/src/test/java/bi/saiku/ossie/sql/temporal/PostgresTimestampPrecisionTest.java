@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql.temporal;
 
 import bi.saiku.ossie.sql.filters.LiveDatabase;
+import java.util.List;
 
 /**
  * {@link TimestampPrecisionContract} on a live PostgreSQL server; skipped unless {@code
@@ -27,5 +28,10 @@ class PostgresTimestampPrecisionTest extends TimestampPrecisionContract {
     @Override
     protected String password() {
         return db.password();
+    }
+
+    @Override
+    protected List<String> otherTimestampTypes() {
+        return List.of("TIMESTAMPTZ(6)");
     }
 }

@@ -34,7 +34,8 @@ import org.apache.calcite.sql.util.SqlShuttle;
  * Rejects a {@code TIMESTAMP} or {@code TIME} literal with more than three fractional digits
  * (trailing zeros apart) in SQL run on a connection that holds an Ossie schema: a typed literal, a
  * character literal cast to a time or timestamp explicitly or compared with one (Calcite coerces
- * it), and an interval literal with more than three fractional second digits.
+ * it) or with a column Calcite types as ANY (a time zone or nanosecond timestamp, read at
+ * milliseconds), and an interval literal with more than three fractional second digits.
  *
  * <p>Calcite's TIMESTAMP and TIME types have millisecond precision, so Calcite truncates such a
  * literal before it pushes it down: {@code ts = TIMESTAMP '2024-01-01 10:00:00.123456'} would select
@@ -116,6 +117,11 @@ final class SubMillisecondLiterals {
                         && SqlTypeName.CHAR_TYPES.contains(literal.getTypeName())) {
                     requireMilliseconds(literal.getValueAs(String.class));
                 }
+                if (comparesUntyped(call)) {
+                    for (RexNode operand : call.getOperands()) {
+                        if (operand instanceof RexLiteral literal) requireMilliseconds(literalText(literal));
+                    }
+                }
                 return super.visitCall(call);
             }
         };
@@ -133,6 +139,21 @@ final class SubMillisecondLiterals {
             }
         });
         rel.accept(casts);
+    }
+
+    /**
+     * Whether {@code call} compares an operand Calcite types as ANY: a time zone or nanosecond
+     * timestamp column, which it compares with a character literal as it is.
+     */
+    private static boolean comparesUntyped(RexCall call) {
+        if (!call.isA(SqlKind.COMPARISON) && call.getKind() != SqlKind.SEARCH) return false;
+        return call.getOperands().stream().anyMatch(o -> o.getType().getSqlTypeName() == SqlTypeName.ANY);
+    }
+
+    /** A character literal's value, or the text of a SEARCH's values; null for any other literal. */
+    private static String literalText(RexLiteral literal) {
+        if (SqlTypeName.CHAR_TYPES.contains(literal.getTypeName())) return literal.getValueAs(String.class);
+        return literal.getTypeName() == SqlTypeName.SARG ? String.valueOf(literal.getValue()) : null;
     }
 
     private static boolean isTemporal(String typeName) {
@@ -174,8 +195,11 @@ final class SubMillisecondLiterals {
         return null;
     }
 
+    /** The most fractional second digits of a time in {@code text} (a SEARCH's text holds several). */
     private static int fractionDigits(String text) {
         Matcher m = FRACTION.matcher(text);
-        return m.find() ? m.group(1).replaceAll("0+$", "").length() : 0;
+        int most = 0;
+        while (m.find()) most = Math.max(most, m.group(1).replaceAll("0+$", "").length());
+        return most;
     }
 }

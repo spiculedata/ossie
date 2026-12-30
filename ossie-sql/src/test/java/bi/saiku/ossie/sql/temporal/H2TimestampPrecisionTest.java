@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql.temporal;
 
 import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.io.TempDir;
 
 /** {@link TimestampPrecisionContract} on an embedded H2 database. */
@@ -16,5 +17,10 @@ class H2TimestampPrecisionTest extends TimestampPrecisionContract {
     @Override
     protected String jdbcUrl() {
         return "jdbc:h2:" + dir.resolve("tsmicros").toAbsolutePath();
+    }
+
+    @Override
+    protected List<String> otherTimestampTypes() {
+        return List.of("TIMESTAMP(9) WITH TIME ZONE");
     }
 }

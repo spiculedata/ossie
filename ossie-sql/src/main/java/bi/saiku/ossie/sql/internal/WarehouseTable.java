@@ -55,7 +55,8 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
     private final boolean charAsVarchar;
     private final boolean widensTemporalPrecision;
     private final boolean truncatesToMilliseconds;
-    private final java.util.Map<String, Integer> fractionDigits;
+    private final TargetEngine engine;
+    private final MillisecondTruncation.TemporalColumns temporalColumns;
 
     /**
      * @param table the warehouse's JDBC table
@@ -64,21 +65,22 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
      * @param engine the warehouse, which decides whether {@code CHAR(n)} columns are exposed as
      *     {@code VARCHAR(n)} ({@link #exposesCharAsVarchar}) and whether timestamp and time
      *     precisions are widened ({@link #widensTemporalPrecision})
-     * @param fractionDigits the fractional second digits the warehouse stores for each time and
-     *     timestamp column; a column not in the map is assumed to hold more than milliseconds and
-     *     is read truncated to them ({@link MillisecondTruncation})
+     * @param temporalColumns the fractional second digits of the table's time and timestamp
+     *     columns; one that holds more than milliseconds is read truncated to them ({@link
+     *     MillisecondTruncation})
      */
     WarehouseTable(
             TranslatableTable table,
             boolean requiresOssieTypeSystem,
             TargetEngine engine,
-            java.util.Map<String, Integer> fractionDigits) {
+            MillisecondTruncation.TemporalColumns temporalColumns) {
         this.table = table;
         this.requiresOssieTypeSystem = requiresOssieTypeSystem;
         this.charAsVarchar = exposesCharAsVarchar(engine);
         this.widensTemporalPrecision = widensTemporalPrecision(engine);
         this.truncatesToMilliseconds = engine != TargetEngine.OTHER;
-        this.fractionDigits = fractionDigits;
+        this.engine = engine;
+        this.temporalColumns = temporalColumns;
     }
 
     /**
@@ -168,7 +170,7 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
     @Override
     public RelNode toRel(RelOptTable.ToRelContext context, RelOptTable relOptTable) {
         RelNode scan = table.toRel(context, relOptTable);
-        return truncatesToMilliseconds ? MillisecondTruncation.truncatedScan(scan, fractionDigits) : scan;
+        return truncatesToMilliseconds ? MillisecondTruncation.truncatedScan(scan, engine, temporalColumns) : scan;
     }
 
     @Override

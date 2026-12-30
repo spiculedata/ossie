@@ -44,7 +44,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
     private final boolean requiresOssieTypeSystem;
     private final TargetEngine engine;
     private final Lookup<Table> tables = new ModelTablesLookup();
-    private final Map<String, Map<String, Integer>> fractionDigits = new ConcurrentHashMap<>();
+    private final Map<String, MillisecondTruncation.TemporalColumns> temporalColumns = new ConcurrentHashMap<>();
 
     private ModelTablesJdbcSchema(
             DataSource dataSource,
@@ -106,32 +106,57 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
     }
 
     /**
-     * The fractional second digits the warehouse stores for each time and timestamp column of
-     * {@code table}, read once per table; an empty map when they cannot be read, so every such
-     * column is treated as holding more than milliseconds ({@link MillisecondTruncation}).
+     * The time and timestamp columns of {@code table} ({@link MillisecondTruncation.TemporalColumns}),
+     * read once per table; none when they cannot be read, so every column Calcite types as TIME or
+     * TIMESTAMP is treated as holding more than milliseconds.
      */
-    private Map<String, Integer> fractionDigits(TranslatableTable table) {
-        if (!(table instanceof JdbcTable jdbcTable) || engine == TargetEngine.DUCKDB) return Map.of();
+    private MillisecondTruncation.TemporalColumns temporalColumns(TranslatableTable table) {
+        if (!(table instanceof JdbcTable jdbcTable)) return MillisecondTruncation.TemporalColumns.NONE;
         String key = jdbcTable.jdbcCatalogName + "." + jdbcTable.jdbcSchemaName + "." + jdbcTable.jdbcTableName;
-        return fractionDigits.computeIfAbsent(key, k -> readFractionDigits(jdbcTable));
+        return temporalColumns.computeIfAbsent(key, k -> readTemporalColumns(jdbcTable));
     }
 
-    private Map<String, Integer> readFractionDigits(JdbcTable table) {
+    private MillisecondTruncation.TemporalColumns readTemporalColumns(JdbcTable table) {
         Map<String, Integer> digits = new HashMap<>();
+        Map<String, Boolean> untyped = new HashMap<>();
         try (Connection connection = getDataSource().getConnection();
                 ResultSet columns = connection
                         .getMetaData()
                         .getColumns(table.jdbcCatalogName, table.jdbcSchemaName, table.jdbcTableName, null)) {
             while (columns.next()) {
+                String name = columns.getString("COLUMN_NAME");
                 int type = columns.getInt("DATA_TYPE");
-                if (type != Types.TIMESTAMP && type != Types.TIME) continue;
-                digits.put(columns.getString("COLUMN_NAME"), fractionDigits(columns, type));
+                // DuckDB reports no fractional digits for its microsecond TIMESTAMP and TIME.
+                if ((type == Types.TIMESTAMP || type == Types.TIME) && engine != TargetEngine.DUCKDB) {
+                    digits.put(name, fractionDigits(columns, type));
+                }
+                Integer untypedDigits = untypedFractionDigits(columns, type);
+                if (untypedDigits != null && untypedDigits > MillisecondTruncation.MAX_DIGITS) {
+                    untyped.put(name, type == Types.TIME_WITH_TIMEZONE);
+                }
             }
         } catch (SQLException e) {
-            return Map.of();
+            return MillisecondTruncation.TemporalColumns.NONE;
         }
-        return Map.copyOf(digits);
+        return new MillisecondTruncation.TemporalColumns(Map.copyOf(digits), Map.copyOf(untyped));
     }
+
+    /**
+     * The fractional second digits of a time or timestamp column that Calcite types as ANY: one
+     * with a time zone (H2 reports its digits; DuckDB's hold microseconds) or DuckDB's
+     * TIMESTAMP_NS; null for any other column.
+     */
+    private static Integer untypedFractionDigits(ResultSet column, int type) throws SQLException {
+        if (type == Types.TIMESTAMP_WITH_TIMEZONE || type == Types.TIME_WITH_TIMEZONE) {
+            int decimalDigits = column.getInt("DECIMAL_DIGITS");
+            return column.wasNull() ? MICROSECOND_DIGITS : decimalDigits;
+        }
+        String typeName = column.getString("TYPE_NAME");
+        return type == Types.JAVA_OBJECT && "TIMESTAMP_NS".equalsIgnoreCase(typeName) ? NANOSECOND_DIGITS : null;
+    }
+
+    private static final int MICROSECOND_DIGITS = 6;
+    private static final int NANOSECOND_DIGITS = 9;
 
     /**
      * A column's fractional second digits: DECIMAL_DIGITS where the driver reports it (Postgres,
@@ -164,7 +189,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             if (!isModelTable(name)) return null;
             Table table = ModelTablesJdbcSchema.super.tables().get(name);
             return table instanceof TranslatableTable jdbcTable
-                    ? new WarehouseTable(jdbcTable, requiresOssieTypeSystem, engine, fractionDigits(jdbcTable))
+                    ? new WarehouseTable(jdbcTable, requiresOssieTypeSystem, engine, temporalColumns(jdbcTable))
                     : table;
         }
 

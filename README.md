@@ -625,7 +625,8 @@ Calcite's `TIMESTAMP` and `TIME` have millisecond precision, so Ossie reads
 times and timestamps at milliseconds on every warehouse. A time or timestamp
 column that can hold more than three fractional digits (Postgres and H2 above
 precision 3, every DuckDB `TIMESTAMP` and `TIME`, MySQL / MariaDB `DATETIME`,
-`TIMESTAMP` and `TIME` above fsp 3) is read truncated to milliseconds in the
+`TIMESTAMP` and `TIME` above fsp 3, H2 `WITH TIME ZONE` types above precision 3,
+DuckDB `TIMESTAMPTZ`, `TIMETZ` and `TIMESTAMP_NS`) is read truncated to milliseconds in the
 SQL sent to the warehouse, so a value is the same wherever it is used: returned,
 grouped, joined, counted, or compared, whether the warehouse or Calcite does the
 comparison. `10:00:00.123456` and `10:00:00.123457` are the same value,
@@ -640,6 +641,29 @@ literal cast to or compared with a time or timestamp (`ts = '… .123456'`,
 `CAST('… .123456' AS TIMESTAMP(6))`, an IN list), and an interval literal with
 more than three fractional second digits (`INTERVAL '0.123456' SECOND`). Shelf
 filter values with more than milliseconds are rejected too.
+
+Bound parameters follow the same rule. A date, time or timestamp parameter in SQL
+sent to the warehouse is bound as the text of its wall-clock value, so the JVM's
+time zone and its daylight-saving changes don't move it. On a connection from
+`OssieEngine` (`openConnection`, `execute`, `executeSql`), `setTimestamp` and
+`setObject` reject a value with more than milliseconds. On both those connections
+and `jdbc:calcite:model` connections, a parameter sent to the warehouse is
+rejected if it is text with more than three fractional digits, a `java.time` value
+with more than milliseconds, a value with a time zone or offset (`OffsetDateTime`,
+`ZonedDateTime`, `Instant`; bind a `LocalDateTime`), or text that isn't a date or
+time.
+
+Limits:
+
+- On `jdbc:calcite:model` connections, Avatica truncates a bound `java.sql.Timestamp`
+  to milliseconds as it is set, with no error. Use `OssieEngine.openConnection` for
+  checked binds.
+- A column Calcite types as `ANY` (DuckDB `TIMESTAMPTZ`, `TIMETZ`, `TIMESTAMP_S`,
+  `TIMESTAMP_MS`, `TIMESTAMP_NS`, and H2 `WITH TIME ZONE` types) is read at
+  milliseconds, but Calcite can't use it in a date function (`EXTRACT`, `FLOOR`), and
+  a `setTimestamp` value compared with it reaches the warehouse as a number. Those
+  queries fail with an error rather than return a wrong value. Compare it with a
+  literal or text, or `CAST` it to `TIMESTAMP` first.
 
 ---
 

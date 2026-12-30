@@ -5,24 +5,9 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
-import java.lang.reflect.Proxy;
-import java.sql.Connection;
-import java.sql.Date;
-import java.sql.PreparedStatement;
-import java.sql.SQLException;
-import java.sql.Timestamp;
-import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.time.LocalTime;
-import java.time.ZoneOffset;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
-import javax.sql.DataSource;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexDynamicParam;
 import org.apache.calcite.rex.RexNode;
@@ -46,32 +31,33 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * {@code >}. A value set as a {@code java.time} object or a string is held as it is.
  *
  * <p>{@link #prepare} (from each pushdown dialect's {@code prepareUnparse}) writes such a parameter
- * after a comment naming its type ({@code /* ossie:timestamp *}{@code / ?}); a TIME parameter
- * is bound as text and cast to TIME in the SQL. {@link #wrap} returns
- * the warehouse data source with statements that bind a number for a marked parameter as the
- * {@code java.sql} date, time or timestamp it stands for; any other value is bound as it is.
+ * as a cast of text after a comment naming its type ({@code CAST(/* ossie:timestamp *}{@code / ?
+ * AS TIMESTAMP(3))}). {@link WarehouseDatetimeBinds} binds the text of the value for a marked
+ * parameter ({@link TemporalValues#text}), which involves no time zone. A parameter of a type with
+ * fewer than three fractional digits ({@code CAST(? AS TIMESTAMP(0))}) is also truncated to them,
+ * as Calcite truncates. A parameter Calcite types as ANY (compared with a time zone or nanosecond
+ * column, read at milliseconds) is only marked ({@code /* ossie:any *}{@code / ?}): its value is
+ * bound as it is, after {@link TemporalValues#requireUntypedMilliseconds}.
  */
 final class DatetimeParameters {
 
-    private static final String MARKER = "ossie:";
-    private static final DateTimeFormatter TIME_TEXT = DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.ROOT);
-    private static final int MILLIS_PER_SECOND = 1000;
-    private static final int NANOS_PER_MILLI = 1_000_000;
-    private static final Set<String> NUMBER_SETTERS = Set.of("setInt", "setLong", "setObject");
+    static final String MARKER = "ossie:";
 
     private DatetimeParameters() {}
 
-    /** {@code rex} written after a type comment if it is a datetime parameter; otherwise {@code rex}. */
+    /** {@code rex} written as described above if it is a datetime parameter; otherwise {@code rex}. */
     static RexNode prepare(TargetEngine engine, RexNode rex) {
         if (!(rex instanceof RexDynamicParam param) || rex instanceof WrittenParam) return rex;
         SqlTypeName type = param.getType().getSqlTypeName();
-        return switch (type) {
-            case DATE, TIME, TIMESTAMP -> new Marked(param, new MarkedFunction(engine, type));
-            default -> rex;
-        };
+        if (type == SqlTypeName.ANY) return new Marked(param, new MarkedFunction(engine, type));
+        if (type != SqlTypeName.DATE && type != SqlTypeName.TIME && type != SqlTypeName.TIMESTAMP) return rex;
+        RexNode marked = new Marked(param, new MarkedFunction(engine, type));
+        int precision = param.getType().getPrecision();
+        boolean isCoarser = type != SqlTypeName.DATE && precision >= 0 && precision < MillisecondTruncation.MAX_DIGITS;
+        return isCoarser ? MillisecondTruncation.truncation(engine, param.getType(), marked, precision) : marked;
     }
 
-    /** The parameter after its type comment, with the parameter's type. */
+    /** The marked parameter, with the parameter's type. */
     private static final class Marked extends RexCall {
         Marked(RexDynamicParam param, SqlFunction function) {
             super(param.getType(), function, List.of(new WrittenParam(param)));
@@ -85,7 +71,7 @@ final class DatetimeParameters {
         }
     }
 
-    /** Writes {@code /* ossie:type *}{@code /} and its one operand. */
+    /** Writes {@code CAST(/* ossie:type *}{@code / ? AS type)}. */
     private static final class MarkedFunction extends SqlFunction {
         private final TargetEngine engine;
         private final SqlTypeName type;
@@ -104,74 +90,30 @@ final class DatetimeParameters {
 
         @Override
         public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-            boolean isTime = type == SqlTypeName.TIME;
-            SqlWriter.Frame frame = isTime ? writer.startFunCall("CAST") : null;
+            if (type == SqlTypeName.ANY) {
+                writer.print("/* " + MARKER + "any */ ");
+                call.operand(0).unparse(writer, 0, 0);
+                return;
+            }
+            SqlWriter.Frame frame = writer.startFunCall("CAST");
             writer.print("/* " + MARKER + type.getName().toLowerCase(Locale.ROOT) + " */ ");
             call.operand(0).unparse(writer, 0, 0);
-            if (isTime) {
-                // DuckDB's parser rejects TIME(p); its TIME holds microseconds.
-                writer.print(engine == TargetEngine.DUCKDB ? "AS TIME" : "AS TIME(3)");
-                writer.endFunCall(frame);
-            }
+            writer.print("AS " + castType());
+            writer.endFunCall(frame);
         }
-    }
 
-    /** {@code dataSource} with its statements binding marked parameters as described above. */
-    static DataSource wrap(DataSource dataSource) {
-        return proxy(
-                DataSource.class,
-                dataSource,
-                (method, args, result) -> result instanceof Connection connection ? connection(connection) : result);
-    }
-
-    private static Connection connection(Connection connection) {
-        return proxy(Connection.class, connection, (method, args, result) -> {
-            if (method.getName().equals("prepareStatement")
-                    && result instanceof PreparedStatement statement
-                    && args[0] instanceof String sql) {
-                List<SqlTypeName> kinds = parameterKinds(sql);
-                return kinds.stream().anyMatch(k -> k != null) ? statement(statement, kinds) : statement;
-            }
-            return result;
-        });
-    }
-
-    private static PreparedStatement statement(PreparedStatement statement, List<SqlTypeName> kinds) {
-        return (PreparedStatement) Proxy.newProxyInstance(
-                DatetimeParameters.class.getClassLoader(),
-                new Class<?>[] {PreparedStatement.class},
-                (proxy, method, args) -> {
-                    if (NUMBER_SETTERS.contains(method.getName())
-                            && args != null
-                            && args.length == 2
-                            && args[0] instanceof Integer index
-                            && args[1] instanceof Number number
-                            && index >= 1
-                            && index <= kinds.size()
-                            && kinds.get(index - 1) != null) {
-                        bind(statement, index, kinds.get(index - 1), number.longValue());
-                        return null;
-                    }
-                    return invoke(method, statement, args);
-                });
-    }
-
-    /** Binds Calcite's number for a DATE, TIME or TIMESTAMP as the {@code java.sql} value. */
-    private static void bind(PreparedStatement statement, int index, SqlTypeName kind, long value) throws SQLException {
-        switch (kind) {
-            case DATE -> statement.setDate(index, Date.valueOf(LocalDate.ofEpochDay(value)));
-            // Text cast to TIME in the SQL: Connector/J drops the fraction of a java.sql.Time and the
-            // DuckDB driver binds neither a java.sql.Time nor a LocalTime.
-            case TIME ->
-                statement.setString(
-                        index, LocalTime.ofNanoOfDay(value * NANOS_PER_MILLI).format(TIME_TEXT));
-            default ->
-                statement.setTimestamp(
-                        index,
-                        Timestamp.valueOf(LocalDateTime.ofEpochSecond(
-                                Math.floorDiv(value, MILLIS_PER_SECOND),
-                                (int) Math.floorMod(value, MILLIS_PER_SECOND) * NANOS_PER_MILLI,
-                                ZoneOffset.UTC)));
+        /** The warehouse type the text is cast to. DuckDB's parser rejects TIME(p) and TIMESTAMP(p). */
+        private String castType() {
+            return switch (type) {
+                case DATE -> "DATE";
+                case TIME -> engine == TargetEngine.DUCKDB ? "TIME" : "TIME(3)";
+                default ->
+                    switch (engine) {
+                        case DUCKDB -> "TIMESTAMP";
+                        case MYSQL -> "DATETIME(3)";
+                        default -> "TIMESTAMP(3)";
+                    };
+            };
         }
     }
 
@@ -227,29 +169,8 @@ final class DatetimeParameters {
             case "date" -> SqlTypeName.DATE;
             case "time" -> SqlTypeName.TIME;
             case "timestamp" -> SqlTypeName.TIMESTAMP;
+            case "any" -> SqlTypeName.ANY;
             default -> null;
         };
-    }
-
-    private interface ResultWrapper {
-        Object wrap(Method method, Object[] args, Object result) throws SQLException;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static <T> T proxy(Class<T> type, T target, ResultWrapper wrapper) {
-        return (T) Proxy.newProxyInstance(
-                DatetimeParameters.class.getClassLoader(), new Class<?>[] {type}, (proxy, method, args) -> {
-                    Object result = invoke(method, target, args);
-                    if (method.getName().equals("unwrap") || method.getName().equals("isWrapperFor")) return result;
-                    return wrapper.wrap(method, args, result);
-                });
-    }
-
-    private static Object invoke(Method method, Object target, Object[] args) throws Throwable {
-        try {
-            return method.invoke(target, args);
-        } catch (InvocationTargetException e) {
-            throw e.getCause();
-        }
     }
 }

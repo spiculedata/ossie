@@ -63,6 +63,11 @@ public abstract class TimestampPrecisionContract {
               - {name: dm, expression: {sql: "DATEDIFF(minute, t1, t2)"}}
               - {name: ds, expression: {sql: "DATEDIFF(second, t1, t2)"}}
               - {name: dd, expression: {sql: "DATEDIFF(day, t1, t2)"}}
+            - name: ts_dst
+              source: ts_dst
+              primary_key: [id]
+              fields:
+              - {name: id, expression: {sql: "id"}}
             """;
 
     private static final String LEGACY_DOC =
@@ -83,6 +88,12 @@ public abstract class TimestampPrecisionContract {
                   expression: {dialects: [{dialect: ANSI_SQL, expression: tm}]}
               - name: ts_cast
                 source: ts_cast
+                primary_key: [id]
+                fields:
+                - name: id
+                  expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
+              - name: ts_dst
+                source: ts_dst
                 primary_key: [id]
                 fields:
                 - name: id
@@ -112,6 +123,14 @@ public abstract class TimestampPrecisionContract {
         return "TIME(6)";
     }
 
+    /**
+     * The warehouse's other timestamp types that hold more than milliseconds: with a time zone,
+     * or with nanoseconds.
+     */
+    protected List<String> otherTimestampTypes() {
+        return List.of();
+    }
+
     @BeforeAll
     void seed() throws SQLException {
         try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
@@ -132,6 +151,24 @@ public abstract class TimestampPrecisionContract {
                     + " TIMESTAMP '2024-01-01 10:00:01.200', TIME '10:00:00.600')");
             st.execute("INSERT INTO ts_cast VALUES (3, TIMESTAMP '2024-01-01 23:59:59.700',"
                     + " TIMESTAMP '2024-01-02 00:00:00.100', TIME '23:59:59.700')");
+            // America/New_York: 02:30 on 2024-03-10 is in the spring-forward gap, 01:30 on
+            // 2024-11-03 is in the repeated hour.
+            st.execute("DROP TABLE IF EXISTS ts_dst");
+            st.execute("CREATE TABLE ts_dst (id INT, ts " + timestampType() + ")");
+            st.execute("INSERT INTO ts_dst VALUES (1, TIMESTAMP '2024-03-10 02:30:00')");
+            st.execute("INSERT INTO ts_dst VALUES (2, TIMESTAMP '2024-11-03 01:30:00')");
+            st.execute("INSERT INTO ts_dst VALUES (3, TIMESTAMP '2024-11-03 02:30:00')");
+            for (int i = 0; i < otherTimestampTypes().size(); i++) {
+                String table = "ts_other" + i;
+                st.execute("DROP TABLE IF EXISTS " + table);
+                st.execute("CREATE TABLE " + table + " (id INT, z "
+                        + otherTimestampTypes().get(i) + ")");
+                String[] values = {"00.123456", "00.123", "00.1239", "00.124", "59.9995"};
+                for (int id = 1; id <= values.length; id++) {
+                    st.execute(
+                            "INSERT INTO " + table + " VALUES (" + id + ", '2024-01-01 10:00:" + values[id - 1] + "')");
+                }
+            }
         }
     }
 
@@ -213,6 +250,18 @@ public abstract class TimestampPrecisionContract {
                 assertRejected(() -> ps.setObject(1, micros), "setObject Timestamp");
                 assertRejected(() -> ps.setObject(1, micros, java.sql.Types.TIMESTAMP), "setObject(type)");
                 assertRejected(() -> ps.setObject(1, micros.toLocalDateTime()), "setObject LocalDateTime");
+                ps.setString(1, "2024-01-01 10:00:00.123");
+                assertEquals(List.of(1L, 2L, 3L, 4L), ids(ps), "setString .123");
+                ps.setString(1, "2024-01-01 10:00:00.123456");
+                assertQueryRejected(ps, "millisecond", "setString .123456");
+                ps.setObject(1, java.time.OffsetDateTime.parse("2024-01-01T10:00:00.123Z"));
+                assertQueryRejected(ps, "time zone", "setObject OffsetDateTime");
+            }
+            String narrowed = "SELECT \"id\" FROM \"ts_micros\""
+                    + " WHERE CAST(\"ts\" AS TIMESTAMP(0)) = CAST(? AS TIMESTAMP(0)) ORDER BY \"id\"";
+            try (java.sql.PreparedStatement ps = c.prepareStatement(narrowed)) {
+                ps.setTimestamp(1, java.sql.Timestamp.valueOf("2024-01-01 10:00:00.600"));
+                assertEquals(List.of(1L, 2L, 3L, 4L, 5L), ids(ps), "CAST(? AS TIMESTAMP(0)) truncates");
             }
             String after = "SELECT \"id\" FROM \"ts_micros\" WHERE \"ts\" > ? ORDER BY \"id\"";
             try (java.sql.PreparedStatement ps = c.prepareStatement(after)) {
@@ -234,6 +283,124 @@ public abstract class TimestampPrecisionContract {
                 assertRejected(() -> ps.setObject(1, java.time.LocalTime.parse("10:00:00.1236")), "LocalTime .1236");
             }
         }
+    }
+
+    /**
+     * Bound times and timestamps keep their wall-clock value in a JVM zone with daylight saving
+     * (America/New_York): one in the spring-forward gap, one in the repeated hour.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void boundWallClockTimesSurviveDaylightSaving(String version) throws Exception {
+        java.util.TimeZone zone = java.util.TimeZone.getDefault();
+        java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("America/New_York"));
+        try (OssieEngine engine = engine(doc(version));
+                Connection c = engine.openConnection();
+                Connection factory = DriverManager.getConnection(factoryUrl(doc(version)))) {
+            checkDaylightSaving(c, "engine");
+            checkDaylightSaving(factory, "factory");
+            String sql = "SELECT \"id\" FROM \"ts_dst\" WHERE \"ts\" = ? ORDER BY \"id\"";
+            try (java.sql.PreparedStatement ps = factory.prepareStatement(sql)) {
+                ps.setObject(1, java.time.LocalDateTime.parse("2024-11-03T01:30:00.000001"));
+                assertQueryRejected(ps, "millisecond", "factory setObject LocalDateTime .000001");
+                ps.setString(1, "2024-11-03 01:30:00.0000001");
+                assertQueryRejected(ps, "millisecond", "factory setString .0000001");
+                ps.setObject(1, java.time.OffsetDateTime.parse("2024-11-03T01:30:00Z"));
+                assertQueryRejected(ps, "time zone", "factory setObject OffsetDateTime");
+            }
+        } finally {
+            java.util.TimeZone.setDefault(zone);
+        }
+    }
+
+    private static void checkDaylightSaving(Connection c, String path) throws SQLException {
+        String byTs = "SELECT \"id\" FROM \"ts_dst\" WHERE \"ts\" = ? ORDER BY \"id\"";
+        try (java.sql.PreparedStatement ps = c.prepareStatement(byTs)) {
+            ps.setObject(1, java.time.LocalDateTime.parse("2024-03-10T02:30:00"));
+            assertEquals(List.of(1L), ids(ps), path + ": LocalDateTime in the gap");
+            ps.setObject(1, java.time.LocalDateTime.parse("2024-11-03T01:30:00"));
+            assertEquals(List.of(2L), ids(ps), path + ": LocalDateTime in the repeated hour");
+            ps.setString(1, "2024-03-10 02:30:00");
+            assertEquals(List.of(1L), ids(ps), path + ": text in the gap");
+            ps.setTimestamp(1, java.sql.Timestamp.valueOf("2024-11-03 02:30:00"));
+            assertEquals(List.of(3L), ids(ps), path + ": setTimestamp after the repeated hour");
+        }
+        String after = "SELECT \"id\" FROM \"ts_dst\" WHERE \"ts\" > ? ORDER BY \"id\"";
+        try (java.sql.PreparedStatement ps = c.prepareStatement(after)) {
+            ps.setObject(1, java.time.LocalDateTime.parse("2024-11-03T01:00:00"));
+            assertEquals(List.of(2L, 3L), ids(ps), path + ": ts > LocalDateTime");
+        }
+        String onDay = "SELECT \"id\" FROM \"ts_dst\" WHERE CAST(\"ts\" AS DATE) = ? ORDER BY \"id\"";
+        try (java.sql.PreparedStatement ps = c.prepareStatement(onDay)) {
+            ps.setObject(1, java.time.LocalDate.parse("2024-03-10"));
+            assertEquals(List.of(1L), ids(ps), path + ": LocalDate");
+        }
+    }
+
+    /**
+     * Timestamp types with a time zone or nanoseconds, which Calcite does not type as TIMESTAMP,
+     * are also read at milliseconds.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void otherTimestampTypesAreReadAtMilliseconds(String version) throws Exception {
+        for (int i = 0; i < otherTimestampTypes().size(); i++) {
+            String table = "ts_other" + i;
+            String label = otherTimestampTypes().get(i);
+            try (OssieEngine engine = engine(otherDoc(version, table))) {
+                String select = "SELECT \"id\" FROM \"" + table + "\" WHERE ";
+                assertEquals(
+                        ids(1, 2, 3),
+                        rows(engine.executeSql(select + "\"z\" = TIMESTAMP '2024-01-01 10:00:00.123' ORDER BY \"id\"")),
+                        label);
+                assertEquals(
+                        ids(3), rows(engine.executeSql("SELECT COUNT(DISTINCT \"z\") FROM \"" + table + "\"")), label);
+                // 59, or an error where the warehouse can't cast the type (DuckDB TIMESTAMPTZ); never 0.
+                String castSql = "SELECT EXTRACT(SECOND FROM CAST(\"z\" AS TIMESTAMP(0))) FROM \"" + table
+                        + "\" WHERE \"id\" = 5";
+                List<List<String>> seconds;
+                try {
+                    seconds = rows(engine.executeSql(castSql));
+                } catch (Exception e) {
+                    seconds = ids(59);
+                }
+                assertEquals(ids(59), seconds, label + ": CAST(z AS TIMESTAMP(0)) truncates");
+                Exception e = assertThrows(
+                        Exception.class,
+                        () -> engine.executeSql(select + "\"z\" = '2024-01-01 10:00:00.123456'"),
+                        label);
+                assertTrue(rootMessage(e).contains("millisecond"), label + ": " + rootMessage(e));
+                try (Connection c = engine.openConnection();
+                        java.sql.PreparedStatement ps = c.prepareStatement(select + "\"z\" = ? ORDER BY \"id\"")) {
+                    ps.setString(1, "2024-01-01 10:00:00.123456");
+                    assertQueryRejected(ps, "millisecond", label + ": setString .123456");
+                    ps.setString(1, "2024-01-01 10:00:00.123");
+                    List<Long> matched;
+                    try {
+                        matched = ids(ps);
+                    } catch (SQLException ex) {
+                        matched = List.of(1L, 2L, 3L); // an error is allowed, another answer is not
+                    }
+                    assertEquals(List.of(1L, 2L, 3L), matched, label + ": setString .123");
+                }
+            }
+        }
+    }
+
+    private static String otherDoc(String version, String table) {
+        if (version.equals("0.3.0.dev0")) {
+            return "version: 0.3.0.dev0\nname: Ts\ndatasets:\n- name: " + table + "\n  source: " + table
+                    + "\n  primary_key: [id]\n  fields:\n  - {name: id, expression: {sql: \"id\"}}\n";
+        }
+        return "version: 0.2.0.dev0\nsemantic_model:\n- name: Ts\n  datasets:\n  - name: " + table + "\n    source: "
+                + table + "\n    primary_key: [id]\n    fields:\n    - name: id\n      expression: {dialects:"
+                + " [{dialect: ANSI_SQL, expression: id}]}\n";
+    }
+
+    /** Executing {@code ps} fails with a message (anywhere in its causes) containing {@code text}. */
+    private static void assertQueryRejected(java.sql.PreparedStatement ps, String text, String label) {
+        SQLException e = assertThrows(SQLException.class, () -> ids(ps), label);
+        assertTrue(rootMessage(e).contains(text), label + ": " + rootMessage(e));
     }
 
     private interface Bind {
