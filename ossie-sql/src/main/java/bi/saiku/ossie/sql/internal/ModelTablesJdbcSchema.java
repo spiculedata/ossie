@@ -61,12 +61,11 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
     private final JdbcConvention convention;
     private final boolean qualifierNamesCatalog;
     private final ConcurrentMap<List<String>, Optional<JdbcSchema>> qualifiedSchemas = new ConcurrentHashMap<>();
-    private final boolean charAsVarchar;
+    private final TargetEngine engine;
 
     /** Finds the DECIMAL columns the warehouse declares no precision for, read once per table. */
     final UndeclaredDecimals undeclaredDecimals = new UndeclaredDecimals();
 
-    private final boolean typesUnsignedColumns;
     private final Map<List<String>, Map<String, SqlTypeName>> unsignedColumns = new ConcurrentHashMap<>();
     private final Lookup<Table> tables = new ModelTablesLookup();
 
@@ -76,14 +75,12 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             JdbcConvention convention,
             Map<String, List<String>> modelTables,
             boolean qualifierNamesCatalog,
-            boolean charAsVarchar,
-            boolean typesUnsignedColumns) {
+            TargetEngine engine) {
         super(dataSource, dialect, convention, null, null);
         this.modelTables = modelTables;
         this.convention = convention;
         this.qualifierNamesCatalog = qualifierNamesCatalog;
-        this.charAsVarchar = charAsVarchar;
-        this.typesUnsignedColumns = typesUnsignedColumns;
+        this.engine = engine;
     }
 
     /**
@@ -94,8 +91,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
      *
      * @param documentVersion the Ossie document's {@code version} (the tables of every version are
      *     read only on connections with {@link OssieTypeSystem}, see {@link WarehouseTable})
-     * @param engine the warehouse, which decides how {@code CHAR} columns are exposed ({@link
-     *     WarehouseTable#exposesCharAsVarchar}) and, on DuckDB, the types of unsigned columns
+     * @param engine the warehouse, which decides how character columns are exposed ({@link
+     *     WarehouseTable}) and, on DuckDB, the types of unsigned columns
      *     ({@link DuckDbUnsignedColumns})
      */
     public static ModelTablesJdbcSchema create(
@@ -109,13 +106,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
         Expression expression = Schemas.subSchemaExpression(parentSchema, name, JdbcSchema.class);
         JdbcConvention convention = JdbcConvention.of(dialect, expression, name);
         return new ModelTablesJdbcSchema(
-                dataSource,
-                dialect,
-                convention,
-                sourceTables(model),
-                engine == TargetEngine.MYSQL,
-                WarehouseTable.exposesCharAsVarchar(engine),
-                engine == TargetEngine.DUCKDB);
+                dataSource, dialect, convention, sourceTables(model), engine == TargetEngine.MYSQL, engine);
     }
 
     /**
@@ -233,12 +224,12 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             Lookup<Table> warehouse = warehouseTables(modelTables.get(fold(name)));
             Table table = warehouse == null ? null : warehouse.get(name);
             if (!(table instanceof TranslatableTable jdbcTable)) return table;
-            Map<String, SqlTypeName> columnTypes = typesUnsignedColumns && table instanceof JdbcTable t
+            Map<String, SqlTypeName> columnTypes = engine == TargetEngine.DUCKDB && table instanceof JdbcTable t
                     ? unsignedColumns.computeIfAbsent(
                             java.util.Arrays.asList(t.jdbcCatalogName, t.jdbcSchemaName, fold(t.jdbcTableName)),
                             k -> DuckDbUnsignedColumns.of(getDataSource(), t))
                     : Map.of();
-            return new WarehouseTable(jdbcTable, charAsVarchar, columnTypes);
+            return new WarehouseTable(jdbcTable, engine, columnTypes);
         }
 
         @Override

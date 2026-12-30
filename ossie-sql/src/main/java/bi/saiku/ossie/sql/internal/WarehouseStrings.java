@@ -54,7 +54,8 @@ final class WarehouseStrings {
     /** The dialect's {@code prepareUnparse} step for {@code engine}: {@code rex} as it is to be written. */
     static RexNode prepare(RexNode rex, TargetEngine engine) {
         if (engine == TargetEngine.OTHER) return rex;
-        RexNode guarded = StringCastGuard.prepare(CharPadding.prepare(CharComparison.prepare(rex)), engine);
+        RexNode shortened = VarcharLength.prepare(rex, engine);
+        RexNode guarded = StringCastGuard.prepare(CharPadding.prepare(CharComparison.prepare(shortened)), engine);
         RexNode prepared = NumericTruncation.prepare(DatetimeText.prepare(guarded, engine), engine);
         return engine == TargetEngine.MYSQL ? PadSpaceComparison.prepare(prepared) : prepared;
     }
