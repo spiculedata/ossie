@@ -17,4 +17,9 @@ class DuckDbArithmeticRoundTripTest extends ArithmeticRoundTripContract {
     protected String jdbcUrl() {
         return "jdbc:duckdb:" + dir.resolve("arith.duckdb").toAbsolutePath();
     }
+
+    @Override
+    protected String[] unsignedTypes() {
+        return new String[] {"UBIGINT", "UINTEGER"};
+    }
 }

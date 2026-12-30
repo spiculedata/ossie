@@ -87,8 +87,8 @@ class OssieSql2026PushdownTest {
         assertEquals("SELECT CAST(`A` AS DECIMAL(17, 6)) / `B` AS `R` FROM `T`", pushed("A / B", MYSQL, MY));
         // DuckDB divides by zero without an error, so the divisor is guarded (ArithmeticUnparse)
         assertEquals(
-                "SELECT CAST(\"A\" AS DECIMAL(12, 1)) / CASE WHEN (\"B\") = 0 AND (CAST(\"A\" AS DECIMAL(12, 1))) IS NOT NULL"
-                        + " THEN error('Division by zero') ELSE (\"B\") END AS \"R\" FROM \"T\"",
+                "SELECT COALESCE((CAST(\"A\" AS DECIMAL(12, 1))) / NULLIF((\"B\"), 0), CASE WHEN (\"A\") IS NOT NULL"
+                        + " AND (\"B\") IS NOT NULL THEN error('Division by zero') END) AS \"R\" FROM \"T\"",
                 pushed("A / B", DUCKDB, DUCK));
     }
 
@@ -96,8 +96,8 @@ class OssieSql2026PushdownTest {
     void bigintDividendWidensWithoutOverflowUnderTheEngineTypeSystem() {
         String expected = "SELECT CAST(\"BI\" AS DECIMAL(21, 1)) / \"B\" AS \"R\" FROM \"T\"";
         assertEquals(
-                "SELECT CAST(\"BI\" AS DECIMAL(21, 1)) / CASE WHEN (\"B\") = 0 AND (CAST(\"BI\" AS DECIMAL(21, 1))) IS NOT NULL"
-                        + " THEN error('Division by zero') ELSE (\"B\") END AS \"R\" FROM \"T\"",
+                "SELECT COALESCE((CAST(\"BI\" AS DECIMAL(21, 1))) / NULLIF((\"B\"), 0), CASE WHEN (\"BI\") IS NOT NULL"
+                        + " AND (\"B\") IS NOT NULL THEN error('Division by zero') END) AS \"R\" FROM \"T\"",
                 pushed("BI / B", DUCKDB, DUCK));
         assertEquals(expected, pushed("BI / B", POSTGRES, OssieSqlDialects.postgres(PostgresMetaData.create())));
         assertEquals(expected, pushed("BI / B", H2, OssieSqlDialects.H2));

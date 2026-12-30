@@ -34,4 +34,9 @@ class MySqlArithmeticRoundTripTest extends ArithmeticRoundTripContract {
     protected String doubleType() {
         return "DOUBLE";
     }
+
+    @Override
+    protected String[] unsignedTypes() {
+        return new String[] {"BIGINT UNSIGNED", "INT UNSIGNED"};
+    }
 }

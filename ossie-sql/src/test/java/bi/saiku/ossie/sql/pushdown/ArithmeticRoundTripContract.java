@@ -25,6 +25,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Consumer;
+import org.apache.calcite.runtime.Hook;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -69,6 +72,7 @@ public abstract class ArithmeticRoundTripContract {
               - {name: i, expression: {sql: "i"}}
               - {name: j, expression: {sql: "j"}}
               - {name: z, expression: {sql: "z"}}
+              - {name: z2, expression: {sql: "z2"}}
               - {name: dx, expression: {sql: "dx"}}
               - {name: dz, expression: {sql: "dz"}}
               - {name: f, expression: {sql: "f"}}
@@ -78,10 +82,13 @@ public abstract class ArithmeticRoundTripContract {
               - {name: i_div_z, expression: {sql: "i / z"}}
               - {name: dx_div_dz, expression: {sql: "dx / dz"}}
               - {name: f_div_fz, expression: {sql: "f / fz"}}
+              - {name: safe_ratio, expression: {sql: "CASE WHEN z2 <> 0 THEN i / z2 ELSE 0 END"}}
               metrics:
               - {name: max_xor, expression: {sql: "MAX(i ^ j)"}}
               - {name: sum_i_div_sum_z, expression: {sql: "SUM(i) / SUM(z)"}}
               - {name: sum_f_div_sum_fz, expression: {sql: "SUM(f) / SUM(fz)"}}
+              - {name: row_safe_sum, expression: {sql: "SUM(CASE WHEN z2 <> 0 THEN i / z2 END)"}}
+              - {name: row_safe_avg, expression: {sql: "AVG(CASE WHEN z2 <> 0 THEN f / z2 END)"}}
             """;
 
     private static final String LEGACY_DOC =
@@ -109,6 +116,14 @@ public abstract class ArithmeticRoundTripContract {
                 expression: {dialects: [{dialect: ANSI_SQL, expression: "SUM(arith_vals.i) / SUM(arith_vals.z)"}]}
               - name: sum_f_div_sum_fz
                 expression: {dialects: [{dialect: ANSI_SQL, expression: "SUM(arith_vals.f) / SUM(arith_vals.fz)"}]}
+              - name: row_safe_sum
+                expression:
+                  dialects:
+                  - {dialect: ANSI_SQL, expression: "SUM(CASE WHEN arith_vals.z2 <> 0 THEN arith_vals.i / arith_vals.z2 END)"}
+              - name: row_safe_avg
+                expression:
+                  dialects:
+                  - {dialect: ANSI_SQL, expression: "AVG(CASE WHEN arith_vals.z2 <> 0 THEN arith_vals.f / arith_vals.z2 END)"}
             """;
 
     /** XOR in raw SQL, in the shape Saiku sends (qualified, double-quoted identifiers). */
@@ -131,7 +146,33 @@ public abstract class ArithmeticRoundTripContract {
             "SELECT \"f\" / \"fz\" FROM \"arith_vals\"",
             "SELECT \"i\" / (\"z\" * 2) FROM \"arith_vals\"",
             "SELECT \"id\" FROM \"arith_vals\" WHERE \"i\" / \"z\" > 0",
-            "SELECT SUM(\"i\") / SUM(\"z\") FROM \"arith_vals\"");
+            "SELECT SUM(\"i\") / SUM(\"z\") FROM \"arith_vals\"",
+            // every row passes z = 0, so the division runs whichever conjunct a warehouse tests first
+            "SELECT \"id\" FROM \"arith_vals\" WHERE \"i\" / \"z\" <> 99 AND \"z\" = 0");
+
+    /**
+     * Divisions inside aggregates whose zero divisors (z2 of rows 1 and 4) a CASE or a FILTER keeps
+     * out. Calcite turns {@code AGG(CASE WHEN c THEN x END)} into {@code AGG(x) FILTER (WHERE c)}.
+     */
+    private static final String RAW_GUARDED_AGGREGATES = "SELECT"
+            + " SUM(CASE WHEN \"z2\" <> 0 THEN \"i\" / \"z2\" END),"
+            + " COUNT(CASE WHEN \"z2\" <> 0 THEN \"i\" / \"z2\" END),"
+            + " MAX(CASE WHEN \"z2\" <> 0 THEN \"f\" / \"z2\" END),"
+            + " AVG(CASE WHEN \"z2\" <> 0 THEN \"f\" / \"z2\" END),"
+            + " SUM(\"i\" / \"z2\") FILTER (WHERE \"z2\" <> 0),"
+            + " AVG(\"f\" / \"z2\") FILTER (WHERE \"z2\" <> 0),"
+            + " SUM(CASE WHEN \"z2\" > 0 THEN \"i\" / \"z2\" ELSE 0 END)"
+            + " FROM \"arith_vals\"";
+
+    /** The values of {@link #RAW_GUARDED_AGGREGATES}: rows 2 and 3 divide 7 / 2 and 5 / 3, -2.5 / 2 and 1.0 / 3. */
+    private static final double[] GUARDED_AGGREGATES = {
+        4, 2, 1.0 / 3, (-1.25 + 1.0 / 3) / 2, 4, (-1.25 + 1.0 / 3) / 2, 4
+    };
+
+    /** A division whose zero divisor the other conjunct or disjunct of a WHERE keeps out. */
+    private static final List<String> RAW_GUARDED_FILTERS = List.of(
+            "SELECT \"id\" FROM \"arith_vals\" WHERE \"i\" / \"z2\" <> 99 AND \"z2\" <> 0 ORDER BY \"id\"",
+            "SELECT \"id\" FROM \"arith_vals\" WHERE \"z2\" <> 0 AND \"i\" / \"z2\" <> 99 ORDER BY \"id\"");
 
     /** Raw SQL that divides a NULL dividend by zero: NULL, no error, as in standard SQL. */
     private static final String RAW_NULL_BY_ZERO = "SELECT \"t\".\"i\" / \"t\".\"z\", \"t\".\"dx\" / \"t\".\"dz\","
@@ -162,17 +203,22 @@ public abstract class ArithmeticRoundTripContract {
         return "DOUBLE PRECISION";
     }
 
+    /** The warehouse's unsigned BIGINT and INTEGER types, or null if it has none. */
+    protected String[] unsignedTypes() {
+        return null;
+    }
+
     @BeforeAll
     void seed() throws SQLException {
         try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
                 Statement st = c.createStatement()) {
             st.execute("DROP TABLE IF EXISTS arith_vals");
             st.execute("CREATE TABLE arith_vals (id INT, i INT, j INT, z INT, dx DECIMAL(10,2), dz DECIMAL(10,2), f "
-                    + doubleType() + ", fz " + doubleType() + ")");
-            st.execute("INSERT INTO arith_vals VALUES (1, -7, 2, 0, 2.50, 0.00, 2.5, 0.0)");
-            st.execute("INSERT INTO arith_vals VALUES (2, 7, -2, 0, -2.50, 0.00, -2.5, 0.0)");
-            st.execute("INSERT INTO arith_vals VALUES (3, 5, 3, 0, 1.00, 0.00, 1.0, 0.0)");
-            st.execute("INSERT INTO arith_vals VALUES (4, NULL, 3, 0, NULL, 0.00, NULL, 0.0)");
+                    + doubleType() + ", fz " + doubleType() + ", z2 INT)");
+            st.execute("INSERT INTO arith_vals VALUES (1, -7, 2, 0, 2.50, 0.00, 2.5, 0.0, 0)");
+            st.execute("INSERT INTO arith_vals VALUES (2, 7, -2, 0, -2.50, 0.00, -2.5, 0.0, 2)");
+            st.execute("INSERT INTO arith_vals VALUES (3, 5, 3, 0, 1.00, 0.00, 1.0, 0.0, 3)");
+            st.execute("INSERT INTO arith_vals VALUES (4, NULL, 3, 0, NULL, 0.00, NULL, 0.0, 0)");
         }
     }
 
@@ -333,6 +379,134 @@ public abstract class ArithmeticRoundTripContract {
         assertOnEveryRawPath(version, RAW_NULL_BY_ZERO, List.of(Arrays.asList(null, null, null, null)));
     }
 
+    // ---- divisions a CASE, FILTER or WHERE keeps from zero ----
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void rawSqlGuardedDivisionsInsideAggregatesDoNotFail(String version) throws Exception {
+        String doc = version.equals("0.3.0.dev0") ? CURRENT_DOC : LEGACY_DOC;
+        try (OssieEngine engine = engine(doc)) {
+            assertNumbers(GUARDED_AGGREGATES, rows(engine.executeSql(RAW_GUARDED_AGGREGATES)), "executeSql");
+            try (Connection c = engine.openConnection()) {
+                assertNumbers(GUARDED_AGGREGATES, rows(c, RAW_GUARDED_AGGREGATES), "openConnection");
+            }
+        }
+        try (Connection c = DriverManager.getConnection(factoryUrl(doc))) {
+            assertNumbers(GUARDED_AGGREGATES, rows(c, RAW_GUARDED_AGGREGATES), "OssieSchemaFactory");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void guardedDivisionInsideMetricDoesNotFail(String version) throws Exception {
+        boolean current = version.equals("0.3.0.dev0");
+        String prefix = current ? "arith_vals." : "";
+        try (OssieEngine engine = engine(current ? CURRENT_DOC : LEGACY_DOC)) {
+            OssieResult result = engine.execute(OssieQuery.builder()
+                    .factDataset("arith_vals")
+                    .values(prefix + "row_safe_sum")
+                    .values(prefix + "row_safe_avg")
+                    .build());
+            Map<String, Object> r = result.getRecords().get(0);
+            // 0.3: 7 / 2 + 5 / 3 in true division; legacy: integer division, 3 + 1
+            double sum = current ? 3.5 + 5.0 / 3 : 4;
+            assertEquals(sum, ((Number) r.get(prefix + "row_safe_sum")).doubleValue(), 1e-6, "row_safe_sum");
+            assertEquals((-1.25 + 1.0 / 3) / 2, ((Number) r.get(prefix + "row_safe_avg")).doubleValue(), 1e-6);
+            if (current) {
+                List<Object> ratios = column(engine.execute(byId("safe_ratio")), 1);
+                assertNumbers(new double[] {0, 3.5, 5.0 / 3, 0}, List.of(ratios), "safe_ratio");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void divisionGuardedByAnotherConditionDoesNotFail(String version) throws Exception {
+        // PostgreSQL and H2 test the cheaper conjunct first, whichever is written first
+        for (String sql : RAW_GUARDED_FILTERS) {
+            assertOnEveryRawPath(version, sql, List.of(List.of(2L), List.of(3L)));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"(", ""})
+    void pushedSqlGrowsLinearlyWithChainedDivisions(String nesting) throws Exception {
+        try (OssieEngine engine = engine(LEGACY_DOC)) {
+            int[] lengths = new int[3];
+            for (int k = 0; k < lengths.length; k++) {
+                lengths[k] = pushedSqlLength(engine, chainedDivisions(4 * (k + 1), !nesting.isEmpty()));
+            }
+            int first = lengths[1] - lengths[0];
+            int second = lengths[2] - lengths[1];
+            assertTrue(
+                    second <= first * 3 / 2 + 16,
+                    "pushed SQL for 4, 8 and 12 divisions is " + Arrays.toString(lengths) + " characters long");
+        }
+    }
+
+    @Test
+    void unsignedDividedBySignedIsNotIntegerDivision() throws Exception {
+        String[] types = unsignedTypes();
+        Assumptions.assumeTrue(types != null, "no unsigned types");
+        try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
+                Statement st = c.createStatement()) {
+            st.execute("DROP TABLE IF EXISTS arith_unsigned");
+            st.execute("CREATE TABLE arith_unsigned (id INT, u " + types[0] + ", ui " + types[1] + ", i INT)");
+            st.execute("INSERT INTO arith_unsigned VALUES (1, 7, 7, -2)");
+        }
+        // an unsigned operand is not one of Calcite's (signed) integer types: the warehouse divides
+        // exactly, as before, rather than with an integer division that rejects a negative quotient
+        String doc =
+                """
+                version: 0.2.0.dev0
+                semantic_model:
+                - name: Arith
+                  datasets:
+                  - name: arith_unsigned
+                    source: arith_unsigned
+                    primary_key: [id]
+                    fields:
+                    - name: id
+                      expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
+                """;
+        try (OssieEngine engine = engine(doc)) {
+            List<List<Object>> rows = rows(engine.executeSql("SELECT \"u\" / \"i\" FROM \"arith_unsigned\""));
+            assertNumbers(new double[] {-3.5}, rows, "unsigned / signed");
+        }
+    }
+
+    /** {@code i / j / j / ...} or {@code i / (j / (j / ...))} with {@code n} divisions. */
+    private static String chainedDivisions(int n, boolean nested) {
+        StringBuilder e = new StringBuilder(nested ? "\"j\"" : "\"i\"");
+        for (int k = 0; k < n; k++) {
+            e = nested ? new StringBuilder("\"j\" / (").append(e).append(")") : e.append(" / \"j\"");
+        }
+        if (nested) e = new StringBuilder("\"i\" / (").append(e).append(")");
+        return "SELECT " + e + " FROM \"arith_vals\" WHERE \"id\" < 4";
+    }
+
+    private static int pushedSqlLength(OssieEngine engine, String sql) throws Exception {
+        List<String> pushed = new ArrayList<>();
+        try (Hook.Closeable hook =
+                Hook.QUERY_PLAN.addThread((Consumer<Object>) plan -> pushed.add(String.valueOf(plan)))) {
+            engine.executeSql(sql).getRecords();
+        }
+        assertTrue(!pushed.isEmpty(), "no SQL was pushed for " + sql);
+        return pushed.stream().mapToInt(String::length).max().orElseThrow();
+    }
+
+    /** Each value of the single row in {@code rows} is the number in {@code expected}, to 1e-6. */
+    private static void assertNumbers(double[] expected, List<List<Object>> rows, String what) {
+        assertEquals(1, rows.size(), what + ": " + rows);
+        List<Object> actual = rows.get(0);
+        assertEquals(expected.length, actual.size(), what + ": " + actual);
+        for (int k = 0; k < expected.length; k++) {
+            Object v = actual.get(k);
+            assertTrue(v instanceof Number, what + " column " + (k + 1) + ": " + v);
+            assertEquals(expected[k], ((Number) v).doubleValue(), 1e-6, what + " column " + (k + 1) + ": " + actual);
+        }
+    }
+
     // ---- helpers ----
 
     private void assertOnEveryRawPath(String version, String sql, List<List<Object>> expected) throws Exception {
@@ -348,16 +522,19 @@ public abstract class ArithmeticRoundTripContract {
         }
     }
 
-    /** {@code action} fails, and some exception in its cause chain reports a division by zero. */
+    /**
+     * {@code action} fails, and the innermost exception, the one the warehouse driver (or Calcite)
+     * raised, reports a division by zero. Outer exceptions quote the pushed SQL, so they are not
+     * evidence.
+     */
     private static void assertDivisionByZero(Executable action, String what) {
         Throwable thrown = assertThrows(Throwable.class, action, what + " returned a value");
-        StringBuilder messages = new StringBuilder();
-        for (Throwable t = thrown; t != null; t = t.getCause()) {
-            messages.append(t.getMessage()).append(" | ");
-        }
+        Throwable root = thrown;
+        while (root.getCause() != null && root.getCause() != root) root = root.getCause();
+        String message = String.valueOf(root.getMessage()).toLowerCase(Locale.ROOT);
         assertTrue(
-                messages.toString().toLowerCase(Locale.ROOT).contains("division by zero"),
-                what + " failed without reporting a division by zero: " + messages);
+                message.contains("division by zero") || message.contains("/ by zero"),
+                what + " failed without reporting a division by zero: " + root);
     }
 
     private static OssieQuery byId(String field) {

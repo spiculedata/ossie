@@ -1,0 +1,259 @@
+/*
+ *   Copyright 2026 Spicule Ltd
+ *   Apache License, Version 2.0.
+ */
+package bi.saiku.ossie.sql.internal;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexLiteral;
+import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.sql.SqlBinaryOperator;
+import org.apache.calcite.sql.SqlCall;
+import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlNumericLiteral;
+import org.apache.calcite.sql.SqlOperator;
+import org.apache.calcite.sql.SqlSpecialOperator;
+import org.apache.calcite.sql.SqlWriter;
+import org.apache.calcite.sql.type.InferTypes;
+import org.apache.calcite.sql.type.OperandTypes;
+import org.apache.calcite.sql.type.ReturnTypes;
+import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
+
+/**
+ * Division on MySQL and DuckDB, written so that it gives Calcite's value or fails where Calcite's
+ * value does not exist (see {@link ArithmeticUnparse}).
+ *
+ * <p>A division {@code a / b} whose divisor is not a non-zero literal is written as
+ *
+ * <pre>COALESCE((a) OP NULLIF((b), 0), CASE WHEN x IS NOT NULL AND ... THEN &lt;error&gt; END)</pre>
+ *
+ * <p>where {@code OP} is MySQL's {@code DIV} or DuckDB's {@code //} (both truncate toward zero) when
+ * both operands have a signed integer type, otherwise {@code /}. The quotient is NULL exactly when
+ * {@code a} or {@code b} is NULL or {@code b} is zero, so the second argument, evaluated only then,
+ * raises the error when neither operand is NULL: a NULL operand still gives NULL, as in standard
+ * SQL. {@code a} and {@code b} are each written once, so nested divisions grow the SQL linearly.
+ * The {@code x} are the nullable leaves of {@code a} and {@code b}: an operand built only from
+ * {@code + - *}, division, XOR and numeric casts is NULL exactly when one of its leaves is, so
+ * {@code (i / j) / j} tests {@code i} and {@code j}, not a copy of {@code i / j}; any other
+ * operand is its own leaf. Operands that cannot be NULL need no test.
+ *
+ * <p>The error is DuckDB's {@code error('Division by zero')}. MySQL has no function that raises an
+ * error in a query; {@code GTID_SUBSET('Division by zero', '')} fails with "Malformed GTID set
+ * specification 'Division by zero'.", and MySQL evaluates it only when it is reached.
+ *
+ * <p>A guard does not see the condition of a surrounding CASE, FILTER or AND: those are kept
+ * around the division by {@link DivisionGuardRules} (CASE and FILTER in aggregates) and by writing
+ * the other conjuncts of an AND first ({@link #prepare}).
+ */
+final class DivisionGuard {
+
+    /** Text every division-by-zero error raised by a guard contains. */
+    static final String DIVISION_BY_ZERO = "Division by zero";
+
+    private static final String MYSQL_ERROR = "IF(GTID_SUBSET('" + DIVISION_BY_ZERO + "', ''), NULL, NULL)";
+
+    private static final String DUCKDB_ERROR = "error('" + DIVISION_BY_ZERO + "')";
+
+    /** MySQL's integer division, which truncates toward zero. */
+    static final SqlBinaryOperator MYSQL_DIV = integerDivision("DIV");
+
+    /** DuckDB's integer division, which truncates toward zero. */
+    static final SqlBinaryOperator DUCKDB_DIV = integerDivision("//");
+
+    private static final GuardedDivision MYSQL_GUARDED_DIV = new GuardedDivision("DIV", MYSQL_ERROR);
+    private static final GuardedDivision MYSQL_GUARDED_DIVIDE = new GuardedDivision("/", MYSQL_ERROR);
+    private static final GuardedDivision DUCKDB_GUARDED_DIV = new GuardedDivision("//", DUCKDB_ERROR);
+    private static final GuardedDivision DUCKDB_GUARDED_DIVIDE = new GuardedDivision("/", DUCKDB_ERROR);
+
+    private static final Set<SqlTypeName> SIGNED_INTEGERS =
+            Set.of(SqlTypeName.TINYINT, SqlTypeName.SMALLINT, SqlTypeName.INTEGER, SqlTypeName.BIGINT);
+
+    private DivisionGuard() {}
+
+    /**
+     * For {@code prepareUnparse} on MySQL ({@code mysql} true) or DuckDB: rewrites a DIVIDE call, and
+     * moves the conjuncts of an AND that divide after the others.
+     */
+    static RexNode prepare(RexNode rex, boolean mysql) {
+        if (!(rex instanceof RexCall call)) return rex;
+        if (call.getKind() == SqlKind.AND) return conjunctionDividingLast(call);
+        if (call.getKind() != SqlKind.DIVIDE || call.getOperands().size() != 2) return rex;
+        RexNode dividend = call.getOperands().get(0);
+        RexNode divisor = call.getOperands().get(1);
+        boolean integer = isSignedInteger(dividend.getType()) && isSignedInteger(divisor.getType());
+        if (isNonZeroLiteral(divisor)) {
+            if (!integer) return rex;
+            return new DivisionCall(call.getType(), mysql ? MYSQL_DIV : DUCKDB_DIV, call.getOperands());
+        }
+        Set<RexNode> leaves = new LinkedHashSet<>();
+        addNullableLeaves(dividend, leaves);
+        addNullableLeaves(divisor, leaves);
+        List<RexNode> operands = new ArrayList<>(List.of(dividend, divisor));
+        operands.addAll(leaves);
+        GuardedDivision op = mysql
+                ? (integer ? MYSQL_GUARDED_DIV : MYSQL_GUARDED_DIVIDE)
+                : (integer ? DUCKDB_GUARDED_DIV : DUCKDB_GUARDED_DIVIDE);
+        return new DivisionCall(call.getType(), op, operands);
+    }
+
+    /**
+     * Guards a division that reached SQL without passing {@link #prepare} (so no operand types or
+     * leaves are known: both operands are tested). Returns false, writing nothing, for anything else.
+     */
+    static boolean unparseUnprepared(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec, boolean mysql) {
+        if (!isUnguardedDivision(call)) return false;
+        SqlOperator op = call.getOperator();
+        GuardedDivision guarded = op == MYSQL_DIV || op == DUCKDB_DIV
+                ? (mysql ? MYSQL_GUARDED_DIV : DUCKDB_GUARDED_DIV)
+                : (mysql ? MYSQL_GUARDED_DIVIDE : DUCKDB_GUARDED_DIVIDE);
+        SqlNode dividend = call.operand(0);
+        SqlNode divisor = call.operand(1);
+        guarded.createCall(call.getParserPosition(), dividend, divisor, dividend, divisor)
+                .unparse(writer, leftPrec, rightPrec);
+        return true;
+    }
+
+    /**
+     * An AND whose conjuncts include a division, with the other conjuncts first, as PostgreSQL and H2
+     * order them by cost: MySQL tests conjuncts in the order written, so {@code i / z <> 99 AND z <>
+     * 0} would otherwise divide by zero where PostgreSQL and H2 do not. AND is commutative, so the
+     * result is unchanged.
+     */
+    private static RexNode conjunctionDividingLast(RexCall and) {
+        List<RexNode> ordered = new ArrayList<>();
+        List<RexNode> dividing = new ArrayList<>();
+        for (RexNode conjunct : and.getOperands()) {
+            (containsDivision(conjunct) ? dividing : ordered).add(conjunct);
+        }
+        if (ordered.isEmpty() || dividing.isEmpty()) return and;
+        ordered.addAll(dividing);
+        if (ordered.equals(and.getOperands())) return and;
+        return new DivisionCall(and.getType(), and.getOperator(), ordered);
+    }
+
+    private static boolean containsDivision(RexNode node) {
+        if (!(node instanceof RexCall call)) return false;
+        if (call.getKind() == SqlKind.DIVIDE
+                && !isNonZeroLiteral(call.getOperands().get(1))) return true;
+        return call.getOperands().stream().anyMatch(DivisionGuard::containsDivision);
+    }
+
+    /** A plain division whose divisor is not a non-zero literal. */
+    private static boolean isUnguardedDivision(SqlCall call) {
+        SqlOperator op = call.getOperator();
+        if (call.operandCount() != 2) return false;
+        if (call.getKind() != SqlKind.DIVIDE && op != MYSQL_DIV && op != DUCKDB_DIV) return false;
+        return !(call.operand(1) instanceof SqlNumericLiteral lit
+                && lit.getValueAs(BigDecimal.class).signum() != 0);
+    }
+
+    private static boolean isSignedInteger(RelDataType type) {
+        return SIGNED_INTEGERS.contains(type.getSqlTypeName());
+    }
+
+    private static boolean isNonZeroLiteral(RexNode node) {
+        if (!(node instanceof RexLiteral lit) || lit.isNull() || !SqlTypeUtil.isNumeric(lit.getType())) return false;
+        BigDecimal value = lit.getValueAs(BigDecimal.class);
+        return value != null && value.signum() != 0;
+    }
+
+    /**
+     * Adds to {@code out} the nullable leaves of {@code node}: it is NULL exactly when one of them is.
+     */
+    private static void addNullableLeaves(RexNode node, Set<RexNode> out) {
+        if (!node.getType().isNullable()) return;
+        if (node instanceof RexCall call && isNullOnlyFromOperands(call)) {
+            for (RexNode operand : call.getOperands()) addNullableLeaves(operand, out);
+            return;
+        }
+        out.add(node);
+    }
+
+    /** A call that is NULL if and only if one of its operands is (or that fails). */
+    private static boolean isNullOnlyFromOperands(RexCall call) {
+        return switch (call.getKind()) {
+            case PLUS, MINUS, TIMES, DIVIDE, MINUS_PREFIX, PLUS_PREFIX, BITXOR -> true;
+            case CAST ->
+                SqlTypeUtil.isNumeric(call.getType())
+                        && SqlTypeUtil.isNumeric(call.getOperands().get(0).getType());
+            default -> false;
+        };
+    }
+
+    private static SqlBinaryOperator integerDivision(String name) {
+        return new SqlBinaryOperator(
+                name,
+                SqlKind.OTHER,
+                60,
+                true,
+                ReturnTypes.ARG0_NULLABLE,
+                InferTypes.FIRST_KNOWN,
+                OperandTypes.EXACT_NUMERIC_EXACT_NUMERIC);
+    }
+
+    /**
+     * Operands: the dividend, the divisor, then the leaves that must not be NULL for a zero divisor
+     * to raise the error.
+     */
+    private static final class GuardedDivision extends SqlSpecialOperator {
+        private final String operator;
+        private final String error;
+
+        GuardedDivision(String operator, String error) {
+            super("GUARDED_DIVISION", SqlKind.OTHER, 100);
+            this.operator = operator;
+            this.error = error;
+        }
+
+        @Override
+        public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+            SqlWriter.Frame coalesce = writer.startFunCall("COALESCE");
+            SqlWriter.Frame quotient = writer.startList("", "");
+            parenthesized(writer, call.operand(0));
+            writer.sep(operator);
+            SqlWriter.Frame nullif = writer.startFunCall("NULLIF");
+            parenthesized(writer, call.operand(1));
+            writer.sep(",", true);
+            writer.literal("0");
+            writer.endFunCall(nullif);
+            writer.endList(quotient);
+            writer.sep(",", true);
+            if (call.operandCount() == 2) {
+                writer.literal(error);
+            } else {
+                writer.keyword("CASE WHEN");
+                for (int k = 2; k < call.operandCount(); k++) {
+                    if (k > 2) writer.keyword("AND");
+                    parenthesized(writer, call.operand(k));
+                    writer.keyword("IS NOT NULL");
+                }
+                writer.keyword("THEN");
+                writer.literal(error);
+                writer.keyword("END");
+            }
+            writer.endFunCall(coalesce);
+        }
+    }
+
+    /** Writes {@code operand} in parentheses, so no warehouse precedence splits it. */
+    static void parenthesized(SqlWriter writer, SqlNode operand) {
+        SqlWriter.Frame frame = writer.startList("(", ")");
+        operand.unparse(writer, 0, 0);
+        writer.endList(frame);
+    }
+
+    /** A call of another operator with the type and operands given, for {@code prepareUnparse}. */
+    private static final class DivisionCall extends RexCall {
+        DivisionCall(RelDataType type, SqlOperator operator, List<? extends RexNode> operands) {
+            super(type, operator, operands);
+        }
+    }
+}
