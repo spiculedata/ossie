@@ -100,7 +100,7 @@ class SimilarToUnparseTest {
 
     @Test
     void duckDbWritesRegexpFullMatch() throws Exception {
-        for (SqlDialect dialect : new SqlDialect[] {OssieSqlDialects.DUCKDB, OssieSqlDialects.DUCKDB_LEGACY}) {
+        for (SqlDialect dialect : new SqlDialect[] {OssieSqlDialects.DUCKDB, OssieSqlDialects.LEGACY_DUCKDB}) {
             assertEquals("REGEXP_FULL_MATCH(\"A\", 'a\\\\_')", unparse("a SIMILAR TO 'a\\!_' ESCAPE '!'", dialect));
             assertEquals("NOT REGEXP_FULL_MATCH(\"A\", 'x(?s:.*)')", unparse("a NOT SIMILAR TO 'x%'", dialect));
             assertThrows(UnsupportedOperationException.class, () -> unparse("a SIMILAR TO b", dialect));

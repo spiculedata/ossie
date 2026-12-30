@@ -18,6 +18,7 @@ import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
 import org.apache.calcite.sql.fun.SqlLibraryOperators;
@@ -120,16 +121,23 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
     /**
      * {@code FLOOR(d TO WEEK)} starts weeks on Sunday, as Calcite's does ({@link WeekStart}); {@code
-     * ^}, integer division and division by zero as {@link ArithmeticUnparse} writes them.
+     * ^}, integer division and division by zero as {@link ArithmeticUnparse} writes them; narrowing
+     * integer casts range-checked ({@link MysqlIntegerCasts}).
      */
     @Override
     public RexNode prepareUnparse(RexNode rex) {
         return ArithmeticUnparse.prepare(
-                WeekStart.prepare(TargetEngine.MYSQL, super.prepareUnparse(rex)), ArithmeticUnparse.Style.MYSQL);
+                MysqlIntegerCasts.prepare(WeekStart.prepare(TargetEngine.MYSQL, super.prepareUnparse(rex))),
+                ArithmeticUnparse.Style.MYSQL);
     }
 
     @Override
     public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+        SqlSelect grouped = call instanceof SqlSelect select ? GuardedGroupKeyOrdering.rewritten(select) : null;
+        if (grouped != null) {
+            super.unparseCall(writer, grouped, leftPrec, rightPrec);
+            return;
+        }
         if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, ArithmeticUnparse.Style.MYSQL)) return;
         if (call.getOperator() == SqlStdOperatorTable.CONCAT) {
             SqlLibraryOperators.CONCAT_FUNCTION
