@@ -25,6 +25,7 @@ import java.util.concurrent.ConcurrentMap;
 import javax.sql.DataSource;
 import org.apache.calcite.adapter.jdbc.JdbcConvention;
 import org.apache.calcite.adapter.jdbc.JdbcSchema;
+import org.apache.calcite.adapter.jdbc.JdbcTable;
 import org.apache.calcite.linq4j.tree.Expression;
 import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.schema.Schemas;
@@ -34,6 +35,7 @@ import org.apache.calcite.schema.lookup.IgnoreCaseLookup;
 import org.apache.calcite.schema.lookup.LikePattern;
 import org.apache.calcite.schema.lookup.Lookup;
 import org.apache.calcite.sql.SqlDialect;
+import org.apache.calcite.sql.type.SqlTypeName;
 
 /**
  * The hidden warehouse sub-schema ({@code __<model>_jdbc}) the Ossie datasets read from,
@@ -60,6 +62,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
     private final boolean qualifierNamesCatalog;
     private final ConcurrentMap<List<String>, Optional<JdbcSchema>> qualifiedSchemas = new ConcurrentHashMap<>();
     private final boolean charAsVarchar;
+    private final boolean typesUnsignedColumns;
+    private final Map<List<String>, Map<String, SqlTypeName>> unsignedColumns = new ConcurrentHashMap<>();
     private final Lookup<Table> tables = new ModelTablesLookup();
 
     private ModelTablesJdbcSchema(
@@ -68,12 +72,14 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             JdbcConvention convention,
             Map<String, List<String>> modelTables,
             boolean qualifierNamesCatalog,
-            boolean charAsVarchar) {
+            boolean charAsVarchar,
+            boolean typesUnsignedColumns) {
         super(dataSource, dialect, convention, null, null);
         this.modelTables = modelTables;
         this.convention = convention;
         this.qualifierNamesCatalog = qualifierNamesCatalog;
         this.charAsVarchar = charAsVarchar;
+        this.typesUnsignedColumns = typesUnsignedColumns;
     }
 
     /**
@@ -85,7 +91,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
      * @param documentVersion the Ossie document's {@code version} (the tables of every version are
      *     read only on connections with {@link OssieTypeSystem}, see {@link WarehouseTable})
      * @param engine the warehouse, which decides how {@code CHAR} columns are exposed ({@link
-     *     WarehouseTable#exposesCharAsVarchar})
+     *     WarehouseTable#exposesCharAsVarchar}) and, on DuckDB, the types of unsigned columns
+     *     ({@link DuckDbUnsignedColumns})
      */
     public static ModelTablesJdbcSchema create(
             SchemaPlus parentSchema,
@@ -103,7 +110,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
                 convention,
                 sourceTables(model),
                 engine == TargetEngine.MYSQL,
-                WarehouseTable.exposesCharAsVarchar(engine));
+                WarehouseTable.exposesCharAsVarchar(engine),
+                engine == TargetEngine.DUCKDB);
     }
 
     /**
@@ -220,7 +228,13 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             if (!isModelTable(name)) return null;
             Lookup<Table> warehouse = warehouseTables(modelTables.get(fold(name)));
             Table table = warehouse == null ? null : warehouse.get(name);
-            return table instanceof TranslatableTable jdbcTable ? new WarehouseTable(jdbcTable, charAsVarchar) : table;
+            if (!(table instanceof TranslatableTable jdbcTable)) return table;
+            Map<String, SqlTypeName> columnTypes = typesUnsignedColumns && table instanceof JdbcTable t
+                    ? unsignedColumns.computeIfAbsent(
+                            java.util.Arrays.asList(t.jdbcCatalogName, t.jdbcSchemaName, fold(t.jdbcTableName)),
+                            k -> DuckDbUnsignedColumns.of(getDataSource(), t))
+                    : Map.of();
+            return new WarehouseTable(jdbcTable, charAsVarchar, columnTypes);
         }
 
         @Override

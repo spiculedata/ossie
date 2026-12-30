@@ -57,6 +57,10 @@ import org.slf4j.LoggerFactory;
  * <p>{@code EXTRACT(WEEK FROM d)} is written as {@code WEEK(d, 3)}, the ISO 8601 week number
  * Calcite computes; MySQL's own {@code EXTRACT(WEEK)} starts weeks on Sunday and counts from 0
  * ({@link DatePartUnparse}).
+ *
+ * <p>{@code ^}, integer division and division by zero are written as {@link ArithmeticUnparse}
+ * describes: XOR as a signed {@code ^}, integer division as {@code DIV}, and a divisor that may be
+ * zero guarded so that the query fails instead of returning NULL.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -109,14 +113,19 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
         }
     }
 
-    /** {@code FLOOR(d TO WEEK)} starts weeks on Sunday, as Calcite's does ({@link WeekStart}). */
+    /**
+     * {@code FLOOR(d TO WEEK)} starts weeks on Sunday, as Calcite's does ({@link WeekStart}); {@code
+     * ^}, integer division and division by zero as {@link ArithmeticUnparse} writes them.
+     */
     @Override
     public RexNode prepareUnparse(RexNode rex) {
-        return WeekStart.prepare(TargetEngine.MYSQL, super.prepareUnparse(rex));
+        return ArithmeticUnparse.prepare(
+                WeekStart.prepare(TargetEngine.MYSQL, super.prepareUnparse(rex)), ArithmeticUnparse.Style.MYSQL);
     }
 
     @Override
     public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+        if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, ArithmeticUnparse.Style.MYSQL)) return;
         if (call.getOperator() == SqlStdOperatorTable.CONCAT) {
             SqlLibraryOperators.CONCAT_FUNCTION
                     .createCall(call.getParserPosition(), concatOperands(call))

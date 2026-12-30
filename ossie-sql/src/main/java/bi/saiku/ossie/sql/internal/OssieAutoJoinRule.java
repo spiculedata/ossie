@@ -119,12 +119,16 @@ public final class OssieAutoJoinRule {
     static void installPlannerHook() {
         if (!HOOK_INSTALLED.compareAndSet(false, true)) return;
         Hook.PLANNER.add((Consumer<Object>) planner -> {
-            if (planner instanceof RelOptPlanner relOptPlanner) WindowRuleWorkaround.apply(relOptPlanner);
+            if (planner instanceof RelOptPlanner relOptPlanner) {
+                WindowRuleWorkaround.apply(relOptPlanner);
+                DivisionGuardRules.apply(relOptPlanner);
+            }
         });
         Hook.PROGRAM.add((Consumer<Holder<Program>>) holder -> {
             Program rest = holder.get() == null ? Programs.standard() : holder.get();
             holder.set(Programs.sequence(PROGRAM, rest));
         });
+        Hook.PROGRAM.add((Consumer<Holder<Program>>) DivisionGuardRules::wrapProgram);
         AutoJoinGuard.install();
     }
 
