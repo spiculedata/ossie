@@ -120,7 +120,7 @@ public final class OssieConnections implements AutoCloseable {
         ModelTablesJdbcSchema warehouse = ModelTablesJdbcSchema.create(
                 detachedRoot,
                 warehouseName,
-                pool,
+                DuckDbTimestampTzReads.wrapIfDuckDb(pool, jdbcUrl),
                 dialect(),
                 model,
                 documentVersion,
