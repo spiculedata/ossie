@@ -61,7 +61,12 @@ import org.yaml.snakeyaml.error.YAMLException;
  * <p><b>Rejected documents.</b> Reading throws {@link IOException} for a repeated YAML key, a
  * document over {@link #MAX_DOCUMENT_CODE_POINTS}, a relationship whose {@code from_columns} and
  * {@code to_columns} differ in length, and two datasets of one model whose names differ only in
- * case: each of these has no single meaning.
+ * case: each of these has no single meaning. A {@code 0.3.0.dev0} document is also rejected when it
+ * breaks a name or reference rule of the specification: a field and a dataset metric of one name,
+ * names that differ only in case, a key or relationship naming something that is not a field, a
+ * relationship to an undeclared dataset, two relationships of one name. A legacy document gets an
+ * {@link OssieDocumentChecks#INVALID_MODEL} warning for each instead, as earlier releases read it.
+ * See {@link OssieDocumentChecks}.
  */
 public final class OssieYamlReader {
 
@@ -139,7 +144,12 @@ public final class OssieYamlReader {
 
     private OssieDocument readTree(TreeSource source) throws IOException {
         OssieDocument doc = bind(parse(source));
-        OssieDocumentChecks.check(doc);
+        List<OssieWarning> problems = OssieDocumentChecks.check(doc);
+        if (!problems.isEmpty()) {
+            List<OssieWarning> warnings = new ArrayList<>(doc.getReadWarnings());
+            warnings.addAll(problems);
+            doc.setReadWarnings(warnings);
+        }
         return doc;
     }
 

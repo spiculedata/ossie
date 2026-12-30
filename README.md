@@ -234,6 +234,33 @@ toward that limit, not comments, and Jackson's 20M-character string
 limit does not apply to YAML input, so treat the limit as protection
 against oversized models, not as a cap on raw input size.
 
+A `0.3.0.dev0` document is also rejected when it breaks a name or
+reference rule of the specification: a field and a dataset metric of
+one dataset with the same name (they share one namespace); two fields,
+dataset metrics, model metrics or relationships with the same name; a
+`primary_key` or `unique_keys` entry that is not a field of the dataset
+or names a field twice (entries compare ignoring case, as the spec
+says); a relationship whose `from`/`to` is not a declared dataset or
+whose `from_columns`/`to_columns` are not fields of it. On top of the
+specification, this engine also rejects field, dataset-metric and
+model-metric names that differ only in case (including a field and a
+metric of one dataset): it resolves names ignoring case, so one of them
+would be unreachable. The error names each problem and where it is.
+
+Other documents are still read, as earlier releases read them: legacy
+versions (`0.1.x`, `0.2.0.dev0`), and legacy-shaped documents with a
+version this library does not list. Each such problem becomes an
+`INVALID_MODEL` read warning, and their keys and relationship columns
+may name source columns, as those versions allowed.
+`OssieEngine.builder().semanticModel(doc)` applies the same checks to
+a document built in code: a `0.3.0.dev0` document that breaks them
+throws `IllegalArgumentException`; for any other document the problems
+are logged at WARN (apart from those the reader already recorded as
+read warnings), and a legacy document whose dataset names differ only
+in case is logged too rather than rejected.
+
+Compatibility:
+
 - **JDK** — 21+.
 - **dbt Core** — reads `target/osi_document.json` from dbt 1.12 and up
   verbatim.
