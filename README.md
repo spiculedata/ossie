@@ -666,7 +666,7 @@ expression for the target engine (detected from the JDBC URL) before Calcite pla
 | Rule | Postgres | MySQL | DuckDB | H2 |
 | --- | --- | --- | --- | --- |
 | `/` is true division | dividend × `1.0` | dividend × `1.000000` (see below) | dividend × `1.0` | dividend × `1.0` |
-| `ROUND` half away from zero | spec equivalent (`SIGN`/`FLOOR`) | spec equivalent | native | native |
+| `ROUND` half away from zero, of the decimal value (see below) | `NUMERIC` | `DECIMAL(65, 30)` | native or `DECIMAL(38, s)` | native |
 | `GREATEST`/`LEAST` NULL if any argument is NULL | `CASE` | `CASE` | `CASE` | `CASE` |
 | `DAYOFWEEK` is ISO (Mon 1 .. Sun 7): `DAYOFWEEK(d)`, `EXTRACT`, `DATE_PART` | `EXTRACT(ISODOW)` | shifted `DAYOFWEEK()` | `EXTRACT(ISODOW)` | `EXTRACT(ISODOW)` |
 | `DATE_TRUNC(part, d)`, weeks start on Monday, operand's type kept | `DATE_TRUNC` | `DATE_FORMAT` (ISO `%x%v` weeks; quarter from the year's start) | `time_bucket` (see below) | `DATE_TRUNC` (`ISO_WEEK`) |
@@ -679,6 +679,25 @@ the dividend, so its dividend gets six places (Calcite pushes `CAST(x AS DECIMAL
 `month`, `week`, `day`, `hour`, `minute` and `second` as a string literal; any other part is
 rejected. It is rewritten to Calcite's `FLOOR(d TO unit)`, which each pushdown dialect prints as
 the warehouse's truncation.
+
+`ROUND` and DECIMAL quotients give Calcite's answer on every engine, or fail with an error:
+
+- `ROUND(x, d)` of a DOUBLE rounds the shortest decimal form of `x` (the digits Java prints),
+  half away from zero, so `ROUND(1.005, 2)` is `1.01` and `ROUND(2.675, 2)` is `2.68`, although
+  the binary DOUBLE nearest 1.005 is slightly below it. Postgres rounds `CAST(CAST(x AS TEXT) AS
+  NUMERIC)`. MySQL and MariaDB round `CAST(x AS DECIMAL(65, 30))`; a column or literal `x` above
+  10^(16 − d) is returned unchanged (it has no digits below the d-th place). DuckDB uses its own
+  `ROUND` where that is exact (`|x|·10^d` below 10^15 and not near a tie) and otherwise a
+  DECIMAL(38, s) that holds `x` exactly. NULL gives NULL, also for NULL places.
+- A DECIMAL quotient has the scale Calcite gives it, rounded half away from zero. DuckDB computes
+  it exactly in HUGEINT; Postgres, MySQL and H2 divide a widened dividend natively.
+- Known errors, never wrong values: on MySQL / MariaDB, `ROUND` of a DOUBLE expression that is not
+  a column or literal fails at more than 12 places, or from about 8.3 × 10^34; `ROUND` of a value
+  below 10^-13 to more than 12 places fails. On DuckDB, `ROUND` of a value below 10^-20 to 20 or
+  more places, and of a value from 10^38 to fewer than −21 places, fails.
+- A quotient nested inside another is rounded to its own scale first, and that scale follows
+  each engine's DECIMAL rules, so digits beyond the intermediate scale of `a / b / c` can differ
+  by engine.
 
 DuckDB's own `date_trunc` turns the date parts of a TIMESTAMP into a DATE and the clock parts of a
 DATE into a TIMESTAMP, so the DuckDB pushdown picks its form by the operand's type:

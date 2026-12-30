@@ -40,8 +40,9 @@ class MariaDbDivisionGuardTest {
                 "SELECT COALESCE((`X`) / NULLIF((`B`), 0), CASE WHEN (`X`) IS NOT NULL AND (`B`) IS NOT NULL THEN "
                         + typed("DOUBLE") + " END) AS `R` FROM `T`",
                 PushdownSql.select("X / B", dialect));
+        // the dividend gets the quotient's scale first (NumericUnparse), then the divisor is guarded
         assertEquals(
-                "SELECT COALESCE((`DX`) / NULLIF((`B`), 0), CASE WHEN (`DX`) IS NOT NULL AND (`B`) IS NOT NULL THEN "
+                "SELECT COALESCE((`DX` * 1.00000000000000) / NULLIF((`B`), 0), CASE WHEN (`DX`) IS NOT NULL AND (`B`) IS NOT NULL THEN "
                         + typed("DECIMAL(21, 14)") + " END) AS `R` FROM `T`",
                 PushdownSql.select("DX / B", dialect));
     }

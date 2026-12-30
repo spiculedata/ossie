@@ -53,6 +53,9 @@ import org.slf4j.LoggerFactory;
  * NO_BACKSLASH_ESCAPES} it has none (and rejects {@code ESCAPE ''}), so the {@code LIKE} is left as
  * is.
  *
+ * <p>DECIMAL quotients keep their scale and {@code ROUND} of a DOUBLE breaks ties half away from
+ * zero ({@link NumericUnparse}).
+ *
  * <p>{@code ^}, integer division and division by zero are written as {@link ArithmeticUnparse}
  * describes: XOR as a signed {@code ^}, integer division as {@code DIV}, and a divisor that may be
  * zero guarded so that the query fails instead of returning NULL.
@@ -110,7 +113,8 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
     @Override
     public RexNode prepareUnparse(RexNode rex) {
-        return ArithmeticUnparse.prepare(super.prepareUnparse(rex), ArithmeticUnparse.Style.MYSQL);
+        RexNode numeric = NumericUnparse.mysqlPrepare(super.prepareUnparse(rex));
+        return ArithmeticUnparse.prepare(numeric, ArithmeticUnparse.Style.MYSQL);
     }
 
     @Override

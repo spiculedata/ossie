@@ -5,7 +5,6 @@
 package bi.saiku.ossie.sql.semantics;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import bi.saiku.ossie.sql.OssieEngine;
@@ -54,8 +53,10 @@ class TranslatorSeamTest {
     @Test
     void portableMetricIsRewrittenForTheTargetEngine() throws Exception {
         String sql = compile("jdbc:postgresql://localhost/none", "portable_avg");
-        assertFalse(sql.contains("ROUND("), sql);
+        // '/' becomes true division; ROUND stays, as the Postgres pushdown dialect writes a ROUND
+        // of a DOUBLE half away from zero itself (and a DECIMAL's ROUND already is)
         assertTrue(sql.contains("* 1.0"), sql);
+        assertTrue(sql.contains("ROUND("), sql);
     }
 
     @Test

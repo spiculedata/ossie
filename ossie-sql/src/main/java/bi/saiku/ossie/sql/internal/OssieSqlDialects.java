@@ -12,6 +12,7 @@ import java.util.List;
 import org.apache.calcite.config.NullCollation;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
+import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlBasicTypeNameSpec;
 import org.apache.calcite.sql.SqlCall;
@@ -66,8 +67,10 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * <p>The other dialects are used for {@code 0.3.0.dev0} documents only ({@link
  * PortableExpressions#usesOssieSemantics}), where every expression is OSSIE_SQL_2026. A legacy
  * document of any version keeps the dialects it had before (Calcite's Postgres dialect for DuckDB,
- * Calcite's auto-detection otherwise) and its SQL pushes down unchanged, MySQL's string literals
- * and {@code LIKE} apart.
+ * Calcite's auto-detection otherwise) and its SQL pushes down unchanged, apart from MySQL's string
+ * literals, {@code LIKE}, and the numeric forms of {@link NumericUnparse} on DuckDB, Postgres and
+ * MySQL: DECIMAL quotients that keep their scale and {@code ROUND} of a DOUBLE half away from zero,
+ * so that they return the values Calcite's types describe.
  *
  * <p>On Postgres, H2 and MySQL, for documents of every version, a {@code LIKE} without {@code
  * ESCAPE} is written with {@code ESCAPE ''} ({@link LikeEscapeUnparse}): those warehouses read a
@@ -76,7 +79,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *
  * <p>On DuckDB, H2, Postgres and MySQL, for documents of every version, {@code ^} (bitwise XOR),
  * integer division and division by zero are written so the warehouse gives Calcite's value or an
- * error ({@link ArithmeticUnparse}). Legacy DuckDB documents therefore use {@link #DUCKDB_LEGACY},
+ * error ({@link ArithmeticUnparse}). Legacy DuckDB documents therefore use {@link #LEGACY_DUCKDB},
  * Calcite's stock Postgres dialect with that change only.
  */
 public final class OssieSqlDialects {
@@ -96,8 +99,7 @@ public final class OssieSqlDialects {
                     .withDataTypeSystem(POSTGRES_TYPES)) {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
-                    RexNode prepared = DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex));
-                    return ArithmeticUnparse.prepare(prepared, Style.DUCKDB);
+                    return duckDbArithmetic(DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex)));
                 }
 
                 @Override
@@ -115,12 +117,13 @@ public final class OssieSqlDialects {
 
     /**
      * DuckDB for legacy documents: Calcite's stock Postgres dialect, which legacy documents have
-     * always used for DuckDB, with only the arithmetic of {@link ArithmeticUnparse}.
+     * always used for DuckDB, with exact DECIMAL quotients ({@link NumericUnparse}) and the arithmetic
+     * of {@link ArithmeticUnparse}.
      */
-    static final SqlDialect DUCKDB_LEGACY = new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT) {
+    public static final SqlDialect LEGACY_DUCKDB = new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT) {
         @Override
         public RexNode prepareUnparse(RexNode rex) {
-            return ArithmeticUnparse.prepare(super.prepareUnparse(rex), Style.DUCKDB);
+            return duckDbArithmetic(super.prepareUnparse(rex));
         }
 
         @Override
@@ -161,6 +164,18 @@ public final class OssieSqlDialects {
     private OssieSqlDialects() {}
 
     /**
+     * DuckDB's numeric forms ({@link NumericUnparse}) and arithmetic ({@link ArithmeticUnparse}). A
+     * DECIMAL quotient is computed exactly, NULL for a zero divisor, and that quotient is guarded
+     * against division by zero ({@link DivisionGuard#guardQuotient}).
+     */
+    private static RexNode duckDbArithmetic(RexNode rex) {
+        RexNode numeric = NumericUnparse.duckDbPrepare(rex);
+        if (numeric == rex) return ArithmeticUnparse.prepare(rex, Style.DUCKDB);
+        if (rex.getKind() == SqlKind.DIVIDE) return DivisionGuard.guardQuotient((RexCall) rex, numeric);
+        return numeric;
+    }
+
+    /**
      * Dialect factory for a warehouse JDBC URL (engine detected by {@link TargetEngine#fromJdbcUrl})
      * and the Ossie document version it serves.
      */
@@ -168,7 +183,7 @@ public final class OssieSqlDialects {
         TargetEngine engine = TargetEngine.fromJdbcUrl(jdbcUrl);
         if (!PortableExpressions.usesOssieSemantics(documentVersion)) {
             return switch (engine) {
-                case DUCKDB -> metaData -> DUCKDB_LEGACY;
+                case DUCKDB -> metaData -> LEGACY_DUCKDB;
                 case MYSQL -> OssieMysqlSqlDialect::create;
                 case POSTGRES -> OssieSqlDialects::legacyPostgres;
                 case H2 -> OssieSqlDialects::legacyH2;
@@ -228,8 +243,9 @@ public final class OssieSqlDialects {
     }
 
     /**
-     * What Calcite's auto-detection builds for Postgres, with 38-digit DECIMAL casts and {@code LIKE}
-     * written without a default escape ({@link LikeEscapeUnparse}).
+     * What Calcite's auto-detection builds for Postgres, with 38-digit DECIMAL casts, {@code LIKE}
+     * written without a default escape ({@link LikeEscapeUnparse}) and the numeric forms of {@link
+     * NumericUnparse}.
      */
     public static SqlDialect postgres(DatabaseMetaData metaData) {
         return postgresNoLikeEscape(SqlDialects.createContext(metaData).withDataTypeSystem(POSTGRES_TYPES));
@@ -237,7 +253,8 @@ public final class OssieSqlDialects {
 
     /**
      * Legacy documents on Postgres: what Calcite's auto-detection builds ({@link
-     * SqlDialectFactoryImpl}), with {@code LIKE} written without a default escape.
+     * SqlDialectFactoryImpl}), with {@code LIKE} written without a default escape and the numeric
+     * forms of {@link NumericUnparse}.
      */
     static SqlDialect legacyPostgres(DatabaseMetaData metaData) {
         return postgresNoLikeEscape(
@@ -264,8 +281,18 @@ public final class OssieSqlDialects {
         };
     }
 
+    /**
+     * Calcite's Postgres dialect with {@code context}, {@code LIKE} written without a default
+     * escape, DECIMAL quotients that keep their scale and {@code ROUND} of a DOUBLE half away from
+     * zero ({@link NumericUnparse}).
+     */
     private static SqlDialect postgresNoLikeEscape(SqlDialect.Context context) {
         return new PostgresqlSqlDialect(context) {
+            @Override
+            public RexNode prepareUnparse(RexNode rex) {
+                return NumericUnparse.postgresPrepare(super.prepareUnparse(rex));
+            }
+
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                 if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
