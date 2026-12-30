@@ -28,4 +28,10 @@ class PostgresConcatRoundTripTest extends ConcatRoundTripContract {
     protected String password() {
         return db.password();
     }
+
+    /** Postgres drops a bpchar's pad when concatenating it; Ossie keeps it, as standard SQL does. */
+    @Override
+    protected String paddedCharColumn() {
+        return "RPAD(c, 5, ' ')";
+    }
 }

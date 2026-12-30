@@ -13,6 +13,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
@@ -105,6 +106,11 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
                     e.getMessage());
             return true;
         }
+    }
+
+    @Override
+    public RexNode prepareUnparse(RexNode rex) {
+        return WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.MYSQL);
     }
 
     @Override

@@ -5,18 +5,20 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlWriter;
 
 /**
  * String operations written so that each warehouse returns Calcite's (standard SQL) value, or fails,
  * where its native function would return a different value without an error. Used by the pushdown
- * dialects of H2, DuckDB and MySQL for documents of every version; Postgres already follows the
- * standard for these operations.
+ * dialects of H2, DuckDB, MySQL and Postgres for documents of every version.
  *
  * <ul>
- *   <li>{@code SUBSTRING} with a start of zero or less, or a negative length ({@link
- *       SubstringUnparse}).
+ *   <li>{@code SUBSTRING} with a start of zero or less, or a negative length, on H2, DuckDB and
+ *       MySQL ({@link SubstringUnparse}); Postgres follows the standard.
+ *   <li>The trailing pad of CHAR(n) values inside expressions, on every warehouse, and DuckDB's
+ *       {@code CAST(x AS CHAR(n))} ({@link CharPadding}).
  * </ul>
  */
 final class WarehouseStrings {
@@ -30,8 +32,16 @@ final class WarehouseStrings {
      */
     static boolean unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec, TargetEngine engine) {
         return switch (engine) {
-            case MYSQL, H2, DUCKDB -> SubstringUnparse.write(writer, call, leftPrec, rightPrec, engine);
+            case MYSQL, H2 -> SubstringUnparse.write(writer, call, leftPrec, rightPrec, engine);
+            case DUCKDB ->
+                SubstringUnparse.write(writer, call, leftPrec, rightPrec, engine)
+                        || CharPadding.writeDuckDbCast(writer, call, leftPrec, rightPrec);
             default -> false;
         };
+    }
+
+    /** The dialect's {@code prepareUnparse} step for {@code engine}: {@code rex} as it is to be written. */
+    static RexNode prepare(RexNode rex, TargetEngine engine) {
+        return engine == TargetEngine.OTHER ? rex : CharPadding.prepare(rex);
     }
 }

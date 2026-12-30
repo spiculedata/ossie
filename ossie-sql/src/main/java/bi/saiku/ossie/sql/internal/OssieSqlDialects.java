@@ -92,7 +92,8 @@ public final class OssieSqlDialects {
                     .withDataTypeSystem(POSTGRES_TYPES)) {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
-                    return DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex));
+                    return WarehouseStrings.prepare(
+                            DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex)), TargetEngine.DUCKDB);
                 }
 
                 @Override
@@ -108,6 +109,11 @@ public final class OssieSqlDialects {
      */
     static final SqlDialect LEGACY_DUCKDB = new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT) {
         @Override
+        public RexNode prepareUnparse(RexNode rex) {
+            return WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.DUCKDB);
+        }
+
+        @Override
         public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
             if (!WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB))
                 super.unparseCall(writer, call, leftPrec, rightPrec);
@@ -122,6 +128,11 @@ public final class OssieSqlDialects {
             new H2SqlDialect(H2SqlDialect.DEFAULT_CONTEXT
                     .withNullCollation(NullCollation.LOW)
                     .withDataTypeSystem(OssieTypeSystem.INSTANCE)) {
+                @Override
+                public RexNode prepareUnparse(RexNode rex) {
+                    return WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.H2);
+                }
+
                 @Override
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                     if (DatetimeFloorUnparse.h2(writer, call)) return;
@@ -224,6 +235,11 @@ public final class OssieSqlDialects {
     static SqlDialect legacyH2(DatabaseMetaData metaData) {
         return new H2SqlDialect(SqlDialects.createContext(metaData)) {
             @Override
+            public RexNode prepareUnparse(RexNode rex) {
+                return WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.H2);
+            }
+
+            @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                 if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.H2)) return;
                 if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))
@@ -234,6 +250,11 @@ public final class OssieSqlDialects {
 
     private static SqlDialect postgresNoLikeEscape(SqlDialect.Context context) {
         return new PostgresqlSqlDialect(context) {
+            @Override
+            public RexNode prepareUnparse(RexNode rex) {
+                return WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.POSTGRES);
+            }
+
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                 if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))

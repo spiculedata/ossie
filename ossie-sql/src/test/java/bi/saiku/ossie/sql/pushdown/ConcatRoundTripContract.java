@@ -118,6 +118,14 @@ public abstract class ConcatRoundTripContract {
         return "(" + left + " || " + right + ")";
     }
 
+    /**
+     * The CHAR(5) column {@code c} as a concatenation operand with its pad kept (standard SQL), for the
+     * direct reference queries.
+     */
+    protected String paddedCharColumn() {
+        return "c";
+    }
+
     /** Text type the warehouse casts a number to, for the direct reference queries. */
     protected String textCastType() {
         return "VARCHAR(20)";
@@ -225,7 +233,7 @@ public abstract class ConcatRoundTripContract {
 
     /** {@link #RAW_SQL} run directly on the warehouse in its own syntax. */
     private List<List<Object>> direct() throws SQLException {
-        String sql = "SELECT id, " + concat(concat("a", "'|'"), "b") + ", " + concat("c", "b") + ", "
+        String sql = "SELECT id, " + concat(concat("a", "'|'"), "b") + ", " + concat(paddedCharColumn(), "b") + ", "
                 + concat("CAST(n AS " + textCastType() + ")", "b") + " FROM concat_vals ORDER BY id";
         try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password())) {
             return rows(c, sql);
