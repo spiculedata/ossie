@@ -76,10 +76,37 @@ public abstract class VarcharTrailingSpaceContract {
         {"'abc' < \"v\" AND \"id\" IN (6, 7)", List.of(6), false},
         {"\"v\" = 'abc' AND \"id\" IN (6, 7)", List.of(7), false},
         {"\"v\" <> 'abc' AND \"id\" IN (6, 7)", List.of(6), false},
+        {"\"v\" < 'abc ' AND \"id\" IN (6, 7)", List.of(6, 7), false},
+        {"\"v\" >= 'abc ' AND \"id\" IN (6, 7)", List.of(), false},
+        {"\"v\" > 'ab' AND \"id\" IN (6, 7)", List.of(6, 7), false},
+        {"\"v\" BETWEEN 'ab' AND 'abc' AND \"id\" IN (6, 7)", List.of(7), false},
+    };
+
+    /**
+     * {@code [WHERE condition on vt_l1 with {c} for the column, ids it keeps]}, on MySQL and MariaDB
+     * columns of another character set than the connection's (latin1_bin, latin1's default
+     * collation, CHAR(6) latin1_bin). Rows: 'Ã', 'é', 'é' + TAB, 'caf', 'café', 'café' + TAB, 'Ã©'
+     * (UTF-8 'é' stored as latin1). Whether one string begins the other is decided on characters,
+     * not on bytes in two encodings.
+     */
+    private static final Object[][] CHARSET_FILTERS = {
+        {"{c} < 'é' AND \"id\" IN (1, 7)", List.of(1, 7)},
+        {"{c} > 'é' AND \"id\" IN (1, 7)", List.of()},
+        {"{c} >= 'Ã' AND \"id\" IN (1, 7)", List.of(1, 7)},
+        {"{c} = 'é' AND \"id\" IN (2, 7)", List.of(2)},
+        {"{c} < 'é\t' AND \"id\" IN (2, 3)", List.of(2)},
+        {"{c} > 'café' AND \"id\" IN (5, 6)", List.of(6)},
+        {"{c} <= 'café' AND \"id\" IN (4, 5, 6)", List.of(4, 5)},
+        {"{c} BETWEEN 'café' AND 'café ' AND \"id\" IN (5, 6)", List.of(5, 6)},
     };
 
     @TempDir
     Path modelDir;
+
+    /** The types of vt_l1's columns l0, l1 and lc: MySQL and MariaDB test latin1 columns. */
+    protected List<String> otherCharsetTypes() {
+        return List.of("VARCHAR(10)", "VARCHAR(10)", "CHAR(6)");
+    }
 
     /** Whether {@link #COLLATION_FILTERS} run: MySQL and MariaDB, whose collations are tested. */
     protected boolean testsCollation() {
@@ -121,6 +148,18 @@ public abstract class VarcharTrailingSpaceContract {
                 for (int i = 0; i < values.size(); i++) {
                     ps.setInt(1, i + 1);
                     ps.setString(2, values.get(i));
+                    ps.executeUpdate();
+                }
+            }
+            List<String> types = otherCharsetTypes();
+            st.execute("DROP TABLE IF EXISTS vt_l1");
+            st.execute("CREATE TABLE vt_l1 (id INT PRIMARY KEY, l0 " + types.get(0) + ", l1 " + types.get(1) + ", lc "
+                    + types.get(2) + ")");
+            List<String> latin1 = List.of("Ã", "é", "é\t", "caf", "café", "café\t", "Ã©");
+            try (java.sql.PreparedStatement ps = c.prepareStatement("INSERT INTO vt_l1 VALUES (?, ?, ?, ?)")) {
+                for (int i = 0; i < latin1.size(); i++) {
+                    ps.setInt(1, i + 1);
+                    for (int k = 2; k <= 4; k++) ps.setString(k, latin1.get(i));
                     ps.executeUpdate();
                 }
             }
@@ -169,21 +208,33 @@ public abstract class VarcharTrailingSpaceContract {
                 Connection factory = DriverManager.getConnection(factoryUrl(doc, version))) {
             for (Object[] f : COLLATION_FILTERS) {
                 if ((Boolean) f[2] && !padsSpaces()) continue;
-                String sql = "SELECT \"id\" FROM \"vt_coll\" WHERE " + f[0] + " ORDER BY 1";
-                List<Integer> viaEngine = new ArrayList<>();
-                for (Map<String, Object> row : engine.executeSql(sql).getRecords())
-                    viaEngine.add(((Number) row.values().iterator().next()).intValue());
-                List<Integer> viaFactory = new ArrayList<>();
-                try (Statement st = factory.createStatement();
-                        ResultSet rs = st.executeQuery(sql)) {
-                    while (rs.next()) viaFactory.add(rs.getInt(1));
+                check(engine, factory, "vt_coll", (String) f[0], f[1], failures);
+            }
+            for (Object[] f : CHARSET_FILTERS) {
+                for (String column : List.of("l0", "l1", "lc")) {
+                    String where = ((String) f[0]).replace("{c}", "\"" + column + "\"");
+                    check(engine, factory, "vt_l1", where, f[1], failures);
                 }
-                String label = String.valueOf(f[0]).replace("\t", "\\t");
-                if (!f[1].equals(viaEngine)) failures.add("executeSql WHERE " + label + " -> " + viaEngine);
-                if (!f[1].equals(viaFactory)) failures.add("OssieSchemaFactory WHERE " + label + " -> " + viaFactory);
             }
         }
         assertEquals(List.of(), failures, version);
+    }
+
+    private static void check(
+            OssieEngine engine, Connection factory, String table, String where, Object expected, List<String> failures)
+            throws Exception {
+        String sql = "SELECT \"id\" FROM \"" + table + "\" WHERE " + where + " ORDER BY 1";
+        List<Integer> viaEngine = new ArrayList<>();
+        for (Map<String, Object> row : engine.executeSql(sql).getRecords())
+            viaEngine.add(((Number) row.values().iterator().next()).intValue());
+        List<Integer> viaFactory = new ArrayList<>();
+        try (Statement st = factory.createStatement();
+                ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) viaFactory.add(rs.getInt(1));
+        }
+        String label = where.replace("\t", "\\t");
+        if (!expected.equals(viaEngine)) failures.add("executeSql WHERE " + label + " -> " + viaEngine);
+        if (!expected.equals(viaFactory)) failures.add("OssieSchemaFactory WHERE " + label + " -> " + viaFactory);
     }
 
     private static String doc(String version) {
@@ -193,7 +244,10 @@ public abstract class VarcharTrailingSpaceContract {
                     + "  - {name: id, expression: {sql: \"id\"}}\n  - {name: v, expression: {sql: \"v\"}}\n"
                     + "  - {name: w, expression: {sql: \"w\"}}\n"
                     + "- name: vt_coll\n  source: vt_coll\n  primary_key: [id]\n  fields:\n"
-                    + "  - {name: id, expression: {sql: \"id\"}}\n  - {name: v, expression: {sql: \"v\"}}\n";
+                    + "  - {name: id, expression: {sql: \"id\"}}\n  - {name: v, expression: {sql: \"v\"}}\n"
+                    + "- name: vt_l1\n  source: vt_l1\n  primary_key: [id]\n  fields:\n"
+                    + "  - {name: id, expression: {sql: \"id\"}}\n  - {name: l0, expression: {sql: \"l0\"}}\n"
+                    + "  - {name: l1, expression: {sql: \"l1\"}}\n  - {name: lc, expression: {sql: \"lc\"}}\n";
         }
         return "version: 0.2.0.dev0\nsemantic_model:\n- name: Vt\n  datasets:\n"
                 + "  - name: vt_vals\n    source: vt_vals\n    primary_key: [id]\n    fields:\n"
@@ -202,7 +256,12 @@ public abstract class VarcharTrailingSpaceContract {
                 + "    - name: w\n      expression: {dialects: [{dialect: ANSI_SQL, expression: w}]}\n"
                 + "  - name: vt_coll\n    source: vt_coll\n    primary_key: [id]\n    fields:\n"
                 + "    - name: id\n      expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}\n"
-                + "    - name: v\n      expression: {dialects: [{dialect: ANSI_SQL, expression: v}]}\n";
+                + "    - name: v\n      expression: {dialects: [{dialect: ANSI_SQL, expression: v}]}\n"
+                + "  - name: vt_l1\n    source: vt_l1\n    primary_key: [id]\n    fields:\n"
+                + "    - name: id\n      expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}\n"
+                + "    - name: l0\n      expression: {dialects: [{dialect: ANSI_SQL, expression: l0}]}\n"
+                + "    - name: l1\n      expression: {dialects: [{dialect: ANSI_SQL, expression: l1}]}\n"
+                + "    - name: lc\n      expression: {dialects: [{dialect: ANSI_SQL, expression: lc}]}\n";
     }
 
     private String factoryUrl(String doc, String version) throws Exception {

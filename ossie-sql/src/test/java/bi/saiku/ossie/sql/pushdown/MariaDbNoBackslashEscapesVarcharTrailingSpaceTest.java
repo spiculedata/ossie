@@ -34,4 +34,12 @@ class MariaDbNoBackslashEscapesVarcharTrailingSpaceTest extends VarcharTrailingS
     protected boolean padsSpaces() {
         return true;
     }
+
+    @Override
+    protected java.util.List<String> otherCharsetTypes() {
+        return java.util.List.of(
+                "VARCHAR(10) CHARACTER SET latin1 COLLATE latin1_bin",
+                "VARCHAR(10) CHARACTER SET latin1",
+                "CHAR(6) CHARACTER SET latin1 COLLATE latin1_bin");
+    }
 }
