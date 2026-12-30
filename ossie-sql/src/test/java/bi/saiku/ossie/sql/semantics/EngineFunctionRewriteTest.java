@@ -112,9 +112,17 @@ class EngineFunctionRewriteTest {
         assertEquals(
                 "SELECT DATE_TRUNC('MONTH', \"D1\") AS \"R\" FROM \"T\"",
                 pushed("DATE_TRUNC('month', D1)", POSTGRES, PG));
+        // The Monday form DATE_TRUNC('week') expands to is written as the warehouse's own week
+        // truncation by Ossie's dialects (WeekStart).
         assertEquals(
                 "SELECT DATE_TRUNC('WEEK', \"D1\") AS \"R\" FROM \"T\"",
-                pushed("DATE_TRUNC('week', D1)", POSTGRES, PG));
+                pushed(
+                        "DATE_TRUNC('week', D1)",
+                        POSTGRES,
+                        OssieSqlDialects.postgres(PostgresMetaData.forProduct("PostgreSQL"))));
+        assertEquals(
+                "SELECT TIME_BUCKET(INTERVAL '7 days', \"D1\") AS \"R\" FROM \"T\"",
+                pushed("DATE_TRUNC('week', D1)", DUCKDB, DUCK));
         assertEquals(
                 "SELECT TIME_BUCKET(INTERVAL '3 months', \"D1\") AS \"R\" FROM \"T\"",
                 pushed("DATE_TRUNC('QUARTER', D1)", DUCKDB, DUCK));
@@ -127,9 +135,11 @@ class EngineFunctionRewriteTest {
     void dateTruncOnMysqlUsesIsoWeeksAndAQuarterFromTheYear() {
         assertEquals(
                 "SELECT DATE_FORMAT(`D1`, '%Y-%m-01') AS `R` FROM `T`", pushed("DATE_TRUNC('month', D1)", MYSQL, MY));
+        SqlDialect ossieMysql = OssieSqlDialects.forJdbcUrl("jdbc:mysql://h/db", "0.3.0.dev0")
+                .create(PostgresMetaData.forProduct("MySQL"));
         assertEquals(
-                "SELECT STR_TO_DATE(DATE_FORMAT(`D1` , '%x%v-1'), '%x%v-%w') AS `R` FROM `T`",
-                pushed("DATE_TRUNC('week', D1)", MYSQL, MY));
+                "SELECT STR_TO_DATE(DATE_FORMAT(\"D1\" , '%x%v-1'), '%x%v-%w') AS \"R\" FROM \"T\"",
+                pushed("DATE_TRUNC('week', D1)", MYSQL, ossieMysql));
         String quarter = pushed("DATE_TRUNC('quarter', D1)", MYSQL, MY);
         assertTrue(quarter.contains("DATE_FORMAT(`D1`, '%Y-01-01') + INTERVAL '3' MONTH"), quarter);
     }

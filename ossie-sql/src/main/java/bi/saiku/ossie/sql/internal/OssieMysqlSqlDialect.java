@@ -4,6 +4,7 @@
  */
 package bi.saiku.ossie.sql.internal;
 
+import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
@@ -12,6 +13,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
@@ -105,6 +107,12 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
                     e.getMessage());
             return true;
         }
+    }
+
+    /** {@code FLOOR(d TO WEEK)} starts weeks on Sunday, as Calcite's does ({@link WeekStart}). */
+    @Override
+    public RexNode prepareUnparse(RexNode rex) {
+        return WeekStart.prepare(TargetEngine.MYSQL, super.prepareUnparse(rex));
     }
 
     @Override

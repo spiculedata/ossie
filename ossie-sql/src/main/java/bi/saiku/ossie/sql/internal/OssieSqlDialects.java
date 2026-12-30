@@ -90,12 +90,19 @@ public final class OssieSqlDialects {
      * DECIMAL the Ossie type system derives (an AVG's) is never cast narrower (#35), and told that
      * DuckDB sorts NULLs last in both directions so that a {@code DESC} sort keeps Calcite's NULLS
      * FIRST (#53); {@code EXTRACT(DOW)} written as Calcite's Sunday-first day number ({@link
-     * DatePartUnparse}, #36).
+     * DatePartUnparse}, #36); {@code FLOOR(d TO WEEK)} starting weeks on Sunday as Calcite does
+     * ({@link WeekStart}, #49).
      */
     public static final SqlDialect LEGACY_DUCKDB =
             new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT
                     .withNullCollation(NullCollation.LAST)
                     .withDataTypeSystem(POSTGRES_TYPES)) {
+                @Override
+                public RexNode prepareUnparse(RexNode rex) {
+                    return DatetimeFloorUnparse.duckDbWeekPrepare(
+                            WeekStart.prepare(TargetEngine.DUCKDB, super.prepareUnparse(rex)));
+                }
+
                 @Override
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                     if (DatePartUnparse.postgresOrDuckDb(writer, call)) return;
@@ -114,7 +121,8 @@ public final class OssieSqlDialects {
                     .withDataTypeSystem(POSTGRES_TYPES)) {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
-                    return DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex));
+                    return DatetimeFloorUnparse.duckDbPrepare(
+                            WeekStart.prepare(TargetEngine.DUCKDB, super.prepareUnparse(rex)));
                 }
 
                 @Override
@@ -132,6 +140,11 @@ public final class OssieSqlDialects {
             new H2SqlDialect(H2SqlDialect.DEFAULT_CONTEXT
                     .withNullCollation(NullCollation.LOW)
                     .withDataTypeSystem(OssieTypeSystem.INSTANCE)) {
+                @Override
+                public RexNode prepareUnparse(RexNode rex) {
+                    return WeekStart.prepare(TargetEngine.H2, super.prepareUnparse(rex));
+                }
+
                 @Override
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                     if (DatetimeFloorUnparse.h2(writer, call)) return;
@@ -245,6 +258,11 @@ public final class OssieSqlDialects {
 
     private static SqlDialect postgresNoLikeEscape(SqlDialect.Context context) {
         return new PostgresqlSqlDialect(context) {
+            @Override
+            public RexNode prepareUnparse(RexNode rex) {
+                return WeekStart.prepare(TargetEngine.POSTGRES, super.prepareUnparse(rex));
+            }
+
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                 if (DatePartUnparse.postgresOrDuckDb(writer, call)) return;
