@@ -14,8 +14,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Set;
-import java.util.TreeSet;
 import java.util.function.IntFunction;
 import org.apache.calcite.sql.SqlNode;
 
@@ -45,12 +43,13 @@ import org.apache.calcite.sql.SqlNode;
  * <p>A branch that joins other datasets to its home dataset aggregates each home row once per group
  * (Section 4): it groups {@code SELECT DISTINCT} of the home row identity, the dimensions and the
  * home columns its components read, so data that breaks a declared to-one relationship (two rows on
- * the "one" side for a key) does not count a home row twice. The row identity is the home dataset's
- * declared primary key; without one (or with a computed one) it is a row number synthesized over
- * the home dataset ({@code ROW_NUMBER() OVER ()}), as Layer 2 Section 9 allows ("a single key column
- * {@code k} synthesized when the measure is defined (for example from a declared key, or by row
- * numbering)"). A branch whose every join matches the joined dataset's declared primary key cannot
- * repeat a home row and skips this.
+ * the "one" side for a key) does not count a home row twice. The row identity is a row number
+ * synthesized over the home dataset ({@code ROW_NUMBER() OVER ()}), as Layer 2 Section 9 allows ("a
+ * single key column {@code k} synthesized when the measure is defined (for example from a declared
+ * key, or by row numbering)"). A declared primary key is not used for it, nor trusted to make a
+ * join to-one: Layer 3 (wide_table_semantics.md) gives "the result is that of the Layer 2 lowering whether or not
+ * the data satisfies the declared cardinality", so a key that repeats in the data neither repeats
+ * home rows nor merges them. Only a branch that joins nothing skips this.
  */
 final class WideTableSql {
 
@@ -59,7 +58,7 @@ final class WideTableSql {
 
     private static final String GROUPED = "__g";
     private static final String STACKED = "__u";
-    /** Synthesized row identity of a home dataset without a usable primary key. */
+    /** Synthesized row identity of a home dataset. */
     private static final String ROW_ID = "__rid";
 
     private final FieldNameResolver resolver;
@@ -212,7 +211,7 @@ final class WideTableSql {
      * says so.
      */
     private String branchQuery(Branch branch, List<String> dimensionAliases, List<String> values) {
-        HomeRows homeRows = distinctHomeRows(branch);
+        List<String> homeRows = distinctHomeRows(branch);
         List<String> select = new ArrayList<>();
         List<String> groupBy = new ArrayList<>();
         StringBuilder from = new StringBuilder();
@@ -224,7 +223,7 @@ final class WideTableSql {
             from.append(joinedRows(branch, false));
         } else {
             List<String> distinct = new ArrayList<>();
-            for (String column : homeRows.columns()) distinct.add(qualified(branch.home(), column));
+            for (String column : homeRows) distinct.add(qualified(branch.home(), column));
             for (int d = 0; d < dimensions.size(); d++) {
                 distinct.add(dimensions.get(d).sql() + " AS " + quote(distinctDimension(d)));
                 select.add(qualified(branch.home(), distinctDimension(d)) + " AS " + quote(dimensionAliases.get(d)));
@@ -232,7 +231,7 @@ final class WideTableSql {
             }
             from.append("(SELECT DISTINCT ")
                     .append(String.join(", ", distinct))
-                    .append(joinedRows(branch, homeRows.isNumbered()))
+                    .append(joinedRows(branch, true))
                     .append(") AS ")
                     .append(quote(branch.home()));
         }
@@ -271,30 +270,23 @@ final class WideTableSql {
         return sql.toString();
     }
 
-    /** The home columns to take distinct rows of, and whether they include the synthesized row id. */
-    private record HomeRows(List<String> columns, boolean isNumbered) {}
-
     /**
-     * The home columns to take distinct rows of before aggregating: the home row identity (the
-     * declared primary key of plain columns, else the synthesized {@value #ROW_ID}) and every column
-     * the branch's components read. Null, aggregating the joined rows directly, when no home row can
-     * repeat: the branch joins nothing, or joins each dataset on its declared primary key, or
-     * aggregates nothing.
+     * The home columns to take distinct rows of before aggregating: the synthesized row identity
+     * {@value #ROW_ID} and every column the branch's components read. Null, aggregating the joined
+     * rows directly, when no home row can repeat: the branch joins nothing, or aggregates nothing.
      *
      * @throws IllegalArgumentException ({@code E_UNSUPPORTED_QUERY}) when a component reads
      *     something other than a home column, so its home rows cannot be told apart
      */
-    private HomeRows distinctHomeRows(Branch branch) {
-        if (branch.components().isEmpty() || branch.joins().stream().allMatch(this::joinsOnPrimaryKey)) return null;
-        List<String> key = resolver.primaryKeyColumns(branch.home());
-        boolean numbered = key.isEmpty();
-        LinkedHashSet<String> columns = new LinkedHashSet<>(numbered ? List.of(ROW_ID) : key);
+    private List<String> distinctHomeRows(Branch branch) {
+        if (branch.components().isEmpty() || branch.joins().isEmpty()) return null;
+        LinkedHashSet<String> columns = new LinkedHashSet<>(List.of(ROW_ID));
         for (int k : branch.components()) {
             List<String> read = HomeColumns.of(components.get(k).node(), branch.home());
             if (read == null) throw readsOutsideHome(branch, k);
             columns.addAll(read);
         }
-        return new HomeRows(List.copyOf(columns), numbered);
+        return List.copyOf(columns);
     }
 
     private IllegalArgumentException readsOutsideHome(Branch branch, int k) {
@@ -302,17 +294,6 @@ final class WideTableSql {
                 + resolver.renderNode(components.get(k).node()) + " of dataset '" + branch.home()
                 + "' reads a value that is not a column of '" + branch.home() + "', so its rows cannot be counted"
                 + " once per group across the joins of this query");
-    }
-
-    /** Whether {@code step} matches at most one row of its end, by the end's declared primary key. */
-    private boolean joinsOnPrimaryKey(DirectedPaths.Step step) {
-        List<String> key = resolver.primaryKeyColumns(step.end());
-        if (key.isEmpty() || key.size() != step.endKeys().size()) return false;
-        Set<String> joined = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        for (String field : step.endKeys()) joined.add(resolver.keyColumn(step.end(), field));
-        Set<String> declared = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        declared.addAll(key);
-        return joined.equals(declared);
     }
 
     /** {@code LEFT JOIN <end> ON <start>.<key> = <end>.<key> AND ...} over the relationship's keys. */

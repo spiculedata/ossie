@@ -400,12 +400,16 @@ class WideTableLoweringTest {
     }
 
     @Test
-    void aBranchJoiningOnlyOnDeclaredPrimaryKeysAggregatesTheJoinedRowsDirectly() throws Exception {
+    void aBranchJoiningOnDeclaredPrimaryKeysStillCountsEachHomeRowOnce() throws Exception {
         try (OssieEngine engine = engine(SHOP)) {
-            // orders -> customers matches customers' primary key, so no orders row can repeat.
+            // orders -> customers matches customers' primary key, but the key is not trusted to be
+            // unique in the data (Layer 3: the Layer 2 result whether or not the data satisfies it).
             String sql = engine.compile(
                     shop().rows("customers", "region").values("revenue").build());
-            assertFalse(sql.contains("DISTINCT"), sql);
+            assertTrue(sql.contains("SELECT DISTINCT \"orders\".\"__rid\""), sql);
+            // a branch that joins nothing has no row to repeat
+            String alone = engine.compile(shop().values("revenue").build());
+            assertFalse(alone.contains("DISTINCT"), alone);
         }
         try (OssieEngine engine = engine(VIOLATED)) {
             String sql = engine.compile(OssieQuery.builder()
