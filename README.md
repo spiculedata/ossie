@@ -681,6 +681,40 @@ a pattern as an escape by default, it is pushed down as
 `LIKE pattern ESCAPE ''`, for documents of every version (on MySQL with
 `NO_BACKSLASH_ESCAPES`, which has no default escape, it is left as is).
 
+Arithmetic follows Calcite (standard SQL) on every warehouse, for documents
+of every version, the shelf, raw SQL and `OssieSchemaFactory` connections:
+
+- `x / 0` and `MOD(x, 0)` raise an error, for integer, DECIMAL and DOUBLE
+  `x` alike (a NULL operand still gives NULL). Postgres and H2 do this
+  natively; on MySQL, MariaDB and DuckDB, which return NULL (or Infinity),
+  Ossie writes the division as `COALESCE(a / NULLIF(b, 0), <error>)`. DuckDB
+  reports `Invalid Input Error: Division by zero`. MySQL and MariaDB have no
+  function that raises an error in a query, so the error is an overflow whose
+  message quotes the text: `Data truncation: BIGINT UNSIGNED value is out of
+  range in '(~(0) + char_length('Division by zero'))'`. To keep the error out
+  of rows that a condition excludes, the dividing operands of `AND` and `OR`
+  are written last, and an aggregate whose `CASE` or `FILTER` guards a
+  division keeps the guard around it. On MySQL / MariaDB this makes
+  `WHERE i / z > 4 OR z = 0` return rows where Postgres, which does not
+  reorder `OR`, raises the error.
+- Dividing an integer by an integer truncates toward zero (`-7 / 2` is
+  `-3`), unsigned integers included. DuckDB's unsigned columns, which its
+  JDBC driver reports untyped, are typed from their type names: `UTINYINT`,
+  `USMALLINT` and `UINTEGER` as the signed type that holds every value.
+  `UBIGINT` (and `HUGEINT`) have no such type and stay untyped, so a
+  division with one raises an error asking for a cast first, to `BIGINT`
+  or, in a 0.3 document, `DECIMAL(38, 0)` (legacy documents' DECIMALs stop
+  at 19 digits); comparisons, joins and plain reads of them are exact.
+  `OSSIE_SQL_2026` expressions in 0.3 documents use true division instead
+  (below).
+- `CAST(x AS TINYINT)` is a `TINYINT` cast on DuckDB (the Postgres dialect
+  writes `SMALLINT`, which read 255 back as -1), so a value out of range
+  raises DuckDB's error.
+- `MOD` keeps the sign of the dividend and the fraction of a DECIMAL or
+  DOUBLE dividend (`MOD(-7.50, 2)` is `-1.50`, also on H2).
+- `^` is bitwise XOR, as in Calcite, not POWER (`2 ^ 3` is `1`); use
+  `POWER(a, b)` for powers.
+
 ---
 
 ## OSSIE_SQL_2026 semantics
@@ -771,8 +805,12 @@ raw `executeSql` included:
 
 **Full OSSIE_SQL_2026 guarantees are for `0.3.0.dev0` documents.** Legacy documents (any version)
 keep the previous dialects and Calcite's default type system, so ANSI_SQL expressions and sorts
-push down exactly as before; that includes `AVG` of an integer or DECIMAL column, which Calcite
-returns in the column's type (an integer mean is truncated). In a `0.2.0.dev0` document a portable-only expression gets the text
+push down as before, except for the integer-division and division-by-zero changes listed in the
+release notes. `AVG` of an integer or DECIMAL column is still returned in the column's type, and an
+integer mean is truncated toward zero. On DuckDB and MySQL the division in Calcite's `AVG` and
+`STDDEV` / `VAR` expansions used to be exact and is now an integer division, so these results
+change for small values too: `AVG` of {1, -2, 3} is `0` (it was `1`), and these engines now agree
+with H2, PostgreSQL and Calcite. In a `0.2.0.dev0` document a portable-only expression gets the text
 rewrites under that legacy type system: its sorts use the warehouse's native NULL placement, and
 DECIMAL casts Calcite pushes down stay capped at 19 digits, so true division of values from about
 10^18, and the expanded `ROUND` of a quotient from about 10^10, can overflow (known gap). Move the

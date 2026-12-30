@@ -7,6 +7,7 @@ package bi.saiku.ossie.sql.internal;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import java.util.Map;
 import org.apache.calcite.config.CalciteConnectionConfig;
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.calcite.plan.RelOptTable;
@@ -84,7 +85,7 @@ class WarehouseTableTest {
     }
 
     private static String columnTypes(TargetEngine engine) {
-        RelDataType rowType = new WarehouseTable(JDBC_TABLE, false, engine).getRowType(TYPES);
+        RelDataType rowType = new WarehouseTable(JDBC_TABLE, false, engine, Map.of()).getRowType(TYPES);
         return String.join(
                 ", ",
                 rowType.getFieldList().stream()

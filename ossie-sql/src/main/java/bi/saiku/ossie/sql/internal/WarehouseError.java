@@ -14,6 +14,7 @@ import org.apache.calcite.sql.SqlFunctionCategory;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.parser.SqlParserPos;
@@ -52,6 +53,9 @@ final class WarehouseError {
 
     private static final int MYSQL_MAX_SCALE = 30;
 
+    /** The MySQL cast type for an integer or unknown type. */
+    private static final String MYSQL_INTEGER = "SIGNED";
+
     private static final SqlFunction DUCKDB = new ErrorFunction() {
         @Override
         public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
@@ -78,6 +82,33 @@ final class WarehouseError {
      */
     static SqlCall call(TargetEngine engine, String message, SqlNode value) {
         return function(engine).createCall(POS, SqlLiteral.createCharString(message, POS), value);
+    }
+
+    /**
+     * SQL text that fails on {@code engine} with {@code message}, for an operator that writes its
+     * own SQL ({@code DivisionGuard}), in an expression of type {@code type} (null: unknown).
+     * DuckDB: {@code error(message)}. MySQL and MariaDB: {@code ~0 + CHAR_LENGTH(message)} overflows
+     * BIGINT UNSIGNED and the error quotes the message; MySQL does not fold it out of a WHERE. It is
+     * wrapped in {@code IF(..., NULL, NULL)} and cast to the MySQL type of {@code type} ({@link
+     * #mysqlType}, SIGNED for an integer or unknown type): MariaDB types a COALESCE of a number and
+     * an untyped NULL as a string.
+     */
+    static String text(TargetEngine engine, String message, @Nullable RelDataType type) {
+        String literal = "'" + message.replace("'", "''") + "'";
+        return switch (engine) {
+            case MYSQL -> {
+                String castType = type == null ? null : mysqlType(type);
+                yield "CAST(IF(~0 + CHAR_LENGTH(" + literal + ") > 0, NULL, NULL) AS "
+                        + (castType == null ? MYSQL_INTEGER : castType) + ")";
+            }
+            case DUCKDB -> "error(" + literal + ")";
+            default -> throw new IllegalArgumentException("No error expression for " + engine);
+        };
+    }
+
+    /** Whether {@code operator} is one of the error functions. */
+    static boolean isError(SqlOperator operator) {
+        return operator instanceof ErrorFunction;
     }
 
     /**

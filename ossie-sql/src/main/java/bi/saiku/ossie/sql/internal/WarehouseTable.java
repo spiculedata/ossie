@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import java.util.Map;
 import org.apache.calcite.config.CalciteConnectionConfig;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.rel.RelNode;
@@ -57,17 +58,25 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
     private final TranslatableTable table;
     private final boolean requiresOssieTypeSystem;
     private final TargetEngine engine;
+    private final Map<String, SqlTypeName> columnTypes;
 
     /**
      * @param table the warehouse's JDBC table
      * @param requiresOssieTypeSystem whether the document needs {@link OssieTypeSystem} on the
      *     connection ({@code 0.3.0.dev0})
      * @param engine the warehouse, which decides how character columns are exposed
+     * @param columnTypes the type of each column (by name) that the JDBC table reads as {@code ANY}
+     *     but whose type is known ({@link DuckDbUnsignedColumns})
      */
-    WarehouseTable(TranslatableTable table, boolean requiresOssieTypeSystem, TargetEngine engine) {
+    WarehouseTable(
+            TranslatableTable table,
+            boolean requiresOssieTypeSystem,
+            TargetEngine engine,
+            Map<String, SqlTypeName> columnTypes) {
         this.table = table;
         this.requiresOssieTypeSystem = requiresOssieTypeSystem;
         this.engine = engine;
+        this.columnTypes = columnTypes;
     }
 
     @Override
@@ -78,12 +87,27 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
                     + " (see OssieSchemaFactory.connectionProperties); without it AVG and DECIMAL results would"
                     + " differ from OssieEngine's");
         }
-        RelDataType rowType = table.getRowType(typeFactory);
+        RelDataType rowType = withColumnTypes(table.getRowType(typeFactory), typeFactory);
         if (rowType.getFieldList().stream().noneMatch(f -> isRetyped(f.getType()))) return rowType;
         RelDataTypeFactory.Builder builder = typeFactory.builder();
         for (RelDataTypeField field : rowType.getFieldList()) {
             RelDataType type = field.getType();
             builder.add(field.getName(), isRetyped(type) ? varchar(type, typeFactory) : type);
+        }
+        return builder.build();
+    }
+
+    /** {@code rowType} with each {@code ANY} column that {@link #columnTypes} names given its type. */
+    private RelDataType withColumnTypes(RelDataType rowType, RelDataTypeFactory typeFactory) {
+        if (columnTypes.isEmpty()) return rowType;
+        RelDataTypeFactory.Builder builder = typeFactory.builder();
+        for (RelDataTypeField field : rowType.getFieldList()) {
+            RelDataType type = field.getType();
+            SqlTypeName known = columnTypes.get(field.getName());
+            if (known != null && type.getSqlTypeName() == SqlTypeName.ANY) {
+                type = typeFactory.createTypeWithNullability(typeFactory.createSqlType(known), type.isNullable());
+            }
+            builder.add(field.getName(), type);
         }
         return builder.build();
     }

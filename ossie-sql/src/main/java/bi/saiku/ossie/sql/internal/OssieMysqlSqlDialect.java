@@ -56,6 +56,10 @@ import org.slf4j.LoggerFactory;
  *
  * <p>String operations whose MySQL result differs from Calcite's, such as {@code SUBSTRING} with a
  * start of zero or less, are written by {@link WarehouseStrings}.
+ *
+ * <p>{@code ^}, integer division and division by zero are written as {@link ArithmeticUnparse}
+ * describes: XOR as a signed {@code ^}, integer division as {@code DIV}, and a divisor that may be
+ * zero guarded so that the query fails instead of returning NULL.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -110,11 +114,13 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
     @Override
     public RexNode prepareUnparse(RexNode rex) {
-        return WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.MYSQL);
+        RexNode strings = WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.MYSQL);
+        return ArithmeticUnparse.prepare(strings, ArithmeticUnparse.Style.MYSQL);
     }
 
     @Override
     public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+        if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, ArithmeticUnparse.Style.MYSQL)) return;
         if (call.getOperator() == SqlStdOperatorTable.CONCAT) {
             SqlLibraryOperators.CONCAT_FUNCTION
                     .createCall(call.getParserPosition(), concatOperands(call))

@@ -5,10 +5,12 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import bi.saiku.ossie.sql.internal.ArithmeticUnparse.Style;
 import java.sql.DatabaseMetaData;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.calcite.config.NullCollation;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlBasicTypeNameSpec;
@@ -27,6 +29,7 @@ import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * Pushdown dialects that tell Calcite each warehouse's real native NULL ordering, so that Calcite
@@ -74,6 +77,11 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * <p>On H2, DuckDB and MySQL, for documents of every version, string operations whose native result
  * differs from Calcite's are written so that the warehouse returns Calcite's value or fails ({@link
  * WarehouseStrings}).
+ *
+ * <p>On DuckDB, H2, Postgres and MySQL, for documents of every version, {@code ^} (bitwise XOR),
+ * integer division and division by zero are written so the warehouse gives Calcite's value or an
+ * error ({@link ArithmeticUnparse}). Legacy DuckDB documents therefore use {@link #DUCKDB_LEGACY},
+ * Calcite's stock Postgres dialect with these changes and those of {@link WarehouseStrings}.
  */
 public final class OssieSqlDialects {
 
@@ -92,31 +100,48 @@ public final class OssieSqlDialects {
                     .withDataTypeSystem(POSTGRES_TYPES)) {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
-                    return WarehouseStrings.prepare(
-                            DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex)), TargetEngine.DUCKDB);
+                    RexNode prepared = DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex));
+                    return ArithmeticUnparse.prepare(
+                            WarehouseStrings.prepare(prepared, TargetEngine.DUCKDB), Style.DUCKDB);
+                }
+
+                @Override
+                public @Nullable SqlNode getCastSpec(RelDataType type) {
+                    SqlNode unsigned = DuckDbUnsignedColumns.castSpec(type);
+                    return unsigned != null ? unsigned : super.getCastSpec(type);
                 }
 
                 @Override
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-                    if (!WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB))
-                        super.unparseCall(writer, call, leftPrec, rightPrec);
+                    if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB)) return;
+                    if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.DUCKDB)) return;
+                    super.unparseCall(writer, call, leftPrec, rightPrec);
                 }
             };
 
     /**
-     * DuckDB for legacy documents: Calcite's Postgres dialect, as before, with the string semantics
-     * of {@link WarehouseStrings}.
+     * DuckDB for legacy documents: Calcite's stock Postgres dialect, which legacy documents have
+     * always used for DuckDB, with the arithmetic of {@link ArithmeticUnparse} and the string
+     * semantics of {@link WarehouseStrings}.
      */
-    static final SqlDialect LEGACY_DUCKDB = new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT) {
+    static final SqlDialect DUCKDB_LEGACY = new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT) {
         @Override
         public RexNode prepareUnparse(RexNode rex) {
-            return WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.DUCKDB);
+            RexNode strings = WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.DUCKDB);
+            return ArithmeticUnparse.prepare(strings, Style.DUCKDB);
+        }
+
+        @Override
+        public @Nullable SqlNode getCastSpec(RelDataType type) {
+            SqlNode unsigned = DuckDbUnsignedColumns.castSpec(type);
+            return unsigned != null ? unsigned : super.getCastSpec(type);
         }
 
         @Override
         public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-            if (!WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB))
-                super.unparseCall(writer, call, leftPrec, rightPrec);
+            if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB)) return;
+            if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.DUCKDB)) return;
+            super.unparseCall(writer, call, leftPrec, rightPrec);
         }
     };
 
@@ -130,7 +155,8 @@ public final class OssieSqlDialects {
                     .withDataTypeSystem(OssieTypeSystem.INSTANCE)) {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
-                    return WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.H2);
+                    return ArithmeticUnparse.prepare(
+                            WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.H2), Style.H2);
                 }
 
                 @Override
@@ -138,6 +164,7 @@ public final class OssieSqlDialects {
                     if (DatetimeFloorUnparse.h2(writer, call)) return;
                     if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.H2)) return;
                     if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
+                    if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.H2)) return;
                     super.unparseCall(writer, castSelectedParameter(call), leftPrec, rightPrec);
                 }
             };
@@ -152,7 +179,7 @@ public final class OssieSqlDialects {
         TargetEngine engine = TargetEngine.fromJdbcUrl(jdbcUrl);
         if (!PortableExpressions.usesOssieSemantics(documentVersion)) {
             return switch (engine) {
-                case DUCKDB -> metaData -> LEGACY_DUCKDB;
+                case DUCKDB -> metaData -> DUCKDB_LEGACY;
                 case MYSQL -> OssieMysqlSqlDialect::create;
                 case POSTGRES -> OssieSqlDialects::legacyPostgres;
                 case H2 -> OssieSqlDialects::legacyH2;
@@ -236,14 +263,16 @@ public final class OssieSqlDialects {
         return new H2SqlDialect(SqlDialects.createContext(metaData)) {
             @Override
             public RexNode prepareUnparse(RexNode rex) {
-                return WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.H2);
+                return ArithmeticUnparse.prepare(
+                        WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.H2), Style.H2);
             }
 
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                 if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.H2)) return;
-                if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))
-                    super.unparseCall(writer, call, leftPrec, rightPrec);
+                if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
+                if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.H2)) return;
+                super.unparseCall(writer, call, leftPrec, rightPrec);
             }
         };
     }
@@ -257,8 +286,9 @@ public final class OssieSqlDialects {
 
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-                if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))
-                    super.unparseCall(writer, call, leftPrec, rightPrec);
+                if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
+                if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.POSTGRES)) return;
+                super.unparseCall(writer, call, leftPrec, rightPrec);
             }
         };
     }

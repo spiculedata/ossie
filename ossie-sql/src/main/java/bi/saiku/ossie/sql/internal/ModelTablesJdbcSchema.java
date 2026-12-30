@@ -8,11 +8,14 @@ import bi.saiku.ossie.model.SemanticModel;
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import javax.sql.DataSource;
 import org.apache.calcite.adapter.jdbc.JdbcConvention;
 import org.apache.calcite.adapter.jdbc.JdbcSchema;
+import org.apache.calcite.adapter.jdbc.JdbcTable;
 import org.apache.calcite.linq4j.tree.Expression;
 import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.schema.Schemas;
@@ -22,6 +25,7 @@ import org.apache.calcite.schema.lookup.IgnoreCaseLookup;
 import org.apache.calcite.schema.lookup.LikePattern;
 import org.apache.calcite.schema.lookup.Lookup;
 import org.apache.calcite.sql.SqlDialect;
+import org.apache.calcite.sql.type.SqlTypeName;
 
 /**
  * The hidden warehouse sub-schema ({@code __<model>_jdbc}) the Ossie datasets read from,
@@ -35,6 +39,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
     private final Set<String> modelTables;
     private final boolean requiresOssieTypeSystem;
     private final TargetEngine engine;
+    private final Map<String, Map<String, SqlTypeName>> unsignedColumns = new ConcurrentHashMap<>();
     private final Lookup<Table> tables = new ModelTablesLookup();
 
     private ModelTablesJdbcSchema(
@@ -59,7 +64,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
      * @param documentVersion the Ossie document's {@code version}; a {@code 0.3.0.dev0} document's
      *     tables are read only on connections with {@link OssieTypeSystem}
      * @param engine the warehouse, which decides how character columns are exposed ({@link
-     *     WarehouseTable})
+     *     WarehouseTable}) and, on DuckDB, the types of unsigned columns ({@link DuckDbUnsignedColumns})
      */
     public static ModelTablesJdbcSchema create(
             SchemaPlus parentSchema,
@@ -107,9 +112,12 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
         public Table get(String name) {
             if (!isModelTable(name)) return null;
             Table table = ModelTablesJdbcSchema.super.tables().get(name);
-            return table instanceof TranslatableTable jdbcTable
-                    ? new WarehouseTable(jdbcTable, requiresOssieTypeSystem, engine)
-                    : table;
+            if (!(table instanceof TranslatableTable jdbcTable)) return table;
+            Map<String, SqlTypeName> columnTypes = engine == TargetEngine.DUCKDB && table instanceof JdbcTable t
+                    ? unsignedColumns.computeIfAbsent(
+                            fold(t.jdbcTableName), k -> DuckDbUnsignedColumns.of(getDataSource(), t))
+                    : Map.of();
+            return new WarehouseTable(jdbcTable, requiresOssieTypeSystem, engine, columnTypes);
         }
 
         @Override
