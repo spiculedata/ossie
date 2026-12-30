@@ -207,8 +207,9 @@ public final class OssieEngine implements AutoCloseable {
         // regardless of the operator's chosen case in the YAML.
         props.setProperty("caseSensitive", "false");
         // 38-digit DECIMALs, so OSSIE_SQL_2026 true division of wide integers and decimals neither
-        // overflows nor loses scale (see OssieTypeSystem). Legacy documents keep Calcite's default.
-        // The same properties a connection over OssieSchemaFactory needs.
+        // overflows nor loses scale, and an AVG of an integer that keeps its fraction (see
+        // OssieTypeSystem), for documents of every version. The same properties a connection over
+        // OssieSchemaFactory needs.
         props.putAll(OssieSchemaFactory.connectionProperties(document.getVersion()));
         return connections.connect(props);
     }

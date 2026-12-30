@@ -6,7 +6,6 @@ package bi.saiku.ossie.sql.pushdown;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
-import bi.saiku.ossie.OssieYamlReader;
 import bi.saiku.ossie.sql.OssieEngine;
 import bi.saiku.ossie.sql.OssieQuery;
 import bi.saiku.ossie.sql.OssieResult;
@@ -215,12 +214,9 @@ public abstract class ConcatRoundTripContract {
                 + "\"operand\":{\"ossieYaml\":\"" + yaml + "\",\"jdbcUrl\":\"" + jdbcUrl() + "\"" + credentials
                 + "}}]}";
         Path json = Files.writeString(Files.createTempFile(modelDir, "concat-", ".json"), model);
-        // 0.3 documents need the Ossie type system on the connection, as OssieEngine sets it
-        String typeSystem =
-                "0.3.0.dev0".equals(new OssieYamlReader().readString(doc).getVersion())
-                        ? ";typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE"
-                        : "";
-        return "jdbc:calcite:model=" + json + ";caseSensitive=false" + typeSystem;
+        // every document version needs the Ossie type system on the connection, as OssieEngine sets it
+        return "jdbc:calcite:model=" + json + ";caseSensitive=false"
+                + ";typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE";
     }
 
     /** {@link #RAW_SQL} run directly on the warehouse in its own syntax. */

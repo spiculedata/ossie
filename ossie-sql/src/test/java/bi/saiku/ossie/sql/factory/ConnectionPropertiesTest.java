@@ -5,7 +5,6 @@
 package bi.saiku.ossie.sql.factory;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import bi.saiku.ossie.sql.internal.OssieSchemaFactory;
 import java.util.Map;
@@ -14,17 +13,14 @@ import org.junit.jupiter.api.Test;
 /** The connection properties {@link OssieSchemaFactory} asks of a connection, per document version. */
 class ConnectionPropertiesTest {
 
+    /** Every document version gets the Ossie type system, so AVG of an integer keeps its fraction. */
     @Test
-    void currentDocumentNeedsTheOssieTypeSystem() {
-        assertEquals(
-                Map.of("typeSystem", "bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE"),
-                OssieSchemaFactory.connectionProperties("0.3.0.dev0"));
-    }
-
-    @Test
-    void legacyDocumentsNeedNone() {
-        for (String version : new String[] {null, "0.1.0", "0.1.1", "0.2.0.dev0"}) {
-            assertTrue(OssieSchemaFactory.connectionProperties(version).isEmpty(), version);
+    void everyDocumentVersionNeedsTheOssieTypeSystem() {
+        for (String version : new String[] {null, "0.1.0", "0.1.1", "0.2.0.dev0", "0.3.0.dev0"}) {
+            assertEquals(
+                    Map.of("typeSystem", "bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE"),
+                    OssieSchemaFactory.connectionProperties(version),
+                    version);
         }
     }
 }

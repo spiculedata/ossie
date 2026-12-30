@@ -387,7 +387,8 @@ Calcite model naming `bi.saiku.ossie.sql.internal.OssieSchemaFactory`
 `jdbcUser`, `jdbcPassword`) gets the same schema, pushdown dialects and
 planner rules as `openConnection()`. Calcite fixes a connection's type
 system before it reads the model, so the factory cannot set it: for a
-`0.3.0.dev0` document, open the connection with the properties
+document of any version (`0.3.0.dev0`, and since 0.2.0 legacy `0.1.x` and
+`0.2.0.dev0` documents too), open the connection with the properties
 `OssieSchemaFactory.connectionProperties(version)` returns, which is
 `typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE`:
 
@@ -395,11 +396,9 @@ system before it reads the model, so the factory cannot set it: for a
 jdbc:calcite:model=/path/to/model.json;caseSensitive=false;typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE
 ```
 
-Without it, a query that reads the model on a `0.3.0.dev0` document
-fails with a message naming the property, instead of returning, for
-example, an integer `AVG` truncated or rounded by the warehouse. Legacy
-documents need no extra property and keep Calcite's default type
-system, as before. Unlike the engine, such a connection reads the
+Without it, a query that reads the model fails with a message naming
+the property, instead of returning, for example, an integer `AVG`
+truncated (Postgres, H2) or rounded (MySQL, DuckDB). Unlike the engine, such a connection reads the
 warehouse catalog when it is opened and uses Calcite's own connection
 pool; and filter values are whatever literals your SQL contains.
 
@@ -706,14 +705,15 @@ raw `executeSql` included:
   (`VAR_POP` of 3000000000 … 3000000003 gives `0`, not `1.25`). A Calcite connection you open yourself over
   `OssieSchemaFactory` (your own `model.json`) gets this, and the 38-digit DECIMALs, only with the
   connection property `typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE`
-  (`OssieSchemaFactory.connectionProperties`); without it, queries on a `0.3.0.dev0` document
+  (`OssieSchemaFactory.connectionProperties`); without it, queries on a document of any version
   fail rather than return different numbers.
 
 **Full OSSIE_SQL_2026 guarantees are for `0.3.0.dev0` documents.** Legacy documents (any version)
-keep the previous dialects and Calcite's default type system, so ANSI_SQL expressions and sorts
-push down exactly as before; that includes `AVG` of an integer or DECIMAL column, which Calcite
-returns in the column's type (an integer mean is truncated). In a `0.2.0.dev0` document a portable-only expression gets the text
-rewrites under that legacy type system: its sorts use the warehouse's native NULL placement, and
+keep the previous pushdown dialects, so ANSI_SQL expressions and sorts push down as before, but
+since 0.2.0 they share the Ossie type system: `AVG` of an integer or DECIMAL column keeps its
+fraction (`AVG` of 5 and 6 is `5.5`; before 0.2.0 it was `5` on Postgres and H2 and `6` on MySQL
+and DuckDB). In a `0.2.0.dev0` document a portable-only expression gets the text
+rewrites with the previous dialects: its sorts use the warehouse's native NULL placement, and
 DECIMAL casts Calcite pushes down stay capped at 19 digits, so true division of values from about
 10^18, and the expanded `ROUND` of a quotient from about 10^10, can overflow (known gap). Move the
 document to `0.3.0.dev0` for the full semantics.
