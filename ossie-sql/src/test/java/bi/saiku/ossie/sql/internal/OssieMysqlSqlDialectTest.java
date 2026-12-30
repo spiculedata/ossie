@@ -11,6 +11,8 @@ import java.lang.reflect.Proxy;
 import java.sql.DatabaseMetaData;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlLiteral;
+import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.parser.SqlParser;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -55,6 +57,25 @@ class OssieMysqlSqlDialectTest {
     @Test
     void unknownSqlModeAssumesBackslashEscapes() {
         assertEquals("'a\\\\b'", OssieMysqlSqlDialect.create(mysqlMetaData()).quoteStringLiteral("a\\b"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+            delimiter = ';',
+            quoteCharacter = '"',
+            value = {
+                "a || b; CONCAT(`A`, `B`)",
+                "a || '|' || b; CONCAT(`A`, '|', `B`)",
+                "a || (b || c); CONCAT(`A`, `B`, `C`)",
+                "UPPER(a || b) || c; CONCAT(UPPER(CONCAT(`A`, `B`)), `C`)",
+                "a || 'x\\y'; CONCAT(`A`, 'x\\\\y')",
+            })
+    void concatenationUnparsesAsConcat(String expression, String expected) throws Exception {
+        SqlNode node = SqlParser.create(expression).parseExpression();
+        assertEquals(expected, node.toSqlString(ESCAPING).getSql());
+        assertEquals(
+                expected.replace("\\\\", "\\"),
+                node.toSqlString(NO_BACKSLASH_ESCAPES).getSql());
     }
 
     @ParameterizedTest

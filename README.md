@@ -585,8 +585,10 @@ ClickHouse. Dialect resolution flows through Calcite's
 `SqlDialectFactoryImpl`; unknown warehouses fall back to the
 ANSI-SQL dialect with a warning. MySQL and MariaDB use Calcite's MySQL
 dialect with string literals escaped as MySQL reads them (backslashes
-included), for documents of every version; when the server's `sql_mode`
-includes `NO_BACKSLASH_ESCAPES`, only quotes are doubled.
+included) and `||` written as `CONCAT` (MySQL reads `||` as logical OR
+unless `PIPES_AS_CONCAT` is set), for documents of every version; when
+the server's `sql_mode` includes `NO_BACKSLASH_ESCAPES`, only quotes are
+doubled.
 
 On MySQL / MariaDB, fixed-width `CHAR(n)` columns reach Calcite as
 `VARCHAR(n)`, for documents of every version, through the engine and
