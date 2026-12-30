@@ -24,4 +24,14 @@ class MariaDbVarcharTrailingSpaceTest extends VarcharTrailingSpaceContract {
     protected String password() {
         return db.password();
     }
+
+    @Override
+    protected boolean testsCollation() {
+        return true;
+    }
+
+    @Override
+    protected boolean padsSpaces() {
+        return true;
+    }
 }

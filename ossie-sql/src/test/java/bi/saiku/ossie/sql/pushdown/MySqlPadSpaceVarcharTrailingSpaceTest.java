@@ -29,4 +29,14 @@ class MySqlPadSpaceVarcharTrailingSpaceTest extends VarcharTrailingSpaceContract
     protected String varcharType() {
         return "VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin";
     }
+
+    @Override
+    protected boolean testsCollation() {
+        return true;
+    }
+
+    @Override
+    protected boolean padsSpaces() {
+        return true;
+    }
 }
