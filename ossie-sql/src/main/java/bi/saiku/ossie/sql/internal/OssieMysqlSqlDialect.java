@@ -12,10 +12,12 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.apache.calcite.sql.SqlAbstractDateTimeLiteral;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlTimeLiteral;
 import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
 import org.apache.calcite.sql.fun.SqlLibraryOperators;
@@ -51,6 +53,13 @@ import org.slf4j.LoggerFactory;
  * ({@link LikeEscapeUnparse}): MySQL's default {@code LIKE} escape is a backslash. With {@code
  * NO_BACKSLASH_ESCAPES} it has none (and rejects {@code ESCAPE ''}), so the {@code LIKE} is left as
  * is.
+ *
+ * <p>A time literal is written as {@code CAST('hh:mm:ss.fff' AS TIME(6))}. MySQL (checked with
+ * 8.4) matches no row for an {@code IN} list of two or more {@code TIME} literals whose fractional
+ * precision differs from the column's ({@code t IN (TIME '00:00:00.000', TIME '23:59:59.000')} on a
+ * {@code TIME} or {@code TIME(6)} column), and {@code NOT IN} then matches every row. A {@code
+ * TIME(6)} value matches on every column precision, and compares the same as the literal
+ * elsewhere.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -113,6 +122,18 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
         }
         if (backslashEscapes && LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
         super.unparseCall(writer, call, leftPrec, rightPrec);
+    }
+
+    @Override
+    public void unparseDateTimeLiteral(
+            SqlWriter writer, SqlAbstractDateTimeLiteral literal, int leftPrec, int rightPrec) {
+        if (!(literal instanceof SqlTimeLiteral)) {
+            super.unparseDateTimeLiteral(writer, literal, leftPrec, rightPrec);
+            return;
+        }
+        StringBuilder value = new StringBuilder();
+        quoteStringLiteral(value, null, literal.toFormattedString());
+        writer.literal("CAST(" + value + " AS TIME(6))");
     }
 
     /** The operands of a {@code ||} chain, nested {@code ||} calls flattened in order. */

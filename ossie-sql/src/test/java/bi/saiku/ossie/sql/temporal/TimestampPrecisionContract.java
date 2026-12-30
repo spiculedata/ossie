@@ -33,7 +33,7 @@ import org.junit.jupiter.params.provider.ValueSource;
  * itself selects. Calcite's TIMESTAMP has millisecond precision: a comparison with a millisecond
  * value must still be exact against the stored microseconds (not against the column cast to
  * milliseconds or, on MySQL, to whole seconds), and a literal with more than three fractional
- * digits, which Calcite would truncate, is rejected. Covered: shelf filters, raw SQL through {@link
+ * digits, which Calcite would truncate, is rejected. A TIME column's IN list must match too. Covered: shelf filters, raw SQL through {@link
  * OssieEngine#executeSql}, {@link OssieEngine#openConnection} and an {@code OssieSchemaFactory}
  * connection, with documents of both versions.
  */
@@ -51,6 +51,7 @@ public abstract class TimestampPrecisionContract {
               fields:
               - {name: id, expression: {sql: "id"}}
               - {name: ts, expression: {sql: "ts"}}
+              - {name: tm, expression: {sql: "tm"}}
             """;
 
     private static final String LEGACY_DOC =
@@ -67,6 +68,8 @@ public abstract class TimestampPrecisionContract {
                   expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
                 - name: ts
                   expression: {dialects: [{dialect: ANSI_SQL, expression: ts}]}
+                - name: tm
+                  expression: {dialects: [{dialect: ANSI_SQL, expression: tm}]}
             """;
 
     @TempDir
@@ -87,17 +90,22 @@ public abstract class TimestampPrecisionContract {
         return "TIMESTAMP(6)";
     }
 
+    /** The warehouse's type for a time of day with microseconds. */
+    protected String timeType() {
+        return "TIME(6)";
+    }
+
     @BeforeAll
     void seed() throws SQLException {
         try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
                 Statement st = c.createStatement()) {
             st.execute("DROP TABLE IF EXISTS ts_micros");
-            st.execute("CREATE TABLE ts_micros (id INT, ts " + timestampType() + ")");
-            st.execute("INSERT INTO ts_micros VALUES (1, TIMESTAMP '2024-01-01 10:00:00.123456')");
-            st.execute("INSERT INTO ts_micros VALUES (2, TIMESTAMP '2024-01-01 10:00:00.123457')");
-            st.execute("INSERT INTO ts_micros VALUES (3, TIMESTAMP '2024-01-01 10:00:00.123')");
-            st.execute("INSERT INTO ts_micros VALUES (4, TIMESTAMP '2024-01-01 10:00:00.1239')");
-            st.execute("INSERT INTO ts_micros VALUES (5, TIMESTAMP '2024-01-01 10:00:00.6')");
+            st.execute("CREATE TABLE ts_micros (id INT, ts " + timestampType() + ", tm " + timeType() + ")");
+            st.execute("INSERT INTO ts_micros VALUES (1, TIMESTAMP '2024-01-01 10:00:00.123456', TIME '10:00:00.5')");
+            st.execute("INSERT INTO ts_micros VALUES (2, TIMESTAMP '2024-01-01 10:00:00.123457', TIME '23:59:59')");
+            st.execute("INSERT INTO ts_micros VALUES (3, TIMESTAMP '2024-01-01 10:00:00.123', TIME '00:00:00')");
+            st.execute("INSERT INTO ts_micros VALUES (4, TIMESTAMP '2024-01-01 10:00:00.1239', TIME '10:00:00.123')");
+            st.execute("INSERT INTO ts_micros VALUES (5, TIMESTAMP '2024-01-01 10:00:00.6', TIME '12:00:00')");
         }
     }
 
@@ -110,6 +118,10 @@ public abstract class TimestampPrecisionContract {
             assertEquals(List.of(1L, 2L, 3L, 4L), filtered(engine, "LT", "2024-01-01 10:00:00.124"));
             assertEquals(List.of(), filtered(engine, "EQ", "2024-01-01 10:00:01"));
             assertEquals(List.of(1L, 2L, 3L, 4L), filtered(engine, "LT", "2024-01-01 10:00:00.6"));
+            // MySQL matched no row for an IN list of TIME literals narrower than a TIME(6) column
+            assertEquals(List.of(2L, 3L), filtered(engine, "tm", "IN", List.of("23:59:59", "00:00:00")));
+            assertEquals(List.of(2L), filtered(engine, "tm", "EQ", List.of("23:59:59")));
+            assertEquals(List.of(1L, 2L, 4L, 5L), filtered(engine, "tm", "GT", List.of("10:00:00")));
         }
     }
 
@@ -154,12 +166,16 @@ public abstract class TimestampPrecisionContract {
     }
 
     private static List<Long> filtered(OssieEngine engine, String op, String value) throws Exception {
-        return ids(engine.execute(OssieQuery.builder()
-                .factDataset("ts_micros")
-                .rows("ts_micros", "id")
-                .filter("ts_micros", "ts", op, value)
-                .sortByField("ts_micros", "id", "ASC")
-                .build()));
+        return filtered(engine, "ts", op, List.of(value));
+    }
+
+    private static List<Long> filtered(OssieEngine engine, String field, String op, List<String> values)
+            throws Exception {
+        OssieQuery.Builder query = OssieQuery.builder().factDataset("ts_micros").rows("ts_micros", "id");
+        query = values.size() == 1
+                ? query.filter("ts_micros", field, op, values.get(0))
+                : query.filter("ts_micros", field, op, values);
+        return ids(engine.execute(query.sortByField("ts_micros", "id", "ASC").build()));
     }
 
     private static String doc(String version) {

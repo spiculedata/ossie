@@ -23,4 +23,9 @@ class DuckDbTimestampPrecisionTest extends TimestampPrecisionContract {
     protected String timestampType() {
         return "TIMESTAMP";
     }
+
+    @Override
+    protected String timeType() {
+        return "TIME";
+    }
 }
