@@ -621,6 +621,20 @@ a pattern as an escape by default, it is pushed down as
 `LIKE pattern ESCAPE ''`, for documents of every version (on MySQL with
 `NO_BACKSLASH_ESCAPES`, which has no default escape, it is left as is).
 
+Calcite's `TIMESTAMP` and `TIME` have millisecond precision. Comparisons that
+Calcite pushes down are exact against the stored value: on DuckDB and MySQL /
+MariaDB, whose JDBC drivers report no fractional digits for a microsecond
+`TIMESTAMP` / `DATETIME(6)` / `TIME(6)` column, the column reaches Calcite as
+`TIMESTAMP(3)` / `TIME(3)`, so it is no longer cast down before a comparison
+(DuckDB truncated it to milliseconds, MySQL rounded it to whole seconds). A
+time or timestamp literal with more than three fractional digits is rejected
+in SQL on an Ossie connection, because Calcite would truncate it; shelf filter
+values with more than milliseconds were already rejected. Known limits: values
+are returned at millisecond precision (`10:00:00.123456` is read as
+`10:00:00.123`, so distinct values can print alike), and a comparison that
+Calcite evaluates itself rather than pushing down (for example over a window
+function result on H2) sees milliseconds only.
+
 ---
 
 ## OSSIE_SQL_2026 semantics

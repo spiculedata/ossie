@@ -47,17 +47,38 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
     private final TranslatableTable table;
     private final boolean requiresOssieTypeSystem;
     private final boolean charAsVarchar;
+    private final boolean widensTemporalPrecision;
 
     /**
      * @param table the warehouse's JDBC table
      * @param requiresOssieTypeSystem whether the document needs {@link OssieTypeSystem} on the
      *     connection ({@code 0.3.0.dev0})
-     * @param charAsVarchar whether {@code CHAR(n)} columns are exposed as {@code VARCHAR(n)}
+     * @param engine the warehouse, which decides whether {@code CHAR(n)} columns are exposed as
+     *     {@code VARCHAR(n)} ({@link #exposesCharAsVarchar}) and whether timestamp and time
+     *     precisions are widened ({@link #widensTemporalPrecision})
      */
-    WarehouseTable(TranslatableTable table, boolean requiresOssieTypeSystem, boolean charAsVarchar) {
+    WarehouseTable(TranslatableTable table, boolean requiresOssieTypeSystem, TargetEngine engine) {
         this.table = table;
         this.requiresOssieTypeSystem = requiresOssieTypeSystem;
-        this.charAsVarchar = charAsVarchar;
+        this.charAsVarchar = exposesCharAsVarchar(engine);
+        this.widensTemporalPrecision = widensTemporalPrecision(engine);
+    }
+
+    /**
+     * Whether {@code TIMESTAMP} and {@code TIME} columns of {@code engine} are exposed with the
+     * connection's largest precision (milliseconds, in Calcite's type systems).
+     *
+     * <p>DuckDB's JDBC driver reports no fractional digits for its microsecond {@code TIMESTAMP},
+     * and MySQL Connector/J reports none for {@code DATETIME(6)} or {@code TIME(6)}, so Calcite types
+     * such a column as {@code TIMESTAMP(0)}. Compared with a literal that has milliseconds, the
+     * column was then cast up: on DuckDB to {@code TIMESTAMP(3)}, which truncates the stored
+     * microseconds ({@code ts = TIMESTAMP '... .123'} also matched {@code .123456}), and on MySQL to
+     * {@code DATETIME}, which rounds them to whole seconds (no row matched). With the column at
+     * Calcite's largest precision the literal is compared with the stored value as it is. Postgres
+     * and H2 report the column's fractional digits.
+     */
+    static boolean widensTemporalPrecision(TargetEngine engine) {
+        return engine == TargetEngine.DUCKDB || engine == TargetEngine.MYSQL;
     }
 
     /** Whether tables of {@code engine} expose {@code CHAR(n)} columns as {@code VARCHAR(n)}. */
@@ -74,7 +95,34 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
                     + " differ from OssieEngine's");
         }
         RelDataType rowType = table.getRowType(typeFactory);
+        if (widensTemporalPrecision) rowType = withWidestTemporalPrecision(rowType, typeFactory);
         return charAsVarchar ? withCharAsVarchar(rowType, typeFactory) : rowType;
+    }
+
+    private static RelDataType withWidestTemporalPrecision(RelDataType rowType, RelDataTypeFactory typeFactory) {
+        if (rowType.getFieldList().stream().noneMatch(f -> isNarrowTemporal(f.getType(), typeFactory))) {
+            return rowType;
+        }
+        RelDataTypeFactory.Builder builder = typeFactory.builder();
+        for (RelDataTypeField field : rowType.getFieldList()) {
+            RelDataType type = field.getType();
+            builder.add(field.getName(), isNarrowTemporal(type, typeFactory) ? widest(type, typeFactory) : type);
+        }
+        return builder.build();
+    }
+
+    /** A {@code TIMESTAMP} or {@code TIME} column below the type system's largest precision. */
+    private static boolean isNarrowTemporal(RelDataType type, RelDataTypeFactory typeFactory) {
+        SqlTypeName name = type.getSqlTypeName();
+        if (name != SqlTypeName.TIMESTAMP && name != SqlTypeName.TIME) return false;
+        return type.getPrecision() < typeFactory.getTypeSystem().getMaxPrecision(name);
+    }
+
+    private static RelDataType widest(RelDataType type, RelDataTypeFactory typeFactory) {
+        SqlTypeName name = type.getSqlTypeName();
+        RelDataType widest =
+                typeFactory.createSqlType(name, typeFactory.getTypeSystem().getMaxPrecision(name));
+        return typeFactory.createTypeWithNullability(widest, type.isNullable());
     }
 
     private static RelDataType withCharAsVarchar(RelDataType rowType, RelDataTypeFactory typeFactory) {

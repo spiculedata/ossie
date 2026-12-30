@@ -34,7 +34,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
 
     private final Set<String> modelTables;
     private final boolean requiresOssieTypeSystem;
-    private final boolean charAsVarchar;
+    private final TargetEngine engine;
     private final Lookup<Table> tables = new ModelTablesLookup();
 
     private ModelTablesJdbcSchema(
@@ -43,11 +43,11 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             JdbcConvention convention,
             Set<String> modelTables,
             boolean requiresOssieTypeSystem,
-            boolean charAsVarchar) {
+            TargetEngine engine) {
         super(dataSource, dialect, convention, null, null);
         this.modelTables = modelTables;
         this.requiresOssieTypeSystem = requiresOssieTypeSystem;
-        this.charAsVarchar = charAsVarchar;
+        this.engine = engine;
     }
 
     /**
@@ -58,8 +58,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
      *
      * @param documentVersion the Ossie document's {@code version}; a {@code 0.3.0.dev0} document's
      *     tables are read only on connections with {@link OssieTypeSystem}
-     * @param engine the warehouse, which decides how {@code CHAR} columns are exposed ({@link
-     *     WarehouseTable#exposesCharAsVarchar})
+     * @param engine the warehouse, which decides how {@code CHAR} and timestamp columns are exposed
+     *     ({@link WarehouseTable})
      */
     public static ModelTablesJdbcSchema create(
             SchemaPlus parentSchema,
@@ -77,7 +77,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
                 convention,
                 sourceTables(model),
                 PortableExpressions.usesOssieSemantics(documentVersion),
-                WarehouseTable.exposesCharAsVarchar(engine));
+                engine);
     }
 
     /** The lower-cased source table names of the model's datasets. */
@@ -108,7 +108,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             if (!isModelTable(name)) return null;
             Table table = ModelTablesJdbcSchema.super.tables().get(name);
             return table instanceof TranslatableTable jdbcTable
-                    ? new WarehouseTable(jdbcTable, requiresOssieTypeSystem, charAsVarchar)
+                    ? new WarehouseTable(jdbcTable, requiresOssieTypeSystem, engine)
                     : table;
         }
 
