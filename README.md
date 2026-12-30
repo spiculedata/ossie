@@ -633,7 +633,8 @@ pattern as a regular expression) a literal pattern is translated to a
 regular expression with that meaning, matched with `~ '^(?:...)$'` on
 Postgres and `regexp_full_match` on DuckDB. A pattern that is not a
 literal, or one using `[:class:]`, a backslash or `&` in brackets, or
-`(?`, fails with an error on these two warehouses. H2 and MySQL / MariaDB
+`(?`, fails with an error on these two warehouses, as does one Calcite
+rejects (`| * % _ ( ) + ? { }` in brackets). H2 and MySQL / MariaDB
 do not run `SIMILAR TO`.
 
 ---

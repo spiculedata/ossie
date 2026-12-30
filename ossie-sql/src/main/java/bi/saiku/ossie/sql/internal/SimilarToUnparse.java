@@ -56,6 +56,9 @@ final class SimilarToUnparse {
     /** Characters an escape character may precede in Calcite (besides itself). */
     private static final String SPECIALS = "[]()|^-+*_%?{}";
 
+    /** Characters Calcite rejects inside brackets ("Invalid regular expression"). */
+    private static final String CALCITE_INVALID_IN_CLASS = "|*%_()+?{}";
+
     /** Characters written as themselves, as in Calcite's translation to a Java pattern. */
     private static final String REGEX_OPERATORS = "()|*+?{}^";
 
@@ -140,6 +143,7 @@ final class SimilarToUnparse {
         if (end < 0) throw invalid(pattern);
         String body = pattern.substring(start + 1, end);
         for (char c : body.toCharArray()) {
+            if (CALCITE_INVALID_IN_CLASS.indexOf(c) >= 0) throw invalid(pattern);
             if (c == '[' || c == '\\' || c == ':' || c == '&' || (escape != null && c == escape))
                 throw unsupported("SIMILAR TO with this character class", pattern);
         }
