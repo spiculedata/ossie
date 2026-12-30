@@ -29,13 +29,15 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Comparisons with a timestamp column that holds microseconds must select the rows the warehouse
- * itself selects. Calcite's TIMESTAMP has millisecond precision: a comparison with a millisecond
- * value must still be exact against the stored microseconds (not against the column cast to
- * milliseconds or, on MySQL, to whole seconds), and a literal with more than three fractional
- * digits, which Calcite would truncate, is rejected. A TIME column's IN list must match too. Covered: shelf filters, raw SQL through {@link
- * OssieEngine#executeSql}, {@link OssieEngine#openConnection} and an {@code OssieSchemaFactory}
- * connection, with documents of both versions.
+ * Times and timestamps that the warehouse stores with more than milliseconds read as Calcite holds
+ * them, truncated to milliseconds, on every path: returned values, shelf filters, raw SQL
+ * comparisons, GROUP BY, joins and comparisons Calcite evaluates itself all agree. A value taken
+ * from a result filters back to its row. Casts to a narrower precision truncate as Calcite does,
+ * and a literal with more than three fractional digits, which Calcite would truncate, is rejected,
+ * whether typed, a character literal compared with or cast to a time or timestamp, or an interval.
+ * Covered: shelf filters, raw SQL through {@link OssieEngine#executeSql}, {@link
+ * OssieEngine#openConnection} and an {@code OssieSchemaFactory} connection, with documents of both
+ * versions.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 public abstract class TimestampPrecisionContract {
@@ -52,6 +54,15 @@ public abstract class TimestampPrecisionContract {
               - {name: id, expression: {sql: "id"}}
               - {name: ts, expression: {sql: "ts"}}
               - {name: tm, expression: {sql: "tm"}}
+            - name: ts_cast
+              source: ts_cast
+              primary_key: [id]
+              fields:
+              - {name: id, expression: {sql: "id"}}
+              - {name: dh, expression: {sql: "DATEDIFF(hour, t1, t2)"}}
+              - {name: dm, expression: {sql: "DATEDIFF(minute, t1, t2)"}}
+              - {name: ds, expression: {sql: "DATEDIFF(second, t1, t2)"}}
+              - {name: dd, expression: {sql: "DATEDIFF(day, t1, t2)"}}
             """;
 
     private static final String LEGACY_DOC =
@@ -70,6 +81,12 @@ public abstract class TimestampPrecisionContract {
                   expression: {dialects: [{dialect: ANSI_SQL, expression: ts}]}
                 - name: tm
                   expression: {dialects: [{dialect: ANSI_SQL, expression: tm}]}
+              - name: ts_cast
+                source: ts_cast
+                primary_key: [id]
+                fields:
+                - name: id
+                  expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
             """;
 
     @TempDir
@@ -104,58 +121,178 @@ public abstract class TimestampPrecisionContract {
             st.execute("INSERT INTO ts_micros VALUES (1, TIMESTAMP '2024-01-01 10:00:00.123456', TIME '10:00:00.5')");
             st.execute("INSERT INTO ts_micros VALUES (2, TIMESTAMP '2024-01-01 10:00:00.123457', TIME '23:59:59')");
             st.execute("INSERT INTO ts_micros VALUES (3, TIMESTAMP '2024-01-01 10:00:00.123', TIME '00:00:00')");
-            st.execute("INSERT INTO ts_micros VALUES (4, TIMESTAMP '2024-01-01 10:00:00.1239', TIME '10:00:00.123')");
+            st.execute("INSERT INTO ts_micros VALUES (4, TIMESTAMP '2024-01-01 10:00:00.1239', TIME '10:00:00.1236')");
             st.execute("INSERT INTO ts_micros VALUES (5, TIMESTAMP '2024-01-01 10:00:00.6', TIME '12:00:00')");
+            st.execute("DROP TABLE IF EXISTS ts_cast");
+            st.execute("CREATE TABLE ts_cast (id INT, t1 " + timestampType() + ", t2 " + timestampType() + ", tm "
+                    + timeType() + ")");
+            st.execute("INSERT INTO ts_cast VALUES (1, TIMESTAMP '2024-01-01 10:59:59.600',"
+                    + " TIMESTAMP '2024-01-01 11:00:00.000', TIME '10:59:59.600')");
+            st.execute("INSERT INTO ts_cast VALUES (2, TIMESTAMP '2024-01-01 10:00:00.600',"
+                    + " TIMESTAMP '2024-01-01 10:00:01.200', TIME '10:00:00.600')");
+            st.execute("INSERT INTO ts_cast VALUES (3, TIMESTAMP '2024-01-01 23:59:59.700',"
+                    + " TIMESTAMP '2024-01-02 00:00:00.100', TIME '23:59:59.700')");
         }
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
-    void shelfFiltersCompareWithTheStoredMicroseconds(String version) throws Exception {
+    void shelfFiltersCompareTheValuesQueriesReturn(String version) throws Exception {
         try (OssieEngine engine = engine(doc(version))) {
-            assertEquals(List.of(3L), filtered(engine, "EQ", "2024-01-01 10:00:00.123"));
-            assertEquals(List.of(1L, 2L, 4L, 5L), filtered(engine, "GT", "2024-01-01 10:00:00.123"));
+            assertEquals(List.of(1L, 2L, 3L, 4L), filtered(engine, "EQ", "2024-01-01 10:00:00.123"));
+            assertEquals(List.of(5L), filtered(engine, "GT", "2024-01-01 10:00:00.123"));
             assertEquals(List.of(1L, 2L, 3L, 4L), filtered(engine, "LT", "2024-01-01 10:00:00.124"));
             assertEquals(List.of(), filtered(engine, "EQ", "2024-01-01 10:00:01"));
             assertEquals(List.of(1L, 2L, 3L, 4L), filtered(engine, "LT", "2024-01-01 10:00:00.6"));
+            assertEquals(
+                    List.of(1L, 2L, 3L, 4L, 5L),
+                    filtered(engine, "ts", "IN", List.of("2024-01-01 10:00:00.123", "2024-01-01 10:00:00.6")));
             // MySQL matched no row for an IN list of TIME literals narrower than a TIME(6) column
             assertEquals(List.of(2L, 3L), filtered(engine, "tm", "IN", List.of("23:59:59", "00:00:00")));
             assertEquals(List.of(2L), filtered(engine, "tm", "EQ", List.of("23:59:59")));
+            assertEquals(List.of(4L), filtered(engine, "tm", "EQ", List.of("10:00:00.123")));
             assertEquals(List.of(1L, 2L, 4L, 5L), filtered(engine, "tm", "GT", List.of("10:00:00")));
         }
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
-    void rawSqlComparesWithTheStoredMicrosecondsOnEveryPath(String version) throws Exception {
+    void aReturnedValueFiltersBackToItsRow(String version) throws Exception {
+        try (OssieEngine engine = engine(doc(version))) {
+            OssieResult rows = engine.execute(OssieQuery.builder()
+                    .factDataset("ts_micros")
+                    .rows("ts_micros", "id")
+                    .rows("ts_micros", "ts")
+                    .rows("ts_micros", "tm")
+                    .sortByField("ts_micros", "id", "ASC")
+                    .build());
+            List<Object> first = new ArrayList<>(rows.getRecords().get(0).values());
+            assertEquals("2024-01-01 10:00:00.123", text(first.get(1)));
+            assertEquals(List.of(1L, 2L, 3L, 4L), filtered(engine, "EQ", text(first.get(1))));
+            List<Object> fourth = new ArrayList<>(rows.getRecords().get(3).values());
+            assertEquals("10:00:00.123", text(fourth.get(2)));
+            assertEquals(List.of(4L), filtered(engine, "tm", "EQ", List.of(text(fourth.get(2)))));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void rawSqlSeesMillisecondsOnEveryPath(String version) throws Exception {
         String doc = doc(version);
         try (OssieEngine engine = engine(doc)) {
-            checkRaw(sql -> ids(engine.executeSql(sql)), "executeSql");
+            checkRaw(sql -> rows(engine.executeSql(sql)), "executeSql");
             try (Connection c = engine.openConnection()) {
-                checkRaw(sql -> ids(c, sql), "openConnection");
+                checkRaw(sql -> rows(c, sql), "openConnection");
             }
         }
         try (Connection c = DriverManager.getConnection(factoryUrl(doc))) {
-            checkRaw(sql -> ids(c, sql), "OssieSchemaFactory");
+            checkRaw(sql -> rows(c, sql), "OssieSchemaFactory");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void narrowingCastsTruncateAsCalciteDoes(String version) throws Exception {
+        try (OssieEngine engine = engine(doc(version))) {
+            String order = " FROM \"ts_cast\" ORDER BY \"id\"";
+            assertEquals(
+                    List.of(List.of("1", "10", "59"), List.of("2", "10", "0"), List.of("3", "23", "59")),
+                    rows(engine.executeSql("SELECT \"id\", EXTRACT(HOUR FROM CAST(\"t1\" AS TIMESTAMP)),"
+                            + " EXTRACT(SECOND FROM CAST(\"t1\" AS TIMESTAMP))" + order)));
+            assertEquals(
+                    List.of(List.of("1", "59", "59"), List.of("2", "0", "0"), List.of("3", "59", "59")),
+                    rows(engine.executeSql("SELECT \"id\", EXTRACT(SECOND FROM CAST(\"tm\" AS TIME)),"
+                            + " EXTRACT(SECOND FROM CAST(\"t1\" AS TIME))" + order)));
+            assertEquals(
+                    List.of(
+                            List.of("1", "2024-01-01 10:59:59"),
+                            List.of("2", "2024-01-01 10:00:00"),
+                            List.of("3", "2024-01-01 23:59:59")),
+                    rows(engine.executeSql("SELECT \"id\", CAST(\"t1\" AS TIMESTAMP)" + order)));
+        }
+    }
+
+    @org.junit.jupiter.api.Test
+    void dateDiffCountsBoundariesOfTheTruncatedClock() throws Exception {
+        try (OssieEngine engine = engine(CURRENT_DOC)) {
+            OssieResult result = engine.execute(OssieQuery.builder()
+                    .factDataset("ts_cast")
+                    .rows("ts_cast", "id")
+                    .rows("ts_cast", "dh")
+                    .rows("ts_cast", "dm")
+                    .rows("ts_cast", "ds")
+                    .rows("ts_cast", "dd")
+                    .sortByField("ts_cast", "id", "ASC")
+                    .build());
+            assertEquals(
+                    List.of(
+                            List.of("1", "1", "1", "1", "0"),
+                            List.of("2", "0", "0", "1", "0"),
+                            List.of("3", "1", "1", "1", "1")),
+                    rows(result));
         }
     }
 
     private interface Query {
-        List<Long> run(String sql) throws Exception;
+        List<List<String>> run(String sql) throws Exception;
     }
 
     private static void checkRaw(Query q, String path) throws Exception {
         String select = "SELECT \"id\" FROM \"ts_micros\" WHERE ";
         String order = " ORDER BY \"id\"";
-        assertEquals(List.of(3L), q.run(select + "\"ts\" = TIMESTAMP '2024-01-01 10:00:00.123'" + order), path);
+        assertEquals(ids(1, 2, 3, 4), q.run(select + "\"ts\" = TIMESTAMP '2024-01-01 10:00:00.123'" + order), path);
+        assertEquals(ids(5), q.run(select + "\"ts\" > TIMESTAMP '2024-01-01 10:00:00.123'" + order), path);
+        assertEquals(ids(1, 2, 3, 4), q.run(select + "\"ts\" < TIMESTAMP '2024-01-01 10:00:00.124'" + order), path);
+        assertEquals(ids(), q.run(select + "\"ts\" = TIMESTAMP '2024-01-01 10:00:00.124'" + order), path);
+        assertEquals(ids(1, 2, 3, 4), q.run(select + "\"ts\" = '2024-01-01 10:00:00.123'" + order), path);
+        assertEquals(ids(4), q.run(select + "\"tm\" = TIME '10:00:00.123'" + order), path);
+        assertEquals(ids(2), q.run("SELECT COUNT(DISTINCT \"ts\") FROM \"ts_micros\""), path);
         assertEquals(
-                List.of(1L, 2L, 4L, 5L), q.run(select + "\"ts\" > TIMESTAMP '2024-01-01 10:00:00.123'" + order), path);
+                List.of(List.of("2024-01-01 10:00:00.123", "4"), List.of("2024-01-01 10:00:00.6", "1")),
+                q.run("SELECT \"ts\", COUNT(*) FROM \"ts_micros\" GROUP BY \"ts\" ORDER BY 1"),
+                path);
         assertEquals(
-                List.of(1L, 2L, 3L, 4L), q.run(select + "\"ts\" < TIMESTAMP '2024-01-01 10:00:00.124'" + order), path);
-        assertEquals(List.of(), q.run(select + "\"ts\" = TIMESTAMP '2024-01-01 10:00:01'" + order), path);
-        Exception e = assertThrows(
-                Exception.class, () -> q.run(select + "\"ts\" = TIMESTAMP '2024-01-01 10:00:00.123456'"), path);
-        assertTrue(rootMessage(e).contains("millisecond"), path + ": " + rootMessage(e));
+                ids(17),
+                q.run("SELECT COUNT(*) FROM \"ts_micros\" a JOIN \"ts_micros\" b ON a.\"ts\" = b.\"ts\""),
+                path);
+        assertEquals(
+                ids(1, 2),
+                q.run("SELECT \"id\" FROM (SELECT \"id\", \"ts\", MAX(\"ts\") OVER () AS m FROM"
+                        + " (SELECT * FROM \"ts_micros\" WHERE \"id\" < 3) s) w WHERE \"ts\" = m ORDER BY \"id\""),
+                path);
+        for (String rejected : List.of(
+                select + "\"ts\" = TIMESTAMP '2024-01-01 10:00:00.123456'",
+                select + "\"ts\" = '2024-01-01 10:00:00.123456'",
+                select + "\"ts\" IN ('2024-01-01 10:00:00.123456', '2024-01-01 10:00:00.6')",
+                select + "\"tm\" = '10:00:00.1236'",
+                "SELECT CAST('2024-01-01 10:00:00.123456' AS TIMESTAMP(6)) FROM \"ts_micros\"",
+                "SELECT \"ts\" + INTERVAL '0.123456' SECOND FROM \"ts_micros\"")) {
+            Exception e = assertThrows(Exception.class, () -> q.run(rejected), path + ": " + rejected);
+            assertTrue(rootMessage(e).contains("millisecond"), path + ": " + rejected + ": " + rootMessage(e));
+        }
+    }
+
+    private static List<List<String>> ids(long... ids) {
+        List<List<String>> rows = new ArrayList<>();
+        for (long id : ids) rows.add(List.of(String.valueOf(id)));
+        return rows;
+    }
+
+    /** A value as text: times and timestamps as {@code [yyyy-MM-dd ]HH:mm:ss[.fff]}, numbers without scale. */
+    private static String text(Object value) {
+        if (value instanceof java.sql.Timestamp t) return text(t.toLocalDateTime());
+        if (value instanceof java.time.LocalDateTime t) return text(t.toLocalDate()) + " " + text(t.toLocalTime());
+        if (value instanceof java.sql.Time t) {
+            return text(t.toLocalTime().withNano((int) Math.floorMod(t.getTime(), 1000L) * 1_000_000));
+        }
+        if (value instanceof java.time.LocalTime t) {
+            String fraction =
+                    t.getNano() == 0 ? "" : String.format(".%09d", t.getNano()).replaceAll("0+$", "");
+            return String.format("%02d:%02d:%02d", t.getHour(), t.getMinute(), t.getSecond()) + fraction;
+        }
+        if (value instanceof java.math.BigDecimal d)
+            return d.stripTrailingZeros().toPlainString();
+        return String.valueOf(value);
     }
 
     private static String rootMessage(Throwable t) {
@@ -206,13 +343,28 @@ public abstract class TimestampPrecisionContract {
         return "jdbc:calcite:model=" + json + ";caseSensitive=false" + typeSystem;
     }
 
-    private static List<Long> ids(Connection c, String sql) throws SQLException {
+    private static List<List<String>> rows(Connection c, String sql) throws SQLException {
         try (Statement st = c.createStatement();
                 ResultSet rs = st.executeQuery(sql)) {
-            List<Long> ids = new ArrayList<>();
-            while (rs.next()) ids.add(rs.getLong(1));
-            return ids;
+            List<List<String>> rows = new ArrayList<>();
+            int n = rs.getMetaData().getColumnCount();
+            while (rs.next()) {
+                List<String> row = new ArrayList<>();
+                for (int i = 1; i <= n; i++) row.add(text(rs.getObject(i)));
+                rows.add(row);
+            }
+            return rows;
         }
+    }
+
+    private static List<List<String>> rows(OssieResult result) {
+        List<List<String>> rows = new ArrayList<>();
+        for (Map<String, Object> r : result.getRecords()) {
+            List<String> row = new ArrayList<>();
+            for (Object v : r.values()) row.add(text(v));
+            rows.add(row);
+        }
+        return rows;
     }
 
     private static List<Long> ids(OssieResult result) {

@@ -227,11 +227,14 @@ class OssieSql2026PushdownTest {
         assertSame(
                 OssieSqlDialects.H2,
                 OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", "0.3.0.dev0").create(null));
-        assertSame(
-                PostgresqlSqlDialect.DEFAULT,
-                OssieSqlDialects.forJdbcUrl("jdbc:duckdb:/x", "0.2.0.dev0").create(null));
+        // Legacy DuckDB keeps Calcite's default Postgres dialect; only times and timestamps are truncated.
+        SqlDialect legacyDuck =
+                OssieSqlDialects.forJdbcUrl("jdbc:duckdb:/x", "0.2.0.dev0").create(null);
+        assertTrue(legacyDuck instanceof PostgresqlSqlDialect);
+        assertEquals(PostgresqlSqlDialect.DEFAULT.getNullCollation(), legacyDuck.getNullCollation());
+        assertSame(PostgresqlSqlDialect.DEFAULT.getTypeSystem(), legacyDuck.getTypeSystem());
         for (String[] legacy : new String[][] {{"jdbc:h2:mem:x", "H2"}, {"jdbc:postgresql://h/db", "PostgreSQL"}}) {
-            // Legacy documents keep what Calcite's auto-detection builds; only LIKE is written differently.
+            // Legacy documents keep what Calcite's auto-detection builds; only LIKE and times are written differently.
             DatabaseMetaData metaData = PostgresMetaData.forProduct(legacy[1]);
             SqlDialect stock = SqlDialectFactoryImpl.INSTANCE.create(metaData);
             SqlDialect dialect =

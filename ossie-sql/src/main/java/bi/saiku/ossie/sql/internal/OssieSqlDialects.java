@@ -9,6 +9,7 @@ import java.sql.DatabaseMetaData;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.calcite.config.NullCollation;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlBasicTypeNameSpec;
@@ -88,9 +89,41 @@ public final class OssieSqlDialects {
                     .withDataTypeSystem(POSTGRES_TYPES)) {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
-                    return DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex));
+                    return DatetimeFloorUnparse.duckDbPrepare(
+                            MillisecondTruncation.prepare(TargetEngine.DUCKDB, super.prepareUnparse(rex)));
+                }
+
+                @Override
+                public SqlNode getCastSpec(RelDataType type) {
+                    return duckDbCastSpec(type, super.getCastSpec(type));
                 }
             };
+
+    /**
+     * Legacy documents on DuckDB: Calcite's default Postgres dialect, with times and timestamps
+     * truncated as Calcite truncates them ({@link MillisecondTruncation}).
+     */
+    static final SqlDialect LEGACY_DUCKDB = new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT) {
+        @Override
+        public RexNode prepareUnparse(RexNode rex) {
+            return MillisecondTruncation.prepare(TargetEngine.DUCKDB, super.prepareUnparse(rex));
+        }
+
+        @Override
+        public SqlNode getCastSpec(RelDataType type) {
+            return duckDbCastSpec(type, super.getCastSpec(type));
+        }
+    };
+
+    /**
+     * DuckDB's {@code TIME} takes no precision ({@code CAST(t AS TIME(0))} is a syntax error), so a
+     * cast to TIME is written without one; a narrowing cast is truncated before it ({@link
+     * MillisecondTruncation}).
+     */
+    private static SqlNode duckDbCastSpec(RelDataType type, SqlNode stock) {
+        if (type.getSqlTypeName() != SqlTypeName.TIME) return stock;
+        return new SqlDataTypeSpec(new SqlBasicTypeNameSpec(SqlTypeName.TIME, SqlParserPos.ZERO), SqlParserPos.ZERO);
+    }
 
     /**
      * H2 with its default DEFAULT_NULL_ORDERING=LOW; {@code FLOOR(d TO unit)} as H2's DATE_TRUNC; a
@@ -106,6 +139,11 @@ public final class OssieSqlDialects {
                     if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
                     super.unparseCall(writer, castSelectedParameter(call), leftPrec, rightPrec);
                 }
+
+                @Override
+                public RexNode prepareUnparse(RexNode rex) {
+                    return MillisecondTruncation.prepare(TargetEngine.H2, super.prepareUnparse(rex));
+                }
             };
 
     private OssieSqlDialects() {}
@@ -118,7 +156,7 @@ public final class OssieSqlDialects {
         TargetEngine engine = TargetEngine.fromJdbcUrl(jdbcUrl);
         if (!PortableExpressions.usesOssieSemantics(documentVersion)) {
             return switch (engine) {
-                case DUCKDB -> metaData -> PostgresqlSqlDialect.DEFAULT;
+                case DUCKDB -> metaData -> LEGACY_DUCKDB;
                 case MYSQL -> OssieMysqlSqlDialect::create;
                 case POSTGRES -> OssieSqlDialects::legacyPostgres;
                 case H2 -> OssieSqlDialects::legacyH2;
@@ -205,6 +243,11 @@ public final class OssieSqlDialects {
                 if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))
                     super.unparseCall(writer, call, leftPrec, rightPrec);
             }
+
+            @Override
+            public RexNode prepareUnparse(RexNode rex) {
+                return MillisecondTruncation.prepare(TargetEngine.H2, super.prepareUnparse(rex));
+            }
         };
     }
 
@@ -214,6 +257,11 @@ public final class OssieSqlDialects {
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                 if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))
                     super.unparseCall(writer, call, leftPrec, rightPrec);
+            }
+
+            @Override
+            public RexNode prepareUnparse(RexNode rex) {
+                return MillisecondTruncation.prepare(TargetEngine.POSTGRES, super.prepareUnparse(rex));
             }
         };
     }

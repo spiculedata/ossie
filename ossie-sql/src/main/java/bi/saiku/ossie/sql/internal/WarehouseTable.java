@@ -48,6 +48,8 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
     private final boolean requiresOssieTypeSystem;
     private final boolean charAsVarchar;
     private final boolean widensTemporalPrecision;
+    private final boolean truncatesToMilliseconds;
+    private final java.util.Map<String, Integer> fractionDigits;
 
     /**
      * @param table the warehouse's JDBC table
@@ -56,12 +58,21 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
      * @param engine the warehouse, which decides whether {@code CHAR(n)} columns are exposed as
      *     {@code VARCHAR(n)} ({@link #exposesCharAsVarchar}) and whether timestamp and time
      *     precisions are widened ({@link #widensTemporalPrecision})
+     * @param fractionDigits the fractional second digits the warehouse stores for each time and
+     *     timestamp column; a column not in the map is assumed to hold more than milliseconds and
+     *     is read truncated to them ({@link MillisecondTruncation})
      */
-    WarehouseTable(TranslatableTable table, boolean requiresOssieTypeSystem, TargetEngine engine) {
+    WarehouseTable(
+            TranslatableTable table,
+            boolean requiresOssieTypeSystem,
+            TargetEngine engine,
+            java.util.Map<String, Integer> fractionDigits) {
         this.table = table;
         this.requiresOssieTypeSystem = requiresOssieTypeSystem;
         this.charAsVarchar = exposesCharAsVarchar(engine);
         this.widensTemporalPrecision = widensTemporalPrecision(engine);
+        this.truncatesToMilliseconds = engine != TargetEngine.OTHER;
+        this.fractionDigits = fractionDigits;
     }
 
     /**
@@ -150,7 +161,8 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
 
     @Override
     public RelNode toRel(RelOptTable.ToRelContext context, RelOptTable relOptTable) {
-        return table.toRel(context, relOptTable);
+        RelNode scan = table.toRel(context, relOptTable);
+        return truncatesToMilliseconds ? MillisecondTruncation.truncatedScan(scan, fractionDigits) : scan;
     }
 
     @Override

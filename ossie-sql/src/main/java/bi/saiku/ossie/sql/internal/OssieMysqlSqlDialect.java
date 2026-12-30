@@ -4,6 +4,7 @@
  */
 package bi.saiku.ossie.sql.internal;
 
+import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
@@ -12,11 +13,13 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlAbstractDateTimeLiteral;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlTimeLiteral;
 import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
@@ -53,6 +56,10 @@ import org.slf4j.LoggerFactory;
  * ({@link LikeEscapeUnparse}): MySQL's default {@code LIKE} escape is a backslash. With {@code
  * NO_BACKSLASH_ESCAPES} it has none (and rejects {@code ESCAPE ''}), so the {@code LIKE} is left as
  * is.
+ *
+ * <p>In a grouped query, a {@code NULLS} placement emulated as {@code ORDER BY expr IS NULL} over a
+ * GROUP BY expression is written {@code MIN(expr) IS NULL} ({@link MysqlGroupedNullOrdering}):
+ * with {@code only_full_group_by} MySQL rejects the expression itself.
  *
  * <p>A time literal is written as {@code CAST('hh:mm:ss.fff' AS TIME(6))}. MySQL (checked with
  * 8.4) matches no row for an {@code IN} list of two or more {@code TIME} literals whose fractional
@@ -114,6 +121,13 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
     @Override
     public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+        if (call instanceof SqlSelect select) {
+            SqlSelect aliased = MysqlGroupedNullOrdering.rewrite(select);
+            if (aliased != select) {
+                super.unparseCall(writer, aliased, leftPrec, rightPrec);
+                return;
+            }
+        }
         if (call.getOperator() == SqlStdOperatorTable.CONCAT) {
             SqlLibraryOperators.CONCAT_FUNCTION
                     .createCall(call.getParserPosition(), concatOperands(call))
@@ -134,6 +148,11 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
         StringBuilder value = new StringBuilder();
         quoteStringLiteral(value, null, literal.toFormattedString());
         writer.literal("CAST(" + value + " AS TIME(6))");
+    }
+
+    @Override
+    public RexNode prepareUnparse(RexNode rex) {
+        return MillisecondTruncation.prepare(TargetEngine.MYSQL, super.prepareUnparse(rex));
     }
 
     /** The operands of a {@code ||} chain, nested {@code ||} calls flattened in order. */
