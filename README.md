@@ -488,24 +488,27 @@ The engine picks one of two modes from the document's `version`:
   - When the data violates a relationship's declared cardinality (a
     "many-to-one" key that matches several rows), a branch still counts
     each home row once per group: it aggregates the distinct home rows
-    of each group, identified by the home dataset's `primary_key`, or,
-    without one (or with a computed one), by a row number synthesized
-    over the home dataset (`ROW_NUMBER() OVER ()`, the "row numbering"
-    of the Layer 2 reference evaluation, Section 9). A branch whose
-    joins all match the joined dataset's `primary_key` skips this, as
-    no home row can repeat.
-  - A declared `primary_key` is trusted to be unique, in the spirit of
-    the specification's "RELY" constraints (Appendix A.1); it is not
-    checked against the data. If it is not unique:
-    - a joined dataset whose `primary_key` has duplicates matches a home
-      row more than once, and since the join is on that key the
-      `DISTINCT` above is skipped, so values can be inflated (e.g.
-      `order_lines` → `orders` → `customers` with a customer duplicated
-      counts that customer's lines twice: 4 instead of 2);
-    - a home dataset with exact duplicate rows under its `primary_key`
-      counts such a row once in each group (the `DISTINCT` collapses
-      it) but twice in a query without dimensions, so the groups do not
-      add up to the total.
+    of each group, identified by a row number synthesized over the home
+    dataset (`ROW_NUMBER() OVER ()`, the "row numbering" of the Layer 2
+    reference evaluation, Section 9). A declared `primary_key` is not
+    trusted to be unique: the result is the Layer 2 one whether or not
+    the data satisfies it, so a joined dataset whose key repeats does
+    not repeat home rows, and home rows that repeat one key value still
+    each count. Only a branch that joins nothing skips this. (A trusted,
+    "RELY"-style opt-in that skips it for keys known to be unique may
+    come later.)
+  - Cost: every branch that joins another dataset takes `SELECT
+    DISTINCT` over the numbered home rows before aggregating. On a
+    clean star (orders → customers on a unique key, best of three runs,
+    0.2.0 against the previous trusted-key plan), grouping by a customer
+    column took 139 ms instead of 34 ms on H2 (20k orders), 95 instead
+    of 46 on DuckDB (1M), 686 instead of 120 on Postgres (1M) and 746
+    instead of 286 on MySQL (300k), about 2 to 6 times as long; with a
+    filter on customers instead, 1.0 to 3.2 times.
+  - Legacy documents (`0.1.x`, `0.2.0.dev0`) do not get this: their
+    shelf queries join the datasets plainly (star-join semantics), so a
+    "many-to-one" key that matches several rows repeats the rows it
+    matches. Move the document to `0.3.0.dev0` to count each row once.
   - Known limit: several branches are combined with `MAX`, which
     Postgres does not define for `BOOLEAN`, so a boolean-valued
     component (e.g. `BOOL_AND(x)`) fails on Postgres when combined with
