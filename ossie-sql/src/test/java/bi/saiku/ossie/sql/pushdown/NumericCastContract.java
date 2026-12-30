@@ -59,7 +59,11 @@ public abstract class NumericCastContract {
             new StringCase("9223372036854775808", ERR, ERR, ERR, "9.223372036854776E18", "9.223372E18"),
             new StringCase("99999999.99", ERR, ERR, "99999999.99", "9.999999999E7", "1.0E8"),
             new StringCase("1e-400", ERR, ERR, "0.00", "~0.0", "~0.0"),
-            new StringCase(" 12 ", "12", "12", "12.00", "12.0", "12.0"));
+            new StringCase(" 12 ", "12", "12", "12.00", "12.0", "12.0"),
+            // Calcite truncates a string's extra places toward zero
+            new StringCase("12345678.999", ERR, ERR, "12345678.99", "1.2345678999E7", "1.2345679E7"),
+            new StringCase("-1.999", ERR, ERR, "-1.99", "-1.999", "-1.999"),
+            new StringCase("18446744073709551615", ERR, ERR, ERR, "1.8446744073709552E19", "1.8446744E19"));
 
     /** {@code [expression over num_vals row 1, Calcite's result]}. */
     private static final String[][] NUMBERS = {
@@ -80,6 +84,26 @@ public abstract class NumericCastContract {
         {"CAST(\"d\" * 10 AS SMALLINT)", ERR},
         {"CAST(\"i\" - 111111 AS INTEGER)", "12345"},
         {"CAST(-\"u\" AS BIGINT)", ERR},
+        // Calcite truncates toward zero when a cast drops places
+        {"CAST(\"x\" AS DECIMAL(5, 2))", "123.45"},
+        {"CAST(-\"x\" AS DECIMAL(5, 2))", "-123.45"},
+        {"CAST(\"x\" AS INTEGER)", "123"},
+        {"CAST(\"d\" AS INTEGER)", "12345"},
+        {"CAST(-\"d\" AS INTEGER)", "-12345"},
+        {"CAST(\"d\" AS BIGINT)", "12345"},
+        {"CAST(\"y\" AS INTEGER)", "-2"},
+        {"CAST(-\"y\" AS BIGINT)", "2"},
+        {"CAST(\"y\" AS DECIMAL(5, 1))", "-2.7"},
+        {"CAST(\"x\" * 2 AS DECIMAL(6, 2))", "246.91"},
+        {"CAST(\"x\" / 7 AS DECIMAL(6, 2))", "17.63"},
+        {"CAST(\"f\" / 3 AS DECIMAL(15, 2))", "3333333333.33"},
+        {"CAST(2.5 AS BIGINT)", "2"},
+        {"CAST(-2.5 AS BIGINT)", "-2"},
+        {"CAST(2.7 AS INTEGER)", "2"},
+        // larger than BIGINT, with a fraction
+        {"CAST(\"z\" AS BIGINT)", ERR},
+        {"CAST(\"z\" * 1 AS BIGINT)", ERR},
+        {"CAST(\"f\" * 1e10 AS BIGINT)", ERR},
         // arithmetic narrowed to a DECIMAL it does not fit
         {"CAST(\"b\" * 10 AS DECIMAL(12, 2))", ERR},
         {"CAST(\"d\" * \"d\" AS DECIMAL(10, 2))", ERR},
@@ -124,8 +148,9 @@ public abstract class NumericCastContract {
             st.execute("CREATE TABLE edge_vals (id INT, s VARCHAR(40))");
             st.execute("DROP TABLE IF EXISTS num_vals");
             st.execute("CREATE TABLE num_vals (id INT, d DECIMAL(10, 2), f " + doubleType() + ", b BIGINT, i INT, u "
-                    + wideDecimalType() + ")");
-            st.execute("INSERT INTO num_vals VALUES (1, 12345.67, 1e10, 99999999999, 123456, 18446744073709551615)");
+                    + wideDecimalType() + ", x DECIMAL(10, 3), y " + doubleType() + ", z DECIMAL(25, 2))");
+            st.execute("INSERT INTO num_vals VALUES (1, 12345.67, 1e10, 99999999999, 123456, 18446744073709551615,"
+                    + " 123.456, -2.75, 100000000000000000000.25)");
             try (PreparedStatement ps = c.prepareStatement("INSERT INTO edge_vals VALUES (?, ?)")) {
                 for (int i = 0; i < STRINGS.size(); i++) {
                     ps.setInt(1, i + 1);
@@ -161,6 +186,53 @@ public abstract class NumericCastContract {
                 String sql = "SELECT " + n[0] + " FROM \"num_vals\" WHERE \"id\" = 1";
                 check(failures, "executeSql " + n[0], n[1], "DECIMAL", () -> first(engine, sql));
                 check(failures, "factory " + n[0], n[1], "DECIMAL", () -> first(factory, sql));
+            }
+        }
+        assertEquals(List.of(), failures, version);
+    }
+
+    /** {@code [query, Calcite's result]}: casts over a UNION and of bind parameters, on the factory path. */
+    private static final Object[][] QUERIES = {
+        {
+            "SELECT CAST(\"v\" AS BIGINT) FROM (SELECT \"z\" AS \"v\" FROM \"num_vals\""
+                    + " UNION ALL SELECT CAST(1 AS DECIMAL(25, 2)) FROM (VALUES (1))) ORDER BY 1 DESC",
+            null,
+            ERR
+        },
+        {
+            "SELECT CAST(\"v\" AS INTEGER) FROM (SELECT \"x\" AS \"v\" FROM \"num_vals\""
+                    + " UNION ALL SELECT CAST(-1.5 AS DECIMAL(10, 3)) FROM (VALUES (1))) ORDER BY 1 DESC",
+            null,
+            "123"
+        },
+        {
+            "SELECT CAST(\"x\" + CAST(? AS DECIMAL(10, 3)) AS INTEGER) FROM \"num_vals\" WHERE \"id\" = 1",
+            new BigDecimal("0.1"),
+            "123"
+        },
+        {
+            "SELECT CAST(\"x\" * CAST(? AS DECIMAL(10, 3)) AS DECIMAL(8, 2)) FROM \"num_vals\" WHERE \"id\" = 1",
+            new BigDecimal("-1"),
+            "-123.45"
+        },
+    };
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void unionsAndParametersGiveCalcitesValueOrFail(String version) throws Exception {
+        List<String> failures = new ArrayList<>();
+        try (Connection factory = DriverManager.getConnection(factoryUrl(doc(version), version))) {
+            for (Object[] q : QUERIES) {
+                String sql = (String) q[0];
+                check(failures, "factory " + sql, (String) q[2], "DECIMAL", () -> {
+                    try (PreparedStatement ps = factory.prepareStatement(sql)) {
+                        if (q[1] != null) ps.setBigDecimal(1, (BigDecimal) q[1]);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            rs.next();
+                            return rs.getObject(1);
+                        }
+                    }
+                });
             }
         }
         assertEquals(List.of(), failures, version);
