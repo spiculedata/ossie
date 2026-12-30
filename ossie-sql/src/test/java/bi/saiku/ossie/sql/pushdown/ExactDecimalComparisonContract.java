@@ -157,6 +157,10 @@ public abstract class ExactDecimalComparisonContract {
             st.execute("INSERT INTO xc VALUES (5, 1, 1.50, 1.0000, 1)");
             st.execute("INSERT INTO xc VALUES (6, 2, 2.00, 2.5000, 2)");
             st.execute("INSERT INTO xc VALUES (7, NULL, NULL, NULL, NULL)");
+            st.execute("DROP TABLE IF EXISTS xw");
+            st.execute("CREATE TABLE xw (id INT, g INT, i INT, m DECIMAL(19,2), w DECIMAL(38,2))");
+            st.execute("INSERT INTO xw VALUES (1, 1, 1, 1.25, 1.25), (2, 1, 2, 2.50, 2.50), (3, 1, 4, 4.75, 4.75),"
+                    + " (4, 2, 5, -1.00, -1.00), (5, 2, 8, 3.00, 3.00), (6, 3, 7, 0.10, 0.10)");
             st.execute("DROP TABLE IF EXISTS xo");
             st.execute("CREATE TABLE xo (id INT, k DECIMAL(38,0))");
             st.execute("INSERT INTO xo VALUES (1, 100000000000000000000000000000000001),"
@@ -313,6 +317,88 @@ public abstract class ExactDecimalComparisonContract {
         } catch (SQLException e) {
             // loud: fine
         }
+    }
+
+    /** Columns of {@code xw}, each by group {@code g} (rows 1-3, 4-5, 6). */
+    private static final Map<String, List<List<String>>> WINDOW_VALUES = Map.of(
+            "i", List.of(List.of("1", "2", "4"), List.of("5", "8"), List.of("7")),
+            "m", List.of(List.of("1.25", "2.50", "4.75"), List.of("-1.00", "3.00"), List.of("0.10")),
+            "w", List.of(List.of("1.25", "2.50", "4.75"), List.of("-1.00", "3.00"), List.of("0.10")));
+
+    /**
+     * Windowed STDDEV and VAR, alone and beside AVG, of an INT, a DECIMAL(19, 2) and a DECIMAL(38, 2)
+     * are within one unit at their declared scale (at least six places on 0.3) and must run on a
+     * 0.3 connection. (H2's windows run in Calcite, whose casts truncate, and DuckDB truncates a
+     * DECIMAL cast: each can be one unit low; #43 makes both round.) Calcite expands a windowed variance into sums and counts cast to the variance's type,
+     * which is not a common type that drops places.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void windowedDeviationsKeepTheirFraction(String version) throws Exception {
+        boolean legacy = !version.equals("0.3.0.dev0");
+        String fields = "  - {name: id, expression: {sql: \"id\"}}\n";
+        String doc = legacy
+                ? "version: 0.2.0.dev0\nsemantic_model:\n- name: X\n  datasets:\n  - name: xw\n    source: xw\n"
+                        + "    primary_key: [id]\n    fields:\n    - name: id\n"
+                        + "      expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}\n"
+                : "version: 0.3.0.dev0\nname: X\ndatasets:\n- name: xw\n  source: xw\n  primary_key: [id]\n"
+                        + "  fields:\n" + fields;
+        List<String> wrong = new ArrayList<>();
+        try (OssieEngine engine = OssieEngine.builder()
+                        .semanticModelYaml(doc)
+                        .jdbcUrl(jdbcUrl())
+                        .credentials(user(), password())
+                        .build();
+                Connection viaEngine = engine.openConnection();
+                Connection viaFactory = DriverManager.getConnection(
+                        factoryUrl(doc), OssieSchemaFactory.connectionProperties(version))) {
+            for (String column : List.of("i", "m", "w")) {
+                for (String function : List.of("STDDEV_POP", "STDDEV_SAMP", "VAR_POP", "VAR_SAMP")) {
+                    for (boolean withAvg : List.of(false, true)) {
+                        String over = function + "(\"" + column + "\") OVER (PARTITION BY \"g\")";
+                        String sql = "SELECT "
+                                + (withAvg ? "AVG(\"" + column + "\") OVER (PARTITION BY \"g\"), " : "")
+                                + over + " FROM \"xw\" ORDER BY \"id\"";
+                        for (Connection c : List.of(viaEngine, viaFactory)) {
+                            String path = c == viaEngine ? "openConnection" : "factory";
+                            try (Statement st = c.createStatement();
+                                    ResultSet rs = st.executeQuery(sql)) {
+                                int at = withAvg ? 2 : 1;
+                                // at the result's declared scale (at least 6 on 0.3), whatever places come back
+                                int declared = rs.getMetaData().getScale(at);
+                                int places = legacy ? declared : Math.max(declared, 6);
+                                for (List<String> group : WINDOW_VALUES.get(column)) {
+                                    BigDecimal exact = exactAggregate(
+                                            function,
+                                            group.stream().map(BigDecimal::new).toList());
+                                    for (int r = 0; r < group.size(); r++) {
+                                        rs.next();
+                                        Object got = rs.getObject(at);
+                                        boolean right = exact == null ? got == null : within(got, exact, places);
+                                        if (!right) {
+                                            wrong.add(
+                                                    path + " SILENT " + sql + " -> " + got + " (exact " + exact + ")");
+                                        }
+                                    }
+                                }
+                            } catch (SQLException | RuntimeException e) {
+                                String m = messages(e);
+                                boolean clear = m.contains("decimal places") || m.contains("cannot type exactly");
+                                if (!legacy || !clear) wrong.add(path + " LOUD " + sql + " -> " + m.split("\n")[0]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(List.of(), wrong, version);
+    }
+
+    /** Whether {@code got} is within one unit in the last of {@code places} places of exact. */
+    private static boolean within(Object got, BigDecimal exact, int places) {
+        if (got == null) return false;
+        BigDecimal value = new BigDecimal(got.toString());
+        return value.subtract(exact).abs().compareTo(BigDecimal.ONE.movePointLeft(places)) < 0;
     }
 
     /** Whether {@code got} is within one unit in its last place, of at least {@code places}, of exact. */

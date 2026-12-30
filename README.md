@@ -692,9 +692,12 @@ raw `executeSql` included:
   `DECIMAL(38, max(s, 6))`, so `AVG` of the integers 1, 2 and 5 is `2.666667`, not `2`. Calcite's
   default types the mean as its argument and casts the warehouse's result back to it. The places
   are kept even when they take integer digits from the argument: `AVG` of a `DECIMAL(38, 0)` is a
-  `DECIMAL(38, 6)` (1 and 2 give `1.5`). A mean or sum with more than 32 integer digits then fails
-  with the warehouse's overflow error; MySQL, whose `CAST` would clamp it, is sent the cast as
-  `DECIMAL(65, s)`, its widest, and the value comes back exact.
+  `DECIMAL(38, 6)` (1 and 2 give `1.5`). On Postgres, H2 and DuckDB a mean or sum with more than
+  32 integer digits then fails with the warehouse's overflow error. MySQL and MariaDB are the
+  exception: their `CAST` would clamp such a value, so it is sent as `DECIMAL(65, s)`, their
+  widest, and the mean comes back exact even though it does not fit the declared type.
+  Windowed `STDDEV` and `VAR` run as their grouped forms do: Calcite writes them as windowed sums
+  and counts cast to the result's type, which is not a common type that drops places.
   Warehouse DECIMAL columns keep their declared precision, up to the connection's limit. A column
   the connection cannot type exactly (no declared precision, as Postgres `numeric` and H2
   `NUMERIC`; more digits than the limit; a scale above it) fails, naming the column, in any query
