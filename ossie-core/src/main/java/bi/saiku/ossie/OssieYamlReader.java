@@ -14,6 +14,8 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonDeserializer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.cfg.CoercionAction;
+import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
 import com.fasterxml.jackson.databind.deser.DeserializationProblemHandler;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.dataformat.yaml.JacksonYAMLParseException;
@@ -91,6 +93,9 @@ public final class OssieYamlReader {
         this.yaml = new ObjectMapper(yamlFactory());
         this.yaml.disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
         this.yaml.enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+        // A key with nothing after it ("relationships:") is an empty string in the tree; where the
+        // model holds a list, map or object it means the key was left out.
+        this.yaml.coercionConfigDefaults().setCoercion(CoercionInputShape.EmptyString, CoercionAction.AsNull);
     }
 
     /**

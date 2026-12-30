@@ -33,8 +33,11 @@ import org.apache.calcite.sql.SqlDialect;
 public final class ModelTablesJdbcSchema extends JdbcSchema {
 
     private final Set<String> modelTables;
-    private final boolean requiresOssieTypeSystem;
     private final boolean charAsVarchar;
+
+    /** Finds the DECIMAL columns the warehouse declares no precision for, read once per table. */
+    final UndeclaredDecimals undeclaredDecimals = new UndeclaredDecimals();
+
     private final Lookup<Table> tables = new ModelTablesLookup();
 
     private ModelTablesJdbcSchema(
@@ -42,11 +45,9 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             SqlDialect dialect,
             JdbcConvention convention,
             Set<String> modelTables,
-            boolean requiresOssieTypeSystem,
             boolean charAsVarchar) {
         super(dataSource, dialect, convention, null, null);
         this.modelTables = modelTables;
-        this.requiresOssieTypeSystem = requiresOssieTypeSystem;
         this.charAsVarchar = charAsVarchar;
     }
 
@@ -56,8 +57,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
      * with {@code dialect}, exposing the source tables of {@code model}'s datasets as {@link
      * WarehouseTable}s.
      *
-     * @param documentVersion the Ossie document's {@code version}; a {@code 0.3.0.dev0} document's
-     *     tables are read only on connections with {@link OssieTypeSystem}
+     * @param documentVersion the Ossie document's {@code version} (the tables of every version are
+     *     read only on connections with {@link OssieTypeSystem}, see {@link WarehouseTable})
      * @param engine the warehouse, which decides how {@code CHAR} columns are exposed ({@link
      *     WarehouseTable#exposesCharAsVarchar})
      */
@@ -72,12 +73,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
         Expression expression = Schemas.subSchemaExpression(parentSchema, name, JdbcSchema.class);
         JdbcConvention convention = JdbcConvention.of(dialect, expression, name);
         return new ModelTablesJdbcSchema(
-                dataSource,
-                dialect,
-                convention,
-                sourceTables(model),
-                PortableExpressions.usesOssieSemantics(documentVersion),
-                WarehouseTable.exposesCharAsVarchar(engine));
+                dataSource, dialect, convention, sourceTables(model), WarehouseTable.exposesCharAsVarchar(engine));
     }
 
     /** The lower-cased source table names of the model's datasets. */
@@ -107,9 +103,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
         public Table get(String name) {
             if (!isModelTable(name)) return null;
             Table table = ModelTablesJdbcSchema.super.tables().get(name);
-            return table instanceof TranslatableTable jdbcTable
-                    ? new WarehouseTable(jdbcTable, requiresOssieTypeSystem, charAsVarchar)
-                    : table;
+            return table instanceof TranslatableTable jdbcTable ? new WarehouseTable(jdbcTable, charAsVarchar) : table;
         }
 
         @Override

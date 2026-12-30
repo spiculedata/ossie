@@ -56,7 +56,8 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * warehouse. MySQL's stock dialect already allows 65 digits.
  *
  * <p>An unrecognised warehouse ({@link TargetEngine#OTHER}: Snowflake, Redshift, SQL Server,
- * Oracle…) keeps the dialect Calcite's auto-detection picks, rebuilt with a type system that allows
+ * Oracle…) keeps the dialect Calcite's auto-detection picks, with string literals that no engine
+ * can misread ({@link UnrecognisedWarehouse}), rebuilt with a type system that allows
  * 38-digit DECIMALs ({@link #widened}), so the casts of a rewritten {@code ROUND(a / b, 2)} or
  * {@code bigint / b} are not capped at 19 digits and overflow on the warehouse.
  *
@@ -64,7 +65,8 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * PortableExpressions#usesOssieSemantics}), where every expression is OSSIE_SQL_2026. A legacy
  * document of any version keeps the dialects it had before (Calcite's Postgres dialect for DuckDB,
  * Calcite's auto-detection otherwise) and its SQL pushes down unchanged, MySQL's string literals
- * and {@code LIKE} apart.
+ * and {@code LIKE} apart, except that their DECIMAL casts allow 38 digits, as the {@link
+ * OssieTypeSystem} every connection uses derives them (an AVG is cast to a 38-digit DECIMAL).
  *
  * <p>On Postgres, H2 and MySQL, for documents of every version, a {@code LIKE} without {@code
  * ESCAPE} is written with {@code ESCAPE ''} ({@link LikeEscapeUnparse}): those warehouses read a
@@ -76,6 +78,16 @@ public final class OssieSqlDialects {
     /** Calcite's Postgres type system with 38-digit DECIMALs. */
     private static final RelDataTypeSystem POSTGRES_TYPES =
             OssieTypeSystem.wideDecimals(PostgresqlSqlDialect.POSTGRESQL_TYPE_SYSTEM);
+
+    /** Calcite's default type system with 38-digit DECIMALs, for the legacy H2 dialect. */
+    private static final RelDataTypeSystem LEGACY_H2_TYPES = OssieTypeSystem.wideDecimals(RelDataTypeSystem.DEFAULT);
+
+    /**
+     * Legacy documents on DuckDB: Calcite's Postgres dialect, with 38-digit DECIMAL casts, so the
+     * DECIMAL the Ossie type system derives (an AVG's) is never cast narrower.
+     */
+    public static final SqlDialect LEGACY_DUCKDB =
+            new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT.withDataTypeSystem(POSTGRES_TYPES));
 
     /**
      * DuckDB: Postgres syntax (no CHARACTER SET on casts), NULLs last in both directions; {@code
@@ -118,11 +130,11 @@ public final class OssieSqlDialects {
         TargetEngine engine = TargetEngine.fromJdbcUrl(jdbcUrl);
         if (!PortableExpressions.usesOssieSemantics(documentVersion)) {
             return switch (engine) {
-                case DUCKDB -> metaData -> PostgresqlSqlDialect.DEFAULT;
+                case DUCKDB -> metaData -> LEGACY_DUCKDB;
                 case MYSQL -> OssieMysqlSqlDialect::create;
                 case POSTGRES -> OssieSqlDialects::legacyPostgres;
                 case H2 -> OssieSqlDialects::legacyH2;
-                case OTHER -> SqlDialectFactoryImpl.INSTANCE;
+                case OTHER -> metaData -> widened(UnrecognisedWarehouse.dialect(metaData), metaData);
             };
         }
         return switch (engine) {
@@ -130,7 +142,7 @@ public final class OssieSqlDialects {
             case H2 -> metaData -> H2;
             case POSTGRES -> OssieSqlDialects::postgres;
             case MYSQL -> OssieMysqlSqlDialect::create;
-            case OTHER -> metaData -> widened(SqlDialectFactoryImpl.INSTANCE.create(metaData), metaData);
+            case OTHER -> metaData -> widened(UnrecognisedWarehouse.dialect(metaData), metaData);
         };
     }
 
@@ -187,19 +199,19 @@ public final class OssieSqlDialects {
 
     /**
      * Legacy documents on Postgres: what Calcite's auto-detection builds ({@link
-     * SqlDialectFactoryImpl}), with {@code LIKE} written without a default escape.
+     * SqlDialectFactoryImpl}), with 38-digit DECIMAL casts and {@code LIKE} written without a default
+     * escape.
      */
     static SqlDialect legacyPostgres(DatabaseMetaData metaData) {
-        return postgresNoLikeEscape(
-                SqlDialects.createContext(metaData).withDataTypeSystem(PostgresqlSqlDialect.POSTGRESQL_TYPE_SYSTEM));
+        return postgresNoLikeEscape(SqlDialects.createContext(metaData).withDataTypeSystem(POSTGRES_TYPES));
     }
 
     /**
      * Legacy documents on H2: what Calcite's auto-detection builds ({@link SqlDialectFactoryImpl}),
-     * with {@code LIKE} written without a default escape.
+     * with 38-digit DECIMAL casts and {@code LIKE} written without a default escape.
      */
     static SqlDialect legacyH2(DatabaseMetaData metaData) {
-        return new H2SqlDialect(SqlDialects.createContext(metaData)) {
+        return new H2SqlDialect(SqlDialects.createContext(metaData).withDataTypeSystem(LEGACY_H2_TYPES)) {
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                 if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))

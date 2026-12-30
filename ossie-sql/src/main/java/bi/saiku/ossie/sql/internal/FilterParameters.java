@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -72,8 +73,22 @@ public final class FilterParameters {
      */
     public static PreparedStatement prepare(Connection connection, Function<FilterValueWriter, String> translate)
             throws SQLException {
+        return prepare(connection, translate, value -> false);
+    }
+
+    /**
+     * As {@link #prepare(Connection, Function)}; a single value that {@code asLiterals} accepts, on a
+     * character column is written as a string literal, as IN lists are. Postgres needs that for its
+     * ENUM columns, which Calcite sees as VARCHAR: it gives a bare literal the column's type, but has
+     * no comparison between an ENUM and a VARCHAR parameter. Values with a backslash, or that cannot
+     * be a literal, stay bound. Leave out the bounds of a range: Calcite compares two literals in
+     * its own order and drops a range it finds empty.
+     */
+    public static PreparedStatement prepare(
+            Connection connection, Function<FilterValueWriter, String> translate, Predicate<String> asLiterals)
+            throws SQLException {
         try {
-            return prepareOnce(connection, translate);
+            return prepareOnce(connection, translate, asLiterals);
         } catch (StackOverflowError e) {
             throw new SQLNonTransientException(
                     "Filter too large to plan: reduce the number of filter values, or run the query on a thread with"
@@ -82,9 +97,10 @@ public final class FilterParameters {
         }
     }
 
-    private static PreparedStatement prepareOnce(Connection connection, Function<FilterValueWriter, String> translate)
+    private static PreparedStatement prepareOnce(
+            Connection connection, Function<FilterValueWriter, String> translate, Predicate<String> asLiterals)
             throws SQLException {
-        Markers markers = new Markers();
+        Markers markers = new Markers(asLiterals);
         String template = translate.apply(markers);
         List<Entry> occurrences = new ArrayList<>();
         String probeSql = markers.substitute(template, (i, entry) -> {
@@ -112,7 +128,7 @@ public final class FilterParameters {
     }
 
     private static boolean onlyCharacterValues(List<Entry> occurrences, List<FilterValueKind> kinds) {
-        return occurrences.stream().allMatch(e -> e instanceof Scalar)
+        return occurrences.stream().allMatch(e -> e instanceof Scalar scalar && !scalar.asLiteral())
                 && kinds.stream().allMatch(k -> k == FilterValueKind.CHARACTER);
     }
 
@@ -151,7 +167,8 @@ public final class FilterParameters {
         String sql(FilterValueKind kind, List<String> bound);
     }
 
-    private record Scalar(String value) implements Entry {
+    /** @param asLiteral whether the value is written as a literal on a character column, not bound */
+    private record Scalar(String value, boolean asLiteral) implements Entry {
         @Override
         public String probeSql() {
             return "?";
@@ -160,6 +177,7 @@ public final class FilterParameters {
         @Override
         public String sql(FilterValueKind kind, List<String> bound) {
             if (kind != FilterValueKind.CHARACTER) return kind.inline(value);
+            if (asLiteral) return OssieShelfSqlTranslator.stringLiteral(value);
             bound.add(value);
             return "?";
         }
@@ -215,10 +233,17 @@ public final class FilterParameters {
         private final String nonce = UUID.randomUUID().toString().replace("-", "");
         private final Pattern marker = Pattern.compile(DELIMITER + nonce + "_(\\d+)" + DELIMITER);
         private final List<Entry> entries = new ArrayList<>();
+        private final Predicate<String> asLiterals;
+
+        Markers(Predicate<String> asLiterals) {
+            this.asLiterals = asLiterals;
+        }
 
         @Override
         public String write(String value) {
-            return add(new Scalar(value));
+            boolean asLiteral =
+                    value != null && asLiterals.test(value) && literalSafe(value) && value.indexOf('\\') < 0;
+            return add(new Scalar(value, asLiteral));
         }
 
         @Override

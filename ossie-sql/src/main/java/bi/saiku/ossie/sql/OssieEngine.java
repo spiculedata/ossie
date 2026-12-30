@@ -24,6 +24,10 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -31,6 +35,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -73,6 +78,9 @@ import org.slf4j.LoggerFactory;
 public final class OssieEngine implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(OssieEngine.class);
+
+    /** SQLSTATE of a function or operator that does not exist. */
+    private static final String UNDEFINED_FUNCTION = "42883";
 
     private final OssieDocument document;
     private final SemanticModel semantic;
@@ -154,15 +162,56 @@ public final class OssieEngine implements AutoCloseable {
      * OssieResult#getGeneratedSql()} carries the {@link #compile(OssieQuery)} preview.
      */
     public OssieResult execute(OssieQuery query) throws SQLException {
+        try {
+            return execute(query, value -> false);
+        } catch (SQLException e) {
+            if (!isUndefinedOperator(e)) throw e;
+            // A Postgres ENUM column does not compare with a bound text value, only with a literal.
+            // The bounds of a range stay bound: Calcite would compare two literals in its own order.
+            Set<String> bounds = rangeBounds(query);
+            return execute(query, value -> !bounds.contains(value));
+        }
+    }
+
+    private OssieResult execute(OssieQuery query, Predicate<String> asLiterals) throws SQLException {
         String sql = compile(query);
         long start = System.currentTimeMillis();
         try (Connection conn = openConnection();
-                PreparedStatement stmt = FilterParameters.prepare(conn, values -> translator
-                        .withFilterValues(values)
-                        .translate(query, semantic, document.getVersion()));
+                PreparedStatement stmt = FilterParameters.prepare(
+                        conn,
+                        values -> translator.withFilterValues(values).translate(query, semantic, document.getVersion()),
+                        asLiterals);
                 ResultSet rs = stmt.executeQuery()) {
             return materialise(sql, rs, System.currentTimeMillis() - start, metricKeys(query));
         }
+    }
+
+    /** Whether the warehouse failed the query with Postgres's "operator does not exist". */
+    private static boolean isUndefinedOperator(SQLException e) {
+        Throwable cause = e;
+        for (int depth = 0; cause != null && depth < 20; depth++, cause = cause.getCause()) {
+            if (cause instanceof SQLException sql && UNDEFINED_FUNCTION.equals(sql.getSQLState())) return true;
+        }
+        return false;
+    }
+
+    /** The values of filters that together bound one field on both sides. */
+    private static Set<String> rangeBounds(OssieQuery query) {
+        Map<List<String>, List<String>> byField = new HashMap<>();
+        for (OssieQuery.FilterExpr f : query.getFilters()) {
+            String op = f.getOp() == null ? "EQ" : f.getOp().toUpperCase(Locale.ROOT);
+            List<String> bounds =
+                    switch (op) {
+                        case "LT", "LTE", "GT", "GTE" -> Collections.singletonList(f.getValue());
+                        case "BETWEEN" -> f.getValues();
+                        default -> List.of();
+                    };
+            byField.computeIfAbsent(Arrays.asList(f.getDataset(), f.getField()), k -> new ArrayList<>())
+                    .addAll(bounds == null ? List.of() : bounds);
+        }
+        Set<String> all = new HashSet<>();
+        byField.values().stream().filter(bounds -> bounds.size() > 1).forEach(all::addAll);
+        return all;
     }
 
     /**
@@ -207,8 +256,9 @@ public final class OssieEngine implements AutoCloseable {
         // regardless of the operator's chosen case in the YAML.
         props.setProperty("caseSensitive", "false");
         // 38-digit DECIMALs, so OSSIE_SQL_2026 true division of wide integers and decimals neither
-        // overflows nor loses scale (see OssieTypeSystem). Legacy documents keep Calcite's default.
-        // The same properties a connection over OssieSchemaFactory needs.
+        // overflows nor loses scale, and an AVG of an integer that keeps its fraction (see
+        // OssieTypeSystem), for documents of every version. The same properties a connection over
+        // OssieSchemaFactory needs.
         props.putAll(OssieSchemaFactory.connectionProperties(document.getVersion()));
         return connections.connect(props);
     }
