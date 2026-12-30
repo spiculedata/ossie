@@ -17,7 +17,8 @@ import org.apache.calcite.sql.SqlKind;
 
 /**
  * Refuses a row-value {@code IN} subquery that {@link RowValueInRewrite} left to Calcite (one with
- * an aggregate or window on its left) when Calcite would get its answer wrong: anywhere but a
+ * an aggregate or window on its left, or in a {@code HAVING} condition it does not move to {@code
+ * WHERE}) when Calcite would get its answer wrong: anywhere but a
  * condition reached through {@code AND} / {@code OR} (where Calcite's IN is right), when a
  * compared column on either side can be NULL.
  */
@@ -56,9 +57,10 @@ final class RowValueInCheck {
         if (rex instanceof RexSubQuery subQuery) {
             if (!positive && isRowValueIn(subQuery) && comparesNullable(subQuery)) {
                 throw new UnsupportedOperationException(REFUSED
-                        + " its left side has an aggregate and a compared column can be NULL, where Calcite"
-                        + " returns NULL instead of FALSE. Compute the aggregate in a derived table first,"
-                        + " or filter out the NULLs.");
+                        + " a compared column can be NULL, where Calcite returns NULL instead of FALSE, and"
+                        + " Ossie does not rewrite this form (an aggregate on the left side, or a HAVING"
+                        + " condition that is not a NOT IN of GROUP BY columns joined by AND). Compute the"
+                        + " aggregate in a derived table first, or filter out the NULLs.");
             }
             check(subQuery.rel);
         }

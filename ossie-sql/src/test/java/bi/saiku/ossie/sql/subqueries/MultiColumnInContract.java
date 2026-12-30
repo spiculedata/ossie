@@ -208,6 +208,47 @@ public abstract class MultiColumnInContract {
                         "SELECT \"id\" FROM " + KK + " WHERE (\"k\", \"id\") NOT IN (SELECT \"s\", \"id\" FROM " + SS
                                 + " UNION ALL SELECT CAST(NULL AS INTEGER), 7 FROM " + SS + " WHERE \"id\" = 1)",
                         "1 2 3 5 6"),
+                // HAVING on group keys, with NULL keys that differ in the other column
+                of(
+                        "SELECT MIN(\"id\") FROM " + KK + " GROUP BY \"g\", \"k\" HAVING (\"g\", \"k\") NOT IN"
+                                + " (SELECT \"g\", \"s\" FROM " + SS + " WHERE \"g\" = 'a')",
+                        "2 4 5 6 7 8"),
+                of(
+                        "SELECT MIN(\"id\") FROM " + KK + " GROUP BY \"g\", \"k\" HAVING COUNT(*) > 0 AND (\"g\","
+                                + " \"k\") NOT IN (SELECT \"g\", \"s\" FROM " + SS + " WHERE \"g\" = 'a')",
+                        "2 4 5 6 7 8"),
+                // ...but not next to an aggregate under OR, which cannot move to WHERE
+                of(
+                        "SELECT MIN(\"id\") FROM " + KK + " GROUP BY \"g\", \"k\" HAVING COUNT(*) > 5 OR (\"g\","
+                                + " \"k\") NOT IN (SELECT \"g\", \"s\" FROM " + SS + " WHERE \"g\" = 'a')",
+                        REFUSED),
+                // simplified to a cast of a boolean (MySQL / MariaDB have no CAST AS BOOLEAN)
+                of(
+                        "SELECT \"id\", COALESCE((\"k\", \"id\") NOT IN " + sub + ", FALSE) FROM " + KK,
+                        "1:true 2:true 3:true 4:false 5:true 6:true 7:true 8:false"),
+                of(
+                        "SELECT \"id\", (\"k\", \"id\") NOT IN (SELECT \"s\", 1 FROM " + SS
+                                + " WHERE \"s\" IS NULL) FROM " + KK,
+                        "1:null 2:true 3:true 4:true 5:true 6:true 7:true 8:true"),
+                // <> ALL is NOT IN and = ANY is IN
+                of(
+                        "SELECT \"id\", (\"k\", \"id\") <> ALL " + sub + " FROM " + KK,
+                        "1:true 2:true 3:true 4:null 5:true 6:true 7:true 8:false"),
+                of(
+                        "SELECT \"id\", (\"k\", \"id\") = ANY " + sub + " FROM " + KK,
+                        "1:false 2:false 3:false 4:null 5:false 6:false 7:false 8:true"),
+                of("SELECT \"id\" FROM " + KK + " WHERE (\"k\", \"id\") <> ALL " + sub, "1 2 3 5 6 7"),
+                of("SELECT \"id\" FROM " + KK + " WHERE (\"k\", \"id\") = ANY " + sub, "8"),
+                // a row-value NOT IN inside the subquery, and a subquery with ORDER BY ... LIMIT
+                of(
+                        "SELECT \"id\" FROM " + KK + " WHERE (\"k\", \"id\") NOT IN (SELECT \"s\", \"id\" FROM " + SS
+                                + " WHERE (\"s\", \"g\") NOT IN (SELECT \"k\", \"g\" FROM " + KK
+                                + " AS \"kkb\" WHERE \"kkb\".\"id\" > 5))",
+                        "1 2 3 4 5 6 7 8"),
+                of(
+                        "SELECT \"id\" FROM " + KK + " WHERE (\"k\", \"id\") NOT IN (SELECT \"s\", \"id\" FROM " + SS
+                                + " ORDER BY \"id\" LIMIT 2)",
+                        failsOnCalcite141("1 2 3 4 5 6 7 8")),
                 // control: single-column NOT IN with NULLs
                 of("SELECT \"id\" FROM " + KK + " WHERE \"k\" NOT IN (SELECT \"s\" FROM " + SS + ")", ""),
                 of(
@@ -221,8 +262,9 @@ public abstract class MultiColumnInContract {
 
     /**
      * {@code expected}, but on Calcite 1.41 a failure: its decorrelator cannot plan two correlated
-     * scalar subqueries in one select list, or one in a join condition, and the statement fails
-     * to prepare (loudly). Calcite 1.42 plans both.
+     * scalar subqueries in one select list, one in a join condition, or a NOT IN over a subquery
+     * with ORDER BY ... LIMIT, and the statement fails to prepare (loudly). Calcite 1.42 plans
+     * them.
      */
     private static String failsOnCalcite141(String expected) {
         return new org.apache.calcite.jdbc.Driver().getMinorVersion() < 42 ? FAILS : expected;

@@ -12,6 +12,9 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
@@ -21,6 +24,7 @@ import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
 import org.apache.calcite.sql.fun.SqlLibraryOperators;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -102,6 +106,28 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
                     e.getMessage());
             return true;
         }
+    }
+
+    /**
+     * A cast of a BOOLEAN to BOOLEAN (Calcite writes one when it simplifies a boolean expression that
+     * only changes nullability) as its operand: MySQL and MariaDB do not parse {@code CAST(x AS
+     * BOOLEAN)}.
+     */
+    @Override
+    public RexNode prepareUnparse(RexNode rex) {
+        return super.prepareUnparse(rex).accept(new RexShuttle() {
+            @Override
+            public RexNode visitCall(RexCall call) {
+                RexNode visited = super.visitCall(call);
+                if (visited instanceof RexCall cast
+                        && cast.getKind() == SqlKind.CAST
+                        && cast.getType().getSqlTypeName() == SqlTypeName.BOOLEAN
+                        && cast.getOperands().get(0).getType().getSqlTypeName() == SqlTypeName.BOOLEAN) {
+                    return cast.getOperands().get(0);
+                }
+                return visited;
+            }
+        });
     }
 
     @Override

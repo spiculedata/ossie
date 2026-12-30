@@ -22,9 +22,11 @@ import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlSelect;
+import org.apache.calcite.sql.fun.SqlQuantifyOperator;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.util.SqlShuttle;
+import org.apache.calcite.util.Litmus;
 
 /**
  * Rewrites a row-value {@code IN} / {@code NOT IN} subquery, {@code (a, b) [NOT] IN (SELECT c, d
@@ -41,14 +43,27 @@ import org.apache.calcite.sql.util.SqlShuttle;
  * <p>With {@code q} the subquery, aliased {@code q(c0, c1, ...)}:
  *
  * <ul>
- *   <li>{@code (a, b) IN q} as a value becomes {@code CASE WHEN EXISTS (SELECT 1 FROM q WHERE a =
- *       c0 AND b = c1) THEN TRUE WHEN EXISTS (SELECT 1 FROM q WHERE (a = c0 OR a IS NULL OR c0 IS
- *       NULL) AND (b = c1 OR b IS NULL OR c1 IS NULL)) THEN NULL ELSE FALSE END}, and {@code NOT
- *       IN} its negation.
- *   <li>Where UNKNOWN and FALSE act the same (a {@code WHERE}, {@code HAVING} or {@code ON}
- *       condition, reached through {@code AND} / {@code OR} only), {@code NOT IN} becomes {@code
- *       NOT EXISTS} of the second subquery, and {@code IN}, which Calcite already gets right there,
- *       is kept.
+ *   <li>{@code (a, b) IN q} as a value becomes {@code CASE WHEN r = 2 THEN TRUE WHEN r = 1 THEN NULL
+ *       ELSE FALSE END}, with {@code r} the scalar subquery {@code SELECT MAX(CASE WHEN a = c0 AND b
+ *       = c1 THEN 2 WHEN <not different> THEN 1 ELSE 0 END) FROM q}, where {@code <not different>}
+ *       is {@code (a = c0 OR a IS NULL OR c0 IS NULL) AND (b = c1 OR b IS NULL OR c1 IS NULL)};
+ *       {@code NOT IN} is its negation.
+ *   <li>Where UNKNOWN and FALSE act the same (a {@code WHERE} or {@code ON} condition, reached
+ *       through {@code AND} / {@code OR} only), {@code IN}, which Calcite already gets right there,
+ *       is kept, and {@code NOT IN} becomes {@code NOT EXISTS (SELECT 1 FROM q WHERE <not
+ *       different>)}. That compares every row with every row of {@code q} on a non-equi condition,
+ *       so it costs more than the anti-join of a plain {@code NOT IN}. A cheaper split (an equi
+ *       anti-join plus {@code NOT EXISTS} branches for the NULL cases) is answered wrongly by
+ *       Calcite 1.42's decorrelator: a branch that also tests a correlated column for NULL misses
+ *       matching rows. Two correlated {@code EXISTS} over the same row are also wrong when a
+ *       correlated value is NULL, hence the scalar subquery for values.
+ *   <li>{@code (a, b) <> ALL q} is {@code NOT IN} and {@code (a, b) = ANY q} (or {@code SOME}) is
+ *       {@code IN}.
+ *   <li>A {@code NOT IN} that is a top-level conjunct of {@code HAVING}, compares only {@code GROUP
+ *       BY} expressions and has no {@code ROLLUP}, {@code CUBE} or {@code GROUPING SETS} filters
+ *       the same rows in {@code WHERE}, so it moves there. Any other row-value IN in {@code HAVING}
+ *       is left to Calcite and to {@link RowValueInCheck}, which refuses it when a compared column
+ *       can be NULL (Calcite cannot plan the rewrite's correlated subquery over an aggregate).
  * </ul>
  *
  * <p>The rewrite runs on the parse tree, through the global {@link Hook#PARSE_TREE}, only for
@@ -91,13 +106,25 @@ final class RowValueInRewrite {
      * column can be NULL.
      */
     private static boolean isRowValueIn(SqlNode node) {
-        if (!(node instanceof SqlCall call)) return false;
-        if (call.getKind() != SqlKind.IN && call.getKind() != SqlKind.NOT_IN) return false;
+        if (!(node instanceof SqlCall call) || kind(call) == null) return false;
         SqlNode left = call.operand(0);
         return left.getKind() == SqlKind.ROW
                 && ((SqlCall) left).operandCount() >= 2
                 && call.operand(1).isA(SqlKind.QUERY)
                 && !hasAggregate(left);
+    }
+
+    /**
+     * {@link SqlKind#IN} for {@code IN} and {@code = ANY} / {@code = SOME}, {@link SqlKind#NOT_IN}
+     * for {@code NOT IN} and {@code <> ALL}; null for any other call.
+     */
+    private static SqlKind kind(SqlCall call) {
+        if (call.getKind() == SqlKind.IN || call.getKind() == SqlKind.NOT_IN) return call.getKind();
+        if (call.getOperator() instanceof SqlQuantifyOperator quantify) {
+            if (quantify.kind == SqlKind.SOME && quantify.comparisonKind == SqlKind.EQUALS) return SqlKind.IN;
+            if (quantify.kind == SqlKind.ALL && quantify.comparisonKind == SqlKind.NOT_EQUALS) return SqlKind.NOT_IN;
+        }
+        return null;
     }
 
     /** Names of the standard aggregate functions, upper case. */
@@ -154,11 +181,81 @@ final class RowValueInRewrite {
         private void children(SqlSelect select) {
             children(select.getSelectList(), false);
             if (select.getFrom() != null) select.setFrom(visit(select.getFrom(), false));
-            if (select.getWhere() != null) select.setWhere(visit(select.getWhere(), true));
             if (select.getGroup() != null) children(select.getGroup(), false);
-            if (select.getHaving() != null) select.setHaving(visit(select.getHaving(), true));
+            moveHavingToWhere(select);
+            if (select.getHaving() != null) descend(select.getHaving());
+            if (select.getWhere() != null) select.setWhere(visit(select.getWhere(), true));
             if (select.getQualify() != null) select.setQualify(visit(select.getQualify(), true));
             if (select.getOrderList() != null) children(select.getOrderList(), false);
+        }
+
+        /**
+         * Moves each top-level {@code HAVING} conjunct that is a row-value {@code NOT IN} of {@code
+         * GROUP BY} expressions to {@code WHERE}: it filters the same rows there, and Calcite cannot
+         * plan the rewrite's correlated subquery over an aggregate.
+         */
+        private void moveHavingToWhere(SqlSelect select) {
+            SqlNodeList group = select.getGroup();
+            if (select.getHaving() == null || group == null || group.isEmpty()) return;
+            for (SqlNode item : group) {
+                if (item == null
+                        || item instanceof SqlLiteral
+                        || item.getKind() == SqlKind.ROLLUP
+                        || item.getKind() == SqlKind.CUBE
+                        || item.getKind() == SqlKind.GROUPING_SETS) {
+                    return;
+                }
+            }
+            List<SqlNode> kept = new ArrayList<>();
+            List<SqlNode> moved = new ArrayList<>();
+            for (SqlNode conjunct : conjuncts(select.getHaving())) {
+                (comparesGroupKeys(conjunct, group) ? moved : kept).add(conjunct);
+            }
+            if (moved.isEmpty()) return;
+            SqlNode where = select.getWhere();
+            for (SqlNode m : moved) where = and(where, m);
+            select.setWhere(where);
+            SqlNode having = null;
+            for (SqlNode k : kept) having = and(having, k);
+            select.setHaving(having);
+        }
+
+        private static List<SqlNode> conjuncts(SqlNode node) {
+            List<SqlNode> out = new ArrayList<>();
+            if (node instanceof SqlCall call && call.getKind() == SqlKind.AND) {
+                for (SqlNode operand : call.getOperandList()) out.addAll(conjuncts(operand));
+            } else {
+                out.add(node);
+            }
+            return out;
+        }
+
+        private static boolean comparesGroupKeys(SqlNode node, SqlNodeList group) {
+            if (!isRowValueIn(node) || kind((SqlCall) node) != SqlKind.NOT_IN) return false;
+            for (SqlNode operand : ((SqlCall) ((SqlCall) node).operand(0)).getOperandList()) {
+                boolean grouped = false;
+                for (SqlNode item : group) grouped |= item.equalsDeep(operand, Litmus.IGNORE);
+                if (!grouped) return false;
+            }
+            return true;
+        }
+
+        /**
+         * Rewrites the queries nested in {@code node} but not its own row-value IN calls (a {@code
+         * HAVING} condition's are left to Calcite and {@link RowValueInCheck}).
+         */
+        private void descend(SqlNode node) {
+            if (node instanceof SqlSelect || node instanceof SqlJoin || node instanceof SqlNodeList) {
+                children(node, false);
+            } else if (node instanceof SqlCall call) {
+                if (call.isA(SqlKind.QUERY)) {
+                    children(call, false);
+                    return;
+                }
+                for (SqlNode operand : call.getOperandList()) {
+                    if (operand != null) descend(operand);
+                }
+            }
         }
 
         /** {@code node} with its row-value IN calls rewritten. */
@@ -169,10 +266,42 @@ final class RowValueInRewrite {
             }
             SqlCall in = (SqlCall) node;
             children(in, false);
+            SqlKind kind = kind(in);
             // a plain IN in a condition is right: it is TRUE exactly when a row is equal
-            if (filter && in.getKind() == SqlKind.IN) return in;
+            if (filter && kind == SqlKind.IN) return in;
+            if (filter) return SqlStdOperatorTable.NOT.createCall(POS, notDifferentExists(in));
             SqlNode value = value(in);
-            return in.getKind() == SqlKind.IN ? value : SqlStdOperatorTable.NOT.createCall(POS, value);
+            return kind == SqlKind.IN ? value : SqlStdOperatorTable.NOT.createCall(POS, value);
+        }
+
+        /** {@code EXISTS (SELECT 1 FROM q WHERE <not different>)}. */
+        private SqlNode notDifferentExists(SqlCall in) {
+            List<SqlNode> left = ((SqlCall) in.operand(0)).getOperandList();
+            String alias = "ossie_in_q" + ++aliases;
+            List<SqlNode> asOperands = new ArrayList<>();
+            asOperands.add(copy(in.operand(1)));
+            asOperands.add(new SqlIdentifier(alias, POS));
+            for (int i = 0; i < left.size(); i++) asOperands.add(new SqlIdentifier(column(i), POS));
+            SqlNode notDifferent = null;
+            for (int i = 0; i < left.size(); i++) {
+                notDifferent =
+                        and(notDifferent, pair(left.get(i), new SqlIdentifier(List.of(alias, column(i)), POS), false));
+            }
+            SqlSelect select = new SqlSelect(
+                    POS,
+                    null,
+                    SqlNodeList.of(number("1")),
+                    SqlStdOperatorTable.AS.createCall(POS, asOperands),
+                    notDifferent,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null);
+            return SqlStdOperatorTable.EXISTS.createCall(POS, select);
         }
 
         /**

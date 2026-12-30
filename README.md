@@ -609,14 +609,34 @@ left-hand column is NULL. So `NOT IN` dropped rows that differed in another
 column, and `IN` used as a value gave NULL instead of FALSE, with no error.
 Ossie rewrites the parse tree (through a global Calcite hook, only for Ossie
 connections) into a correlated scalar subquery that ranks the subquery rows as
-equal, not different, or different. A plain `IN` in a `WHERE`, `HAVING` or `ON`
-condition is left as it is, because Calcite already gets that right. When the
-left side holds an aggregate or a window, the rewrite cannot move it into the
-subquery, so such a query fails if a compared column can be NULL. On MySQL /
-MariaDB, Calcite's `IS [NOT] DISTINCT FROM` (which its decorrelator writes) is
-sent as `<=>`. On Calcite 1.41, two row-value IN subqueries used as values in one
-select list, or a `NOT IN` in a join condition, fail to prepare in Calcite's
-decorrelator (1.42 plans them).
+equal, not different, or different; in a `WHERE` or `ON` condition `NOT IN`
+becomes `NOT EXISTS` of the rows not different. A plain `IN` in a `WHERE`,
+`HAVING` or `ON` condition is left as it is, because Calcite already gets that
+right.
+`(a, b) <> ALL (...)` is rewritten as `NOT IN` and `(a, b) = ANY (...)` as `IN`.
+A `NOT IN` that is a top-level `AND` conjunct of `HAVING` and compares only
+`GROUP BY` columns (no `ROLLUP`, `CUBE` or `GROUPING SETS`) is moved to `WHERE`,
+where it filters the same rows. When the left side holds an aggregate or a
+window, or a row-value IN in `HAVING` cannot move (next to an aggregate under
+`OR`, say), the rewrite cannot apply, so such a query fails if a compared column
+can be NULL. On MySQL / MariaDB, Calcite's `IS [NOT] DISTINCT FROM` (which its
+decorrelator writes) is sent as `<=>`, and a cast of a boolean to `BOOLEAN` as
+its operand. On Calcite 1.41, two row-value IN subqueries used as values in one
+select list, a `NOT IN` in a join condition, and a `NOT IN` over a subquery with
+`ORDER BY ... LIMIT` fail to prepare in Calcite's decorrelator (1.42 plans
+them).
+
+The rewrite costs more than a plain `NOT IN`, because the warehouse compares
+every row with every subquery row on a non-equi condition instead of running a
+hash anti-join, so the time grows with the product of the two row counts. In a
+`WHERE` or `ON` condition `NOT IN` becomes `NOT EXISTS (SELECT 1 FROM q WHERE
+<not different>)`. With 10,000 × 10,000 rows on PostgreSQL that took 5.1 s,
+against 5.4 s before (when the answer was wrong). With 20,000 × 20,000 rows on
+DuckDB it took 5.9 s, against 1.1 s before. `IN` / `NOT IN` used as a value is a
+correlated scalar subquery, which costs more: 15 s and 25 s on the same data
+(6.5 s and 1.0 s before).
+A cheaper split (an equi anti-join plus `NOT EXISTS` branches for the NULL cases)
+is answered wrongly by Calcite 1.42's decorrelator, so it is not used.
 
 IN lists stay predicates, pushed to the warehouse as `IN (...)`, in shelf
 filters, in raw SQL run on a connection that holds an Ossie schema (engine or
