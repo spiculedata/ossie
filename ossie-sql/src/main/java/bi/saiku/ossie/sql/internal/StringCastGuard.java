@@ -103,7 +103,24 @@ final class StringCastGuard {
                 }
             };
 
-    private static final SqlFunction MYSQL_REGEXP_LIKE = booleanFunction("REGEXP_LIKE");
+    /** {@code (value REGEXP pattern)}: MariaDB, which shares the MySQL dialect, has no REGEXP_LIKE. */
+    private static final SqlFunction MYSQL_REGEXP =
+            new SqlFunction(
+                    "REGEXP",
+                    SqlKind.OTHER_FUNCTION,
+                    ReturnTypes.BOOLEAN_NULLABLE,
+                    null,
+                    OperandTypes.STRING_STRING,
+                    SqlFunctionCategory.STRING) {
+                @Override
+                public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                    SqlWriter.Frame frame = writer.startList("(", ")");
+                    call.operand(0).unparse(writer, 0, 0);
+                    writer.sep("REGEXP");
+                    call.operand(1).unparse(writer, 0, 0);
+                    writer.endList(frame);
+                }
+            };
 
     private static final SqlFunction DUCKDB_REGEXP_MATCHES = booleanFunction("REGEXP_MATCHES");
 
@@ -127,7 +144,8 @@ final class StringCastGuard {
                 : REX.makeCall(bool(), regexp(engine), List.of(value, REX.makeLiteral(check.pattern)));
         String message =
                 String.format(Locale.ROOT, MESSAGE, target.getSqlTypeName().getName());
-        RexNode error = REX.makeCall(target, WarehouseError.function(engine), List.of(REX.makeLiteral(message), value));
+        RexNode error =
+                REX.makeCall(target, WarehouseError.function(engine, target), List.of(REX.makeLiteral(message), value));
         RexNode isNull = REX.makeCall(SqlStdOperatorTable.IS_NULL, value);
         RexNode nullValue = REX.makeNullLiteral(target);
         if (check != Check.INTEGER) {
@@ -169,7 +187,7 @@ final class StringCastGuard {
     }
 
     private static SqlFunction regexp(TargetEngine engine) {
-        return engine == TargetEngine.MYSQL ? MYSQL_REGEXP_LIKE : DUCKDB_REGEXP_MATCHES;
+        return engine == TargetEngine.MYSQL ? MYSQL_REGEXP : DUCKDB_REGEXP_MATCHES;
     }
 
     private static RelDataType bool() {

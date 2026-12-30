@@ -78,6 +78,9 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
                 new Case("CAST(t9 AS DATE)", Date.valueOf("2024-02-29")),
                 new Case("CAST(t5 AS DATE)", ERROR),
                 new Case("CAST(t AS DATE)", ERROR),
-                new Case("CAST(ns AS DATE)", null));
+                new Case("CAST(ns AS DATE)", null),
+                // MySQL and MariaDB type a CASE of a DATE and a BIGINT error as VARCHAR unless the error is cast
+                new Case("EXTRACT(DAY FROM CAST(t9 AS DATE))", 29L),
+                new Case("CAST(t9 AS DATE) > DATE '2024-02-03'", true));
     }
 }
