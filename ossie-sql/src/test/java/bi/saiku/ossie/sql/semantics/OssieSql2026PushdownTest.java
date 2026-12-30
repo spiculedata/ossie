@@ -22,6 +22,7 @@ import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialectFactoryImpl;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
 import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -84,13 +85,20 @@ class OssieSql2026PushdownTest {
         assertEquals("SELECT CAST(\"A\" AS DECIMAL(12, 1)) / \"B\" AS \"R\" FROM \"T\"", pushed("A / B", POSTGRES, PG));
         // MySQL: a scale-6 dividend, for its div_precision_increment (EngineFunctionRewriteTest).
         assertEquals("SELECT CAST(`A` AS DECIMAL(17, 6)) / `B` AS `R` FROM `T`", pushed("A / B", MYSQL, MY));
-        assertEquals("SELECT CAST(\"A\" AS DECIMAL(12, 1)) / \"B\" AS \"R\" FROM \"T\"", pushed("A / B", DUCKDB, DUCK));
+        // DuckDB divides by zero without an error, so the divisor is guarded (ArithmeticUnparse)
+        assertEquals(
+                "SELECT CAST(\"A\" AS DECIMAL(12, 1)) / CASE WHEN (\"B\") = 0 AND (CAST(\"A\" AS DECIMAL(12, 1))) IS NOT NULL"
+                        + " THEN error('Division by zero') ELSE (\"B\") END AS \"R\" FROM \"T\"",
+                pushed("A / B", DUCKDB, DUCK));
     }
 
     @Test
     void bigintDividendWidensWithoutOverflowUnderTheEngineTypeSystem() {
         String expected = "SELECT CAST(\"BI\" AS DECIMAL(21, 1)) / \"B\" AS \"R\" FROM \"T\"";
-        assertEquals(expected, pushed("BI / B", DUCKDB, DUCK));
+        assertEquals(
+                "SELECT CAST(\"BI\" AS DECIMAL(21, 1)) / CASE WHEN (\"B\") = 0 AND (CAST(\"BI\" AS DECIMAL(21, 1))) IS NOT NULL"
+                        + " THEN error('Division by zero') ELSE (\"B\") END AS \"R\" FROM \"T\"",
+                pushed("BI / B", DUCKDB, DUCK));
         assertEquals(expected, pushed("BI / B", POSTGRES, OssieSqlDialects.postgres(PostgresMetaData.create())));
         assertEquals(expected, pushed("BI / B", H2, OssieSqlDialects.H2));
     }
@@ -227,11 +235,17 @@ class OssieSql2026PushdownTest {
         assertSame(
                 OssieSqlDialects.H2,
                 OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", "0.3.0.dev0").create(null));
-        assertSame(
-                PostgresqlSqlDialect.DEFAULT,
-                OssieSqlDialects.forJdbcUrl("jdbc:duckdb:/x", "0.2.0.dev0").create(null));
+        // Legacy DuckDB keeps Calcite's stock Postgres dialect; only arithmetic is written differently.
+        SqlDialect legacyDuckDb =
+                OssieSqlDialects.forJdbcUrl("jdbc:duckdb:/x", "0.2.0.dev0").create(null);
+        assertTrue(legacyDuckDb instanceof PostgresqlSqlDialect);
+        assertEquals(PostgresqlSqlDialect.DEFAULT.getNullCollation(), legacyDuckDb.getNullCollation());
+        assertEquals(
+                PostgresqlSqlDialect.DEFAULT.getTypeSystem().getMaxPrecision(SqlTypeName.DECIMAL),
+                legacyDuckDb.getTypeSystem().getMaxPrecision(SqlTypeName.DECIMAL));
         for (String[] legacy : new String[][] {{"jdbc:h2:mem:x", "H2"}, {"jdbc:postgresql://h/db", "PostgreSQL"}}) {
-            // Legacy documents keep what Calcite's auto-detection builds; only LIKE is written differently.
+            // Legacy documents keep what Calcite's auto-detection builds; only LIKE and arithmetic are written
+            // differently.
             DatabaseMetaData metaData = PostgresMetaData.forProduct(legacy[1]);
             SqlDialect stock = SqlDialectFactoryImpl.INSTANCE.create(metaData);
             SqlDialect dialect =

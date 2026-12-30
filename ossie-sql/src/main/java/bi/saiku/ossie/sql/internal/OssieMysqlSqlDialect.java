@@ -12,6 +12,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
@@ -51,6 +52,10 @@ import org.slf4j.LoggerFactory;
  * ({@link LikeEscapeUnparse}): MySQL's default {@code LIKE} escape is a backslash. With {@code
  * NO_BACKSLASH_ESCAPES} it has none (and rejects {@code ESCAPE ''}), so the {@code LIKE} is left as
  * is.
+ *
+ * <p>{@code ^}, integer division and division by zero are written as {@link ArithmeticUnparse}
+ * describes: XOR as a signed {@code ^}, integer division as {@code DIV}, and a divisor that may be
+ * zero guarded so that the query fails instead of returning NULL.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -104,7 +109,13 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
     }
 
     @Override
+    public RexNode prepareUnparse(RexNode rex) {
+        return ArithmeticUnparse.prepare(super.prepareUnparse(rex), ArithmeticUnparse.Style.MYSQL);
+    }
+
+    @Override
     public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+        if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, ArithmeticUnparse.Style.MYSQL)) return;
         if (call.getOperator() == SqlStdOperatorTable.CONCAT) {
             SqlLibraryOperators.CONCAT_FUNCTION
                     .createCall(call.getParserPosition(), concatOperands(call))

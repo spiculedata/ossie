@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import bi.saiku.ossie.sql.internal.ArithmeticUnparse.Style;
 import java.sql.DatabaseMetaData;
 import java.util.ArrayList;
 import java.util.List;
@@ -70,6 +71,11 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * ESCAPE} is written with {@code ESCAPE ''} ({@link LikeEscapeUnparse}): those warehouses read a
  * backslash in the pattern as an escape by default, where Calcite's {@code LIKE} has no escape
  * character. DuckDB has none by default either.
+ *
+ * <p>On DuckDB, H2, Postgres and MySQL, for documents of every version, {@code ^} (bitwise XOR),
+ * integer division and division by zero are written so the warehouse gives Calcite's value or an
+ * error ({@link ArithmeticUnparse}). Legacy DuckDB documents therefore use {@link #DUCKDB_LEGACY},
+ * Calcite's stock Postgres dialect with that change only.
  */
 public final class OssieSqlDialects {
 
@@ -88,9 +94,33 @@ public final class OssieSqlDialects {
                     .withDataTypeSystem(POSTGRES_TYPES)) {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
-                    return DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex));
+                    RexNode prepared = DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex));
+                    return ArithmeticUnparse.prepare(prepared, Style.DUCKDB);
+                }
+
+                @Override
+                public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                    if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.DUCKDB)) return;
+                    super.unparseCall(writer, call, leftPrec, rightPrec);
                 }
             };
+
+    /**
+     * DuckDB for legacy documents: Calcite's stock Postgres dialect, which legacy documents have
+     * always used for DuckDB, with only the arithmetic of {@link ArithmeticUnparse}.
+     */
+    static final SqlDialect DUCKDB_LEGACY = new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT) {
+        @Override
+        public RexNode prepareUnparse(RexNode rex) {
+            return ArithmeticUnparse.prepare(super.prepareUnparse(rex), Style.DUCKDB);
+        }
+
+        @Override
+        public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+            if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.DUCKDB)) return;
+            super.unparseCall(writer, call, leftPrec, rightPrec);
+        }
+    };
 
     /**
      * H2 with its default DEFAULT_NULL_ORDERING=LOW; {@code FLOOR(d TO unit)} as H2's DATE_TRUNC; a
@@ -104,6 +134,7 @@ public final class OssieSqlDialects {
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                     if (DatetimeFloorUnparse.h2(writer, call)) return;
                     if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
+                    if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.H2)) return;
                     super.unparseCall(writer, castSelectedParameter(call), leftPrec, rightPrec);
                 }
             };
@@ -118,7 +149,7 @@ public final class OssieSqlDialects {
         TargetEngine engine = TargetEngine.fromJdbcUrl(jdbcUrl);
         if (!PortableExpressions.usesOssieSemantics(documentVersion)) {
             return switch (engine) {
-                case DUCKDB -> metaData -> PostgresqlSqlDialect.DEFAULT;
+                case DUCKDB -> metaData -> DUCKDB_LEGACY;
                 case MYSQL -> OssieMysqlSqlDialect::create;
                 case POSTGRES -> OssieSqlDialects::legacyPostgres;
                 case H2 -> OssieSqlDialects::legacyH2;
@@ -202,8 +233,9 @@ public final class OssieSqlDialects {
         return new H2SqlDialect(SqlDialects.createContext(metaData)) {
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-                if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))
-                    super.unparseCall(writer, call, leftPrec, rightPrec);
+                if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
+                if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.H2)) return;
+                super.unparseCall(writer, call, leftPrec, rightPrec);
             }
         };
     }
@@ -212,8 +244,9 @@ public final class OssieSqlDialects {
         return new PostgresqlSqlDialect(context) {
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-                if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))
-                    super.unparseCall(writer, call, leftPrec, rightPrec);
+                if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
+                if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.POSTGRES)) return;
+                super.unparseCall(writer, call, leftPrec, rightPrec);
             }
         };
     }

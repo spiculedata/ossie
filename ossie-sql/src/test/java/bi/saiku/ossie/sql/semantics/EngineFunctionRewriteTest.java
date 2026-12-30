@@ -82,7 +82,11 @@ class EngineFunctionRewriteTest {
     @Test
     void otherEnginesKeepTheirTrueDivision() {
         assertEquals("SELECT CAST(\"A\" AS DECIMAL(12, 1)) / \"B\" AS \"R\" FROM \"T\"", pushed("A / B", POSTGRES, PG));
-        assertEquals("SELECT CAST(\"A\" AS DECIMAL(12, 1)) / \"B\" AS \"R\" FROM \"T\"", pushed("A / B", DUCKDB, DUCK));
+        // DuckDB divides by zero without an error, so the divisor is guarded (ArithmeticUnparse)
+        assertEquals(
+                "SELECT CAST(\"A\" AS DECIMAL(12, 1)) / CASE WHEN (\"B\") = 0 AND (CAST(\"A\" AS DECIMAL(12, 1))) IS NOT NULL"
+                        + " THEN error('Division by zero') ELSE (\"B\") END AS \"R\" FROM \"T\"",
+                pushed("A / B", DUCKDB, DUCK));
     }
 
     // ---- DAYOFWEEK(d) is the ISO day number, like EXTRACT(DAYOFWEEK FROM d) --------------------
