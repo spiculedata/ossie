@@ -82,7 +82,8 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
                     + " (see OssieSchemaFactory.connectionProperties); without it AVG and DECIMAL results would"
                     + " differ from OssieEngine's");
         }
-        RelDataType rowType = withColumnTypes(table.getRowType(typeFactory), typeFactory);
+        RelDataType rowType =
+                UnsignedColumns.signed(withColumnTypes(table.getRowType(typeFactory), typeFactory), typeFactory);
         return charAsVarchar ? withCharAsVarchar(rowType, typeFactory) : rowType;
     }
 
@@ -126,7 +127,9 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
 
     @Override
     public RelNode toRel(RelOptTable.ToRelContext context, RelOptTable relOptTable) {
-        return table.toRel(context, relOptTable);
+        RelNode scan = table.toRel(context, relOptTable);
+        return UnsignedColumns.guarded(
+                scan, table.getRowType(context.getCluster().getTypeFactory()));
     }
 
     @Override

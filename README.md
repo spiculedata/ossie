@@ -600,6 +600,21 @@ as written and it applies its own `CHAR` rules, as in SQL run on it
 directly; `CHAR` values come back without trailing spaces, as MySQL
 returns them.
 
+On MySQL / MariaDB, unsigned integer columns are given signed types so
+that Calcite never handles a value as unsigned (it handed a `BIGINT
+UNSIGNED` value of 2^63 or more that it held itself to the result as a
+negative number, and a NULL `INT UNSIGNED` as 0). `TINYINT`, `SMALLINT`
+and `INT UNSIGNED` become `SMALLINT`, `INTEGER` and `BIGINT`. `BIGINT
+UNSIGNED` becomes `DECIMAL(20, 0)` in 0.3 documents, so all of its values
+are exact. A legacy (0.1 / 0.2) document's `DECIMAL` stops at 19 digits,
+so there it becomes `BIGINT`, read through a guard in MySQL's SQL: a query
+that reads a value of 2^63 or more from the column fails with an error
+that says to use a 0.3 document. Values below 2^63 are not affected. The
+check covers the column anywhere in the query: in a `WHERE`, a join, an
+aggregate or a sort, as well as the select list. DuckDB's unsigned and
+`HUGEINT` columns reach Calcite untyped, and their values pass through as
+the driver returns them.
+
 IN lists stay predicates, pushed to the warehouse as `IN (...)`, in shelf
 filters, in raw SQL run on a connection that holds an Ossie schema (engine or
 factory), and in the expressions of metrics read through their views. By
