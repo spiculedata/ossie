@@ -34,9 +34,4 @@ class DuckDbTimestampPrecisionTest extends TimestampPrecisionContract {
     protected List<String> otherTimestampTypes() {
         return List.of("TIMESTAMP_NS", "TIMESTAMPTZ");
     }
-
-    @Override
-    protected boolean textCastsHonourPrecision() {
-        return false;
-    }
 }

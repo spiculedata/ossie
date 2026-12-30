@@ -22,6 +22,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
@@ -32,9 +33,11 @@ import org.junit.jupiter.params.provider.ValueSource;
  * Times and timestamps that the warehouse stores with more than milliseconds read as Calcite holds
  * them, truncated to milliseconds, on every path: returned values, shelf filters, raw SQL
  * comparisons, GROUP BY, joins and comparisons Calcite evaluates itself all agree. A value taken
- * from a result filters back to its row. Casts to a narrower precision truncate as Calcite does,
- * and a literal with more than three fractional digits, which Calcite would truncate, is rejected,
- * whether typed, a character literal compared with or cast to a time or timestamp, or an interval.
+ * from a result filters back to its row. Casts to a narrower precision truncate as Calcite does.
+ * A typed time or timestamp literal or an interval with more than three fractional digits, which
+ * Calcite would truncate, is rejected; text with more digits, compared with or cast to a time or
+ * timestamp, reads as plain Calcite reads it ({@link CalciteOracle}): milliseconds, rounded on the
+ * fourth digit.
  * Covered: shelf filters, raw SQL through {@link OssieEngine#executeSql}, {@link
  * OssieEngine#openConnection} and an {@code OssieSchemaFactory} connection, with documents of both
  * versions.
@@ -128,6 +131,14 @@ public abstract class TimestampPrecisionContract {
     private static final List<String> TEXT_TIMES =
             List.of("10:00:00.123", "10:00:00.000", "10:00:00.100", "23:59:59.120");
 
+    /** Rows {@code {ts, tm}} of {@code ts_micros}, id = index + 1. */
+    private static final List<String[]> MICROS = List.of(
+            new String[] {"2024-01-01 10:00:00.123456", "10:00:00.5"},
+            new String[] {"2024-01-01 10:00:00.123457", "23:59:59"},
+            new String[] {"2024-01-01 10:00:00.123", "00:00:00"},
+            new String[] {"2024-01-01 10:00:00.1239", "10:00:00.1236"},
+            new String[] {"2024-01-01 10:00:00.6", "12:00:00"});
+
     private static final List<String> TEXT_DATES = List.of("2024-01-01", "2024-01-02", "2023-12-31", "2024-01-03");
 
     @TempDir
@@ -161,26 +172,26 @@ public abstract class TimestampPrecisionContract {
         return List.of();
     }
 
-    /**
-     * Whether a cast of text to {@code TIMESTAMP(p)} or {@code TIME(p)} with {@code p < 3} drops the
-     * extra digits on this warehouse. DuckDB ignores the precision of a text cast; that is tracked
-     * with the other string-cast holes in #51, not here.
-     */
-    protected boolean textCastsHonourPrecision() {
-        return true;
+    /** Plain Calcite over copies of the tables: the answers expected of Ossie. */
+    private CalciteOracle oracle;
+
+    @AfterAll
+    void closeOracle() throws SQLException {
+        if (oracle != null) oracle.close();
     }
 
     @BeforeAll
     void seed() throws SQLException {
+        oracle = new CalciteOracle(TEXT_TIMESTAMPS, TEXT_TIMES, TEXT_DATES, MICROS);
         try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
                 Statement st = c.createStatement()) {
             st.execute("DROP TABLE IF EXISTS ts_micros");
             st.execute("CREATE TABLE ts_micros (id INT, ts " + timestampType() + ", tm " + timeType() + ")");
-            st.execute("INSERT INTO ts_micros VALUES (1, TIMESTAMP '2024-01-01 10:00:00.123456', TIME '10:00:00.5')");
-            st.execute("INSERT INTO ts_micros VALUES (2, TIMESTAMP '2024-01-01 10:00:00.123457', TIME '23:59:59')");
-            st.execute("INSERT INTO ts_micros VALUES (3, TIMESTAMP '2024-01-01 10:00:00.123', TIME '00:00:00')");
-            st.execute("INSERT INTO ts_micros VALUES (4, TIMESTAMP '2024-01-01 10:00:00.1239', TIME '10:00:00.1236')");
-            st.execute("INSERT INTO ts_micros VALUES (5, TIMESTAMP '2024-01-01 10:00:00.6', TIME '12:00:00')");
+            for (int id = 1; id <= MICROS.size(); id++) {
+                String[] row = MICROS.get(id - 1);
+                st.execute(
+                        "INSERT INTO ts_micros VALUES (" + id + ", TIMESTAMP '" + row[0] + "', TIME '" + row[1] + "')");
+            }
             st.execute("DROP TABLE IF EXISTS ts_cast");
             st.execute("CREATE TABLE ts_cast (id INT, t1 " + timestampType() + ", t2 " + timestampType() + ", tm "
                     + timeType() + ")");
@@ -264,13 +275,13 @@ public abstract class TimestampPrecisionContract {
     void rawSqlSeesMillisecondsOnEveryPath(String version) throws Exception {
         String doc = doc(version);
         try (OssieEngine engine = engine(doc)) {
-            checkRaw(sql -> rows(engine.executeSql(sql)), "executeSql");
+            checkRaw(sql -> rows(engine.executeSql(sql)), "executeSql", oracle);
             try (Connection c = engine.openConnection()) {
-                checkRaw(sql -> rows(c, sql), "openConnection");
+                checkRaw(sql -> rows(c, sql), "openConnection", oracle);
             }
         }
         try (Connection c = DriverManager.getConnection(factoryUrl(doc))) {
-            checkRaw(sql -> rows(c, sql), "OssieSchemaFactory");
+            checkRaw(sql -> rows(c, sql), "OssieSchemaFactory", oracle);
         }
     }
 
@@ -333,141 +344,93 @@ public abstract class TimestampPrecisionContract {
     }
 
     /**
-     * A text column cast to DATE, TIME(p) or TIMESTAMP(p) and compared ({@code =}, {@code <},
-     * {@code BETWEEN}, {@code IN}) keeps its CAST on the warehouse. Without it MySQL compares the
-     * text with a TIME as text and H2 and MySQL compare it with a TIMESTAMP as text, so
-     * {@code '10:00:00.1'} did not equal {@code TIME '10:00:00.1'}.
+     * A text column cast to DATE, TIME(3) or TIMESTAMP(3) and compared ({@code =}, {@code <},
+     * {@code BETWEEN}, {@code IN}) keeps its CAST on the warehouse and selects the rows plain
+     * Calcite selects ({@link CalciteOracle}). Without it MySQL compared the text with a TIME as
+     * text and H2 and MySQL compared it with a TIMESTAMP as text, so {@code '10:00:00.1'} did not
+     * equal {@code TIME '10:00:00.1'}. Casts to a precision below 3, which Calcite reads at
+     * milliseconds all the same, and timestamps written as text are the string-cast contract's (#51).
      */
     @ParameterizedTest
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
     void textCastToDatetimeIsComparedAsDatetime(String version) throws Exception {
-        List<String[]> cases = new ArrayList<>();
-        for (int p = textCastsHonourPrecision() ? 0 : 3; p <= 3; p++) {
-            addTextCastCases(cases, "TIMESTAMP(" + p + ")", "TIMESTAMP", "s", textValues(TEXT_TIMESTAMPS, p, true));
-            addTextCastCases(cases, "TIME(" + p + ")", "TIME", "st", textValues(TEXT_TIMES, p, false));
-        }
-        if (textCastsHonourPrecision()) {
-            addTextCastCases(cases, "TIMESTAMP", "TIMESTAMP", "s", textValues(TEXT_TIMESTAMPS, 0, true));
-            addTextCastCases(cases, "TIME", "TIME", "st", textValues(TEXT_TIMES, 0, false));
-        }
-        addTextCastCases(cases, "DATE", "DATE", "sd", TEXT_DATES);
-        cases.add(new String[] {"CAST(\"st\" AS TIME(3)) = CAST(\"tm\" AS TIME(3))", "[1, 2, 3, 4]"});
-        cases.add(new String[] {"CAST(\"st\" AS TIME(3)) = \"tm\"", "[1, 2, 3, 4]"});
-        cases.add(new String[] {"CAST(\"tm\" AS TIME(3)) IN (TIME '10:00:00.123', TIME '10:00:00.000')", "[1, 2]"});
-        cases.add(new String[] {"CAST(\"tm\" AS TIME(0)) IN (TIME '10:00:00', TIME '23:59:59')", "[1, 2, 3, 4]"});
-        cases.add(new String[] {"CAST(\"st\" AS TIME(3)) NOT IN (TIME '10:00:00.123', TIME '10:00:00.000')", "[3, 4]"});
+        List<String> conditions = new ArrayList<>();
+        addTextCastConditions(conditions, "TIMESTAMP(3)", "TIMESTAMP", "s", TEXT_TIMESTAMPS);
+        addTextCastConditions(conditions, "TIME(3)", "TIME", "st", TEXT_TIMES);
+        addTextCastConditions(conditions, "DATE", "DATE", "sd", TEXT_DATES);
+        conditions.add("CAST(\"st\" AS TIME(3)) = CAST(\"tm\" AS TIME(3))");
+        conditions.add("CAST(\"st\" AS TIME(3)) = \"tm\"");
+        conditions.add("CAST(\"tm\" AS TIME(3)) IN (TIME '10:00:00.123', TIME '10:00:00.000')");
+        conditions.add("CAST(\"st\" AS TIME(3)) NOT IN (TIME '10:00:00.123', TIME '10:00:00.000')");
+        assertEquals(
+                ids(1),
+                rows(oracle.connection(), "SELECT \"id\" FROM \"ts_text\" WHERE " + conditions.get(0)),
+                "Calcite " + conditions.get(0));
         try (OssieEngine engine = engine(doc(version));
                 Connection factory = DriverManager.getConnection(factoryUrl(doc(version)))) {
             List<org.junit.jupiter.api.function.Executable> checks = new ArrayList<>();
-            for (String[] c : cases) {
-                String sql = "SELECT \"id\" FROM \"ts_text\" WHERE " + c[0] + " ORDER BY \"id\"";
-                checks.add(() -> assertEquals(c[1], ids(engine.executeSql(sql)).toString(), "executeSql " + c[0]));
-                checks.add(() -> {
-                    try (java.sql.PreparedStatement ps = factory.prepareStatement(sql)) {
-                        assertEquals(c[1], ids(ps).toString(), "factory " + c[0]);
-                    }
-                });
+            for (String condition : conditions) {
+                String sql = "SELECT \"id\" FROM \"ts_text\" WHERE " + condition + " ORDER BY \"id\"";
+                List<List<String>> expected = rows(oracle.connection(), sql);
+                checks.add(() -> assertEquals(expected, rows(engine.executeSql(sql)), "executeSql " + condition));
+                checks.add(() -> assertEquals(expected, rows(factory, sql), "factory " + condition));
             }
             org.junit.jupiter.api.Assertions.assertAll(checks);
         }
     }
 
     /**
-     * {@code [condition, expected ids]} for {@code CAST(column AS type)} compared with literals of
-     * the values of rows 1 and 2; {@code values} are the column's values as {@code type}, in text.
+     * Conditions comparing {@code CAST(column AS type)} ({@code =}, {@code <}, {@code BETWEEN},
+     * {@code IN}) with literals of the texts of rows 1 and 2, whose order as text is their order
+     * as times.
      */
-    private static void addTextCastCases(
-            List<String[]> cases, String type, String literal, String column, List<String> values) {
+    private static void addTextCastConditions(
+            List<String> conditions, String type, String literal, String column, List<String> texts) {
         String cast = "CAST(\"" + column + "\" AS " + type + ")";
-        String a = values.get(0);
-        String b = values.get(1);
+        String a = texts.get(0);
+        String b = texts.get(1);
         String lo = a.compareTo(b) <= 0 ? a : b;
         String hi = a.compareTo(b) <= 0 ? b : a;
-        List<Long> eq = new ArrayList<>();
-        List<Long> lt = new ArrayList<>();
-        List<Long> between = new ArrayList<>();
-        List<Long> in = new ArrayList<>();
-        for (int i = 0; i < values.size(); i++) {
-            String v = values.get(i);
-            long id = i + 1;
-            if (v.equals(a)) eq.add(id);
-            if (v.compareTo(a) < 0) lt.add(id);
-            if (v.compareTo(lo) >= 0 && v.compareTo(hi) <= 0) between.add(id);
-            if (v.equals(a) || v.equals(b)) in.add(id);
-        }
-        cases.add(new String[] {cast + " = " + literal + " '" + a + "'", eq.toString()});
-        cases.add(new String[] {cast + " < " + literal + " '" + a + "'", lt.toString()});
-        cases.add(new String[] {
-            cast + " BETWEEN " + literal + " '" + lo + "' AND " + literal + " '" + hi + "'", between.toString()
-        });
-        cases.add(
-                new String[] {cast + " IN (" + literal + " '" + a + "', " + literal + " '" + b + "')", in.toString()});
-    }
-
-    /**
-     * {@code texts} as Calcite reads them cast to TIMESTAMP(p) or TIME(p): truncated to {@code p}
-     * fractional digits, written with exactly {@code p} (so text order is time order).
-     */
-    private static List<String> textValues(List<String> texts, int p, boolean timestamp) {
-        List<String> values = new ArrayList<>();
-        for (String text : texts) {
-            java.time.LocalDateTime t = timestamp
-                    ? java.time.LocalDateTime.parse(text.replace(' ', 'T'))
-                    : java.time.LocalTime.parse(text).atDate(java.time.LocalDate.EPOCH);
-            String pattern = (timestamp ? "uuuu-MM-dd " : "") + "HH:mm:ss" + (p == 0 ? "" : "." + "S".repeat(p));
-            values.add(java.time.format.DateTimeFormatter.ofPattern(pattern).format(t));
-        }
-        return values;
+        conditions.add(cast + " = " + literal + " '" + a + "'");
+        conditions.add(cast + " < " + literal + " '" + a + "'");
+        conditions.add(cast + " BETWEEN " + literal + " '" + lo + "' AND " + literal + " '" + hi + "'");
+        conditions.add(cast + " IN (" + literal + " '" + a + "', " + literal + " '" + b + "')");
     }
 
     /**
      * {@code CAST(x AS TIMESTAMP(3))} and {@code CAST(x AS TIME(3))} keep milliseconds on the
-     * warehouse, for a column with more digits and for text; a cast without the precision drops them
-     * (MySQL's {@code DATETIME} is whole seconds).
+     * warehouse, for a column with more digits and for text, as in plain Calcite ({@link
+     * CalciteOracle}); a cast without the precision drops them (MySQL's {@code DATETIME} is whole
+     * seconds).
      */
     @ParameterizedTest
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
     void millisecondCastsKeepMilliseconds(String version) throws Exception {
-        String[][] cases = {
-            {"CAST(\"ts\" AS TIMESTAMP(3)) = TIMESTAMP '2024-01-01 10:00:00.123'", "[1, 2, 3, 4]"},
-            {"CAST(\"tm\" AS TIME(3)) = TIME '10:00:00.123'", "[4]"},
-            {
-                "\"id\" = 3 AND CAST(CAST(\"ts\" AS VARCHAR(30)) AS TIMESTAMP(3)) = TIMESTAMP '2024-01-01 10:00:00.123'",
-                "[3]"
-            },
-            {
-                "\"id\" = 3 AND CAST('2024-01-01 10:00:00.' || CAST(\"id\" + 120 AS VARCHAR(3)) AS TIMESTAMP(3))"
-                        + " = TIMESTAMP '2024-01-01 10:00:00.123'",
-                "[3]"
-            },
+        String textTs = "CAST('2024-01-01 10:00:00.' || CAST(\"id\" + 120 AS VARCHAR(3)) AS TIMESTAMP(3))";
+        String textTm = "CAST('10:00:00.' || CAST(\"id\" + 120 AS VARCHAR(3)) AS TIME(3))";
+        String[] conditions = {
+            "CAST(\"ts\" AS TIMESTAMP(3)) = TIMESTAMP '2024-01-01 10:00:00.123'",
+            "CAST(\"tm\" AS TIME(3)) = TIME '10:00:00.123'",
+            "\"id\" < 5 AND " + textTs + " = TIMESTAMP '2024-01-01 10:00:00.123'",
+            "\"id\" < 5 AND " + textTm + " > TIME '10:00:00.122'",
         };
-        String values = "SELECT CAST(\"ts\" AS TIMESTAMP(3)), CAST(\"tm\" AS TIME(3)),"
-                + " CAST(CAST(\"ts\" AS VARCHAR(30)) AS TIMESTAMP(3)),"
-                + " CAST('2024-01-01 10:00:00.' || CAST(\"id\" + 120 AS VARCHAR(3)) AS TIMESTAMP(3)),"
-                + " CAST('10:00:00.' || CAST(\"id\" + 120 AS VARCHAR(3)) AS TIME(3))"
+        String values = "SELECT CAST(\"ts\" AS TIMESTAMP(3)), CAST(\"tm\" AS TIME(3)), " + textTs + ", " + textTm
                 + " FROM \"ts_micros\" WHERE \"id\" IN (3, 4) ORDER BY \"id\"";
-        List<List<String>> expected = List.of(
+        assertEquals(
                 List.of(
-                        "2024-01-01 10:00:00.123",
-                        "00:00:00",
-                        "2024-01-01 10:00:00.123",
-                        "2024-01-01 10:00:00.123",
-                        "10:00:00.123"),
-                List.of(
-                        "2024-01-01 10:00:00.123",
-                        "10:00:00.123",
-                        "2024-01-01 10:00:00.123",
-                        "2024-01-01 10:00:00.124",
-                        "10:00:00.124"));
+                        List.of("2024-01-01 10:00:00.123", "00:00:00", "2024-01-01 10:00:00.123", "10:00:00.123"),
+                        List.of("2024-01-01 10:00:00.123", "10:00:00.123", "2024-01-01 10:00:00.124", "10:00:00.124")),
+                rows(oracle.connection(), values),
+                "Calcite " + values);
         try (OssieEngine engine = engine(doc(version));
                 Connection factory = DriverManager.getConnection(factoryUrl(doc(version)))) {
-            for (String[] c : cases) {
-                String sql = "SELECT \"id\" FROM \"ts_micros\" WHERE " + c[0] + " ORDER BY \"id\"";
-                assertEquals(c[1], ids(engine.executeSql(sql)).toString(), "executeSql " + c[0]);
-                try (java.sql.PreparedStatement ps = factory.prepareStatement(sql)) {
-                    assertEquals(c[1], ids(ps).toString(), "factory " + c[0]);
-                }
+            for (String condition : conditions) {
+                String sql = "SELECT \"id\" FROM \"ts_micros\" WHERE " + condition + " ORDER BY \"id\"";
+                List<List<String>> expected = rows(oracle.connection(), sql);
+                assertEquals(expected, rows(engine.executeSql(sql)), "executeSql " + condition);
+                assertEquals(expected, rows(factory, sql), "factory " + condition);
             }
+            List<List<String>> expected = rows(oracle.connection(), values);
             assertEquals(expected, rows(engine.executeSql(values)), "executeSql " + values);
             assertEquals(expected, rows(factory, values), "factory " + values);
         }
@@ -566,11 +529,14 @@ public abstract class TimestampPrecisionContract {
                     seconds = ids(59);
                 }
                 assertEquals(ids(59), seconds, label + ": CAST(z AS TIMESTAMP(0)) truncates");
-                Exception e = assertThrows(
-                        Exception.class,
-                        () -> engine.executeSql(select + "\"z\" = '2024-01-01 10:00:00.123456'"),
-                        label);
-                assertTrue(rootMessage(e).contains("millisecond"), label + ": " + rootMessage(e));
+                // a column Calcite types as TIMESTAMP reads the text as Calcite does (.123); one it
+                // types as ANY would compare the text as it is, so that is rejected
+                String micros = select + "\"z\" = '2024-01-01 10:00:00.123456' ORDER BY \"id\"";
+                try {
+                    assertEquals(ids(1, 2, 3), rows(engine.executeSql(micros)), label + ": " + micros);
+                } catch (Exception e) {
+                    assertTrue(rootMessage(e).contains("millisecond"), label + ": " + rootMessage(e));
+                }
                 try (Connection c = engine.openConnection();
                         java.sql.PreparedStatement ps = c.prepareStatement(select + "\"z\" = ? ORDER BY \"id\"")) {
                     ps.setString(1, "2024-01-01 10:00:00.123456");
@@ -668,7 +634,7 @@ public abstract class TimestampPrecisionContract {
         List<List<String>> run(String sql) throws Exception;
     }
 
-    private static void checkRaw(Query q, String path) throws Exception {
+    private static void checkRaw(Query q, String path, CalciteOracle oracle) throws Exception {
         String select = "SELECT \"id\" FROM \"ts_micros\" WHERE ";
         String order = " ORDER BY \"id\"";
         assertEquals(ids(1, 2, 3, 4), q.run(select + "\"ts\" = TIMESTAMP '2024-01-01 10:00:00.123'" + order), path);
@@ -691,12 +657,23 @@ public abstract class TimestampPrecisionContract {
                 q.run("SELECT \"id\" FROM (SELECT \"id\", \"ts\", MAX(\"ts\") OVER () AS m FROM"
                         + " (SELECT * FROM \"ts_micros\" WHERE \"id\" < 3) s) w WHERE \"ts\" = m ORDER BY \"id\""),
                 path);
+        // Calcite reads text with more digits at milliseconds, rounding on the fourth: as it does
+        for (String asCalcite : List.of(
+                select + "\"ts\" = '2024-01-01 10:00:00.123456'" + order,
+                select + "\"ts\" IN ('2024-01-01 10:00:00.123456', '2024-01-01 10:00:00.6')" + order,
+                select + "\"tm\" = '10:00:00.1236'" + order,
+                select + "\"tm\" = '10:00:00.1234'" + order,
+                select + "\"ts\" = CAST('2024-01-01 10:00:00.1239' AS TIMESTAMP(3))" + order,
+                select + "\"ts\" < CAST('2024-01-01 10:00:00.1239' AS TIMESTAMP(3))" + order,
+                "SELECT CAST('2024-01-01 10:00:00.123456' AS TIMESTAMP(6)) FROM \"ts_micros\" WHERE \"id\" = 1",
+                "SELECT CAST('2024-01-01 10:00:00.1239' AS TIMESTAMP(3)), CAST('10:00:00.1236' AS TIME(3))"
+                        + " FROM \"ts_micros\" WHERE \"id\" = 1")) {
+            assertEquals(rows(oracle.connection(), asCalcite), q.run(asCalcite), path + ": " + asCalcite);
+        }
+        // a typed literal Calcite would truncate, and an interval, are rejected
         for (String rejected : List.of(
                 select + "\"ts\" = TIMESTAMP '2024-01-01 10:00:00.123456'",
-                select + "\"ts\" = '2024-01-01 10:00:00.123456'",
-                select + "\"ts\" IN ('2024-01-01 10:00:00.123456', '2024-01-01 10:00:00.6')",
-                select + "\"tm\" = '10:00:00.1236'",
-                "SELECT CAST('2024-01-01 10:00:00.123456' AS TIMESTAMP(6)) FROM \"ts_micros\"",
+                select + "\"tm\" = TIME '10:00:00.1236'",
                 "SELECT \"ts\" + INTERVAL '0.123456' SECOND FROM \"ts_micros\"")) {
             Exception e = assertThrows(Exception.class, () -> q.run(rejected), path + ": " + rejected);
             assertTrue(rootMessage(e).contains("millisecond"), path + ": " + rejected + ": " + rootMessage(e));

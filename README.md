@@ -634,13 +634,15 @@ comparison. `10:00:00.123456` and `10:00:00.123457` are the same value,
 on the column (`ts = TIMESTAMP '… .123'` as `ts >= '… .123' AND ts < '… .124'`),
 so an index on the column still serves it. A cast to a smaller precision
 (`CAST(ts AS TIMESTAMP)` is `TIMESTAMP(0)`) truncates, as Calcite does, on every
-warehouse; the warehouses themselves round. A time or timestamp literal with
-more than three fractional digits is rejected in SQL on an Ossie connection,
-because Calcite would truncate it: typed (`TIMESTAMP '… .123456'`), a character
-literal cast to or compared with a time or timestamp (`ts = '… .123456'`,
-`CAST('… .123456' AS TIMESTAMP(6))`, an IN list), and an interval literal with
-more than three fractional second digits (`INTERVAL '0.123456' SECOND`). Shelf
-filter values with more than milliseconds are rejected too.
+warehouse; the warehouses themselves round. A typed time or timestamp literal
+with more than three fractional digits (`TIMESTAMP '… .123456'`) is rejected in
+SQL on an Ossie connection, because Calcite would truncate it, as is an interval
+literal with more than three fractional second digits (`INTERVAL '0.123456'
+SECOND`) and text with more digits compared with a column Calcite types as ANY.
+Text cast to or compared with a time or timestamp (`ts = '… .123456'`,
+`CAST('… .1239' AS TIMESTAMP(3))`, an IN list) is read as Calcite reads it: to
+milliseconds, rounding up when the fourth digit is 5 or more (`.1239` is `.124`).
+Shelf filter values with more than milliseconds are rejected.
 
 Bound parameters follow the same rule. A date, time or timestamp parameter in SQL
 sent to the warehouse is bound as the text of its wall-clock value, so the JVM's

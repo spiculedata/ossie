@@ -17,8 +17,6 @@ import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.runtime.Hook;
-import org.apache.calcite.sql.SqlCall;
-import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlIntervalLiteral;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
@@ -26,21 +24,21 @@ import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlTimeLiteral;
 import org.apache.calcite.sql.SqlTimestampLiteral;
 import org.apache.calcite.sql.SqlUnknownLiteral;
-import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.util.SqlShuttle;
 
 /**
- * Rejects a {@code TIMESTAMP} or {@code TIME} literal with more than three fractional digits
- * (trailing zeros apart) in SQL run on a connection that holds an Ossie schema: a typed literal, a
- * character literal cast to a time or timestamp explicitly or compared with one (Calcite coerces
- * it) or with a column Calcite types as ANY (a time zone or nanosecond timestamp, read at
- * milliseconds), and an interval literal with more than three fractional second digits.
+ * Rejects a typed {@code TIMESTAMP} or {@code TIME} literal with more than three fractional digits
+ * (trailing zeros apart), an interval literal with more than three fractional second digits, and a
+ * character literal compared with a column Calcite types as ANY (a time zone or nanosecond
+ * timestamp, read at milliseconds), in SQL run on a connection that holds an Ossie schema.
  *
- * <p>Calcite's TIMESTAMP and TIME types have millisecond precision, so Calcite truncates such a
+ * <p>Calcite's TIMESTAMP and TIME types have millisecond precision, and it truncates such a typed
  * literal before it pushes it down: {@code ts = TIMESTAMP '2024-01-01 10:00:00.123456'} would select
- * the rows at {@code .123} instead. The statement fails with a message saying so rather than
- * return those rows.
+ * the rows at {@code .123} instead. The statement fails with a message saying so rather than return
+ * those rows. Text cast to a time or timestamp, explicitly or because it is compared with one, is
+ * not rejected: Calcite reads it to milliseconds, rounding on the fourth digit ({@code
+ * CAST('2024-01-01 10:00:00.1239' AS TIMESTAMP(3))} is {@code .124}), and Ossie returns the same.
  *
  * <p>The check runs through the global {@link Hook#PARSE_TREE}, only for statements prepared on a
  * connection whose root schema holds an Ossie schema ({@link InListConversion#holdsOssieSchema});
@@ -87,36 +85,17 @@ final class SubMillisecondLiterals {
                 if (literal instanceof SqlIntervalLiteral interval) requireMillisecondInterval(interval);
                 return literal;
             }
-
-            @Override
-            public SqlNode visit(SqlCall call) {
-                if (call.getKind() == SqlKind.CAST
-                        && call.operandCount() == 2
-                        && call.operand(0) instanceof SqlLiteral literal
-                        && literal.getTypeName().getFamily() == SqlTypeFamily.CHARACTER
-                        && call.operand(1) instanceof SqlDataTypeSpec type
-                        && isTemporal(type.getTypeName().getSimple())) {
-                    requireMilliseconds(literal.toValue());
-                }
-                return super.visit(call);
-            }
         });
     }
 
     /**
-     * Throws when {@code rel} compares a time or timestamp with a character literal (which Calcite
-     * coerces with a CAST) that has more than three fractional digits.
+     * Throws when {@code rel} compares a column Calcite types as ANY with a character literal that
+     * has more than three fractional digits.
      */
     static void checkCoercions(RelNode rel) {
         RexShuttle casts = new RexShuttle() {
             @Override
             public RexNode visitCall(RexCall call) {
-                if (call.getKind() == SqlKind.CAST
-                        && isTemporal(call.getType().getSqlTypeName().getName())
-                        && call.getOperands().get(0) instanceof RexLiteral literal
-                        && SqlTypeName.CHAR_TYPES.contains(literal.getTypeName())) {
-                    requireMilliseconds(literal.getValueAs(String.class));
-                }
                 if (comparesUntyped(call)) {
                     for (RexNode operand : call.getOperands()) {
                         if (operand instanceof RexLiteral literal) requireMilliseconds(literalText(literal));
@@ -154,11 +133,6 @@ final class SubMillisecondLiterals {
     private static String literalText(RexLiteral literal) {
         if (SqlTypeName.CHAR_TYPES.contains(literal.getTypeName())) return literal.getValueAs(String.class);
         return literal.getTypeName() == SqlTypeName.SARG ? String.valueOf(literal.getValue()) : null;
-    }
-
-    private static boolean isTemporal(String typeName) {
-        String name = typeName.toUpperCase(Locale.ROOT);
-        return name.equals("TIMESTAMP") || name.equals("TIME");
     }
 
     private static void requireMilliseconds(String text) {
