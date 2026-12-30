@@ -54,9 +54,10 @@ public final class FilterParameters {
     static final int MAX_BOUND_IN_VALUES = 500;
 
     /**
-     * Most literals per IN term when an IN list also has bound values. Calcite plans an IN list of
-     * 20 or more values under an OR as a join with VALUES, which some dialects unparse as a chain
-     * of UNION ALLs as deep as the list is long.
+     * Most literals per IN term when an IN list also has bound values. With Calcite's default
+     * threshold an IN list of 20 or more values under an OR is planned as a join with VALUES, which
+     * some dialects unparse as a chain of UNION ALLs as deep as the list is long; {@link
+     * InListConversion} lifts that threshold on Ossie connections, and the terms stay short anyway.
      */
     static final int MAX_LITERALS_PER_IN_TERM = 19;
 

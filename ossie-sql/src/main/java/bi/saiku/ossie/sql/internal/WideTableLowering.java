@@ -95,12 +95,23 @@ final class WideTableLowering {
         List<Dimension> dimensions = dimensions(query);
         List<QueriedMetric> metrics = metrics(query);
         List<Filter> filters = filters(query);
-        if (metrics.isEmpty()) {
-            Branch anchor = branch(anchor(dimensions, filters), List.of(), dimensions, filters);
-            WideTableSql sql = new WideTableSql(resolver, dimensions, filters, metrics);
-            List<WideTableSql.Sort> sorts = sorts(query, dimensions, metrics);
-            return sql.dimensionsOnly(anchor) + sql.orderByAndLimit(sorts, query.getLimit());
-        }
+        String sql = metrics.isEmpty()
+                ? dimensionsOnly(query, dimensions, filters)
+                : withMetrics(query, dimensions, filters, metrics);
+        // Last, as Section 3.8.2 raises it only for a query that raises no other error.
+        OutputNames.requireUnique(query);
+        return sql;
+    }
+
+    private String dimensionsOnly(OssieQuery query, List<Dimension> dimensions, List<Filter> filters) {
+        Branch anchor = branch(anchor(dimensions, filters), List.of(), dimensions, filters);
+        WideTableSql sql = new WideTableSql(resolver, dimensions, filters, List.of());
+        List<WideTableSql.Sort> sorts = sorts(query, dimensions, List.of());
+        return sql.dimensionsOnly(anchor) + sql.orderByAndLimit(sorts, query.getLimit());
+    }
+
+    private String withMetrics(
+            OssieQuery query, List<Dimension> dimensions, List<Filter> filters, List<QueriedMetric> metrics) {
         List<Branch> branches = branches(dimensions, filters, metrics);
         WideTableSql sql = new WideTableSql(resolver, dimensions, filters, evaluated(query, metrics));
         List<WideTableSql.Sort> sorts = sorts(query, dimensions, metrics);
@@ -117,7 +128,7 @@ final class WideTableLowering {
             dimensions.add(new Dimension(
                     resolver.datasetName(f.getDataset()),
                     resolver.field(f.getDataset(), f.getField()),
-                    f.getDataset() + "." + f.getField()));
+                    OutputNames.of(f)));
         }
         return List.copyOf(dimensions);
     }

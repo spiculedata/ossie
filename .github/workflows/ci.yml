@@ -88,14 +88,14 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - name: Round-trip tests on MySQL and PostgreSQL
+      - name: Live tests on MySQL and PostgreSQL
         run: >-
           mvn -B -pl ossie-sql -am test
-          -Dtest='MySql*RoundTripTest,Postgres*RoundTripTest'
+          -Dtest='MySql*Test,Postgres*Test'
           -Dsurefire.failIfNoSpecifiedTests=false
       - name: Check the live tests ran
         run: |
-          live=$(cd ossie-sql/src/test/java && grep -rl 'LiveDatabase.require' --include='*RoundTripTest.java' . \
+          live=$(cd ossie-sql/src/test/java && grep -rl 'LiveDatabase.require' --include='*Test.java' . \
             | sed 's#^\./##; s#\.java$##; s#/#.#g')
           [ -n "$live" ] || { echo "no live test classes found"; exit 1; }
           for t in $live; do

@@ -6,17 +6,26 @@ package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.sql.DatabaseMetaData;
+import java.util.ArrayList;
+import java.util.List;
 import org.apache.calcite.config.NullCollation;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.sql.SqlBasicTypeNameSpec;
 import org.apache.calcite.sql.SqlCall;
+import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialectFactory;
 import org.apache.calcite.sql.SqlDialectFactoryImpl;
 import org.apache.calcite.sql.SqlDialects;
+import org.apache.calcite.sql.SqlDynamicParam;
+import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.H2SqlDialect;
 import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.SqlTypeName;
 
 /**
@@ -78,14 +87,18 @@ public final class OssieSqlDialects {
                 }
             };
 
-    /** H2 with its default DEFAULT_NULL_ORDERING=LOW; {@code FLOOR(d TO unit)} as H2's DATE_TRUNC. */
+    /**
+     * H2 with its default DEFAULT_NULL_ORDERING=LOW; {@code FLOOR(d TO unit)} as H2's DATE_TRUNC; a
+     * bind parameter in a select list cast to VARCHAR ({@link #castSelectedParameter}).
+     */
     public static final SqlDialect H2 =
             new H2SqlDialect(H2SqlDialect.DEFAULT_CONTEXT
                     .withNullCollation(NullCollation.LOW)
                     .withDataTypeSystem(OssieTypeSystem.INSTANCE)) {
                 @Override
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-                    if (!DatetimeFloorUnparse.h2(writer, call)) super.unparseCall(writer, call, leftPrec, rightPrec);
+                    if (DatetimeFloorUnparse.h2(writer, call)) return;
+                    super.unparseCall(writer, castSelectedParameter(call), leftPrec, rightPrec);
                 }
             };
 
@@ -135,6 +148,25 @@ public final class OssieSqlDialects {
                             + "; OSSIE_SQL_2026 division would overflow on this warehouse",
                     e);
         }
+    }
+
+    /**
+     * {@code call} with its value written as {@code CAST(? AS VARCHAR)} when it is {@code ? AS alias},
+     * a bind parameter in a select list; otherwise {@code call} itself.
+     *
+     * <p>When a filter keeps a single value of a dimension, Calcite projects the filter's bind
+     * parameter in place of the dimension's column. H2 cannot infer a type for a bare parameter in a
+     * select list that is combined with another (the branches of a wide-table UNION ALL) and rejects
+     * the statement. Every parameter a shelf query binds is a character value ({@link
+     * FilterParameters}), so VARCHAR, without a length that could reject a long value, is its type.
+     */
+    static SqlCall castSelectedParameter(SqlCall call) {
+        if (call.getKind() != SqlKind.AS || !(call.operand(0) instanceof SqlDynamicParam parameter)) return call;
+        SqlParserPos pos = parameter.getParserPosition();
+        SqlDataTypeSpec varchar = new SqlDataTypeSpec(new SqlBasicTypeNameSpec(SqlTypeName.VARCHAR, pos), pos);
+        List<SqlNode> operands = new ArrayList<>(call.getOperandList());
+        operands.set(0, SqlStdOperatorTable.CAST.createCall(pos, parameter, varchar));
+        return call.getOperator().createCall(call.getFunctionQuantifier(), call.getParserPosition(), operands);
     }
 
     /** What Calcite's auto-detection builds for Postgres, with 38-digit DECIMAL casts. */

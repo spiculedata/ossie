@@ -53,6 +53,19 @@ class ReaderValidationTest {
                 - {name: l_o, from: lines, to: orders, from_columns: [order_id], to_columns: [id, ver]}
             """;
 
+    private static String fields(String... names) {
+        StringBuilder out = new StringBuilder("[");
+        for (String name : names) {
+            if (out.length() > 1) out.append(", ");
+            out.append("{name: ")
+                    .append(name)
+                    .append(", expression: {sql: ")
+                    .append(name)
+                    .append("}}");
+        }
+        return out.append("]").toString();
+    }
+
     private static IOException rejected(String yaml) {
         return assertThrows(IOException.class, () -> new OssieYamlReader().readString(yaml));
     }
@@ -68,7 +81,16 @@ class ReaderValidationTest {
 
     @Test
     void relationshipsWithMatchingColumnCountsAreAccepted() throws Exception {
-        OssieDocument doc = new OssieYamlReader().readString(TWO_TO_ONE_CURRENT.replace("[id]", "[id, ver]"));
+        // A current document's relationship columns name fields of the joined datasets.
+        String yaml = TWO_TO_ONE_CURRENT
+                .replace("[id]", "[id, ver]")
+                .replace(
+                        "{name: lines, source: lines}",
+                        "{name: lines, source: lines, fields: " + fields("order_id", "ver") + "}")
+                .replace(
+                        "{name: orders, source: orders}",
+                        "{name: orders, source: orders, fields: " + fields("id", "ver") + "}");
+        OssieDocument doc = new OssieYamlReader().readString(yaml);
         assertEquals(1, doc.getModel().getRelationships().size());
     }
 
