@@ -28,6 +28,6 @@ class MySqlUnsignedReadTest extends UnsignedReadContract {
 
     @Override
     protected String[] unsignedTypes() {
-        return new String[] {"BIGINT UNSIGNED", "INT UNSIGNED"};
+        return new String[] {"BIGINT UNSIGNED", "INT UNSIGNED", "SMALLINT UNSIGNED", "TINYINT UNSIGNED"};
     }
 }

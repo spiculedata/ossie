@@ -766,11 +766,22 @@ public abstract class ArithmeticRoundTripContract {
                     expression: {dialects: [{dialect: ANSI_SQL, expression: "SUM(arith_unsigned.u / arith_unsigned.i)"}]}
                 """;
         // (ui / i is not here: on MySQL Calcite types it INTEGER UNSIGNED and Avatica cannot read -3)
+        // A 0.3 document types a BIGINT UNSIGNED column DECIMAL(20, 0) (UnsignedColumns), so there
+        // Calcite divides it as a DECIMAL: u / i is DECIMAL(31, 11) (-3.5, 3.33333333333, 0.25), as
+        // H2 gives for a DECIMAL(20, 0) column through Ossie. MySQL / MariaDB compute a DECIMAL
+        // quotient to only 4 more places than the dividend (div_precision_increment), so it is
+        // compared to 1e-4 here; #43 (NumericUnparse) makes MySQL's quotient exact at the declared
+        // scale. A legacy document's BIGINT keeps integer division.
         String quotients = "SELECT \"u\" / \"i\", \"u\" / 3 FROM \"arith_unsigned\" ORDER BY \"id\"";
-        Double[][] expectedQuotients = {{-3.0, 2.0}, {3.0, 3.0}, {0.0, 0.0}};
+        Double[][] expectedQuotients = current && decimalUnsignedBigint()
+                ? new Double[][] {{-3.5, 7.0 / 3}, {10.0 / 3, 10.0 / 3}, {0.25, 1.0 / 3}}
+                : new Double[][] {{-3.0, 2.0}, {3.0, 3.0}, {0.0, 0.0}};
         String aggregates = "SELECT SUM(\"u\" / \"i\"), SUM(\"u\"), AVG(\"u\"), MAX(\"ui\") FROM \"arith_unsigned\"";
-        double[] expectedAggregates = {0, 18, 6, 10};
+        double[] expectedAggregates = current && decimalUnsignedBigint()
+                ? new double[] {-3.5 + 10.0 / 3 + 0.25, 18, 6, 10}
+                : new double[] {0, 18, 6, 10};
         String equal = "SELECT \"id\" FROM \"arith_unsigned\" WHERE \"u\" / \"i\" = 3";
+        List<List<Object>> expectedEqual = current && decimalUnsignedBigint() ? List.of() : List.of(List.of(2L));
         String compare = "SELECT \"id\" FROM \"arith_unsigned\" WHERE \"u\" > 5 AND \"ui\" < 10 ORDER BY \"id\"";
         String big = "SELECT \"w\", \"w\" / 5 FROM \"arith_unsigned\" WHERE \"id\" = 1";
         try (OssieEngine engine = engine(doc)) {
@@ -779,9 +790,11 @@ public abstract class ArithmeticRoundTripContract {
                     rows(engine.executeSql(aggregates)),
                     rows(engine.executeSql(equal)),
                     rows(engine.executeSql(compare)),
-                    rows(engine.executeSql(big)),
+                    bigRows(() -> rows(engine.executeSql(big))),
                     expectedQuotients,
                     expectedAggregates,
+                    expectedEqual,
+                    current,
                     "executeSql");
             try (Connection c = engine.openConnection()) {
                 assertUnsignedResults(
@@ -789,9 +802,11 @@ public abstract class ArithmeticRoundTripContract {
                         rows(c, aggregates),
                         rows(c, equal),
                         rows(c, compare),
-                        rows(c, big),
+                        bigRows(() -> rows(c, big)),
                         expectedQuotients,
                         expectedAggregates,
+                        expectedEqual,
+                        current,
                         "openConnection");
             }
             OssieResult metric = engine.execute(OssieQuery.builder()
@@ -807,9 +822,11 @@ public abstract class ArithmeticRoundTripContract {
                     rows(c, aggregates),
                     rows(c, equal),
                     rows(c, compare),
-                    rows(c, big),
+                    bigRows(() -> rows(c, big)),
                     expectedQuotients,
                     expectedAggregates,
+                    expectedEqual,
+                    current,
                     "OssieSchemaFactory");
         }
     }
@@ -822,11 +839,23 @@ public abstract class ArithmeticRoundTripContract {
             List<List<Object>> big,
             Double[][] expectedQuotients,
             double[] expectedAggregates,
+            List<List<Object>> expectedEqual,
+            boolean current,
             String what) {
-        assertRows(expectedQuotients, quotients, what + ": u / i, u / 3");
-        assertNumbers(expectedAggregates, aggregates, what + ": SUM(u / i), SUM(u), AVG(u), MAX(ui)");
-        assertEquals(List.of(List.of(2L)), equal, what + ": WHERE u / i = 3");
+        assertRows(expectedQuotients, quotients, what + ": u / i, u / 3", UNSIGNED_QUOTIENT_TOLERANCE);
+        assertNumbers(
+                expectedAggregates,
+                aggregates,
+                what + ": SUM(u / i), SUM(u), AVG(u), MAX(ui)",
+                UNSIGNED_QUOTIENT_TOLERANCE);
+        assertEquals(expectedEqual, equal, what + ": WHERE u / i = 3");
         assertEquals(List.of(List.of(1L)), compare, what + ": WHERE u > 5 AND ui < 10");
+        if (!current) {
+            // a legacy document's BIGINT cannot hold 2^64 - 1: UnsignedColumns' guard refuses it
+            assertEquals(null, big, what + ": w = 2^64 - 1 in a legacy document must fail with the guard: " + big);
+            return;
+        }
+        assertTrue(big != null, what + ": w / 5 failed with the legacy guard in a 0.3 document");
         assertEquals(1, big.size(), what + ": " + big);
         assertEquals(
                 0,
@@ -838,6 +867,34 @@ public abstract class ArithmeticRoundTripContract {
                 new BigDecimal("3689348814741910323")
                         .compareTo(new BigDecimal(big.get(0).get(1).toString())),
                 what + ": w / 5 = " + big);
+    }
+
+    /** MySQL's DECIMAL quotient has 4 more places than the dividend (div_precision_increment); #43. */
+    private static final double UNSIGNED_QUOTIENT_TOLERANCE = 1e-4;
+
+    /** Whether a 0.3 document types this warehouse's unsigned BIGINT as DECIMAL(20, 0) (MySQL, MariaDB). */
+    protected boolean decimalUnsignedBigint() {
+        return unsignedTypes() != null;
+    }
+
+    /** A query that reads 2^64 - 1 from a BIGINT UNSIGNED column. */
+    interface BigQuery {
+        List<List<Object>> rows() throws Exception;
+    }
+
+    /**
+     * The rows of {@code query}; null if it failed with the legacy guard's error (UnsignedColumns:
+     * a legacy document's BIGINT cannot hold 2^64 - 1). Any other failure is rethrown.
+     */
+    private static List<List<Object>> bigRows(BigQuery query) throws Exception {
+        try {
+            return query.rows();
+        } catch (Exception e) {
+            for (Throwable t = e; t != null; t = t.getCause()) {
+                if (String.valueOf(t.getMessage()).contains("use a 0.3 document")) return null;
+            }
+            throw e;
+        }
     }
 
     /** {@code i / j / j / ...} or {@code i / (j / (j / ...))} with {@code n} divisions. */
@@ -862,18 +919,27 @@ public abstract class ArithmeticRoundTripContract {
 
     /** Each value of the single row in {@code rows} is the number in {@code expected}, to 1e-6. */
     private static void assertNumbers(double[] expected, List<List<Object>> rows, String what) {
+        assertNumbers(expected, rows, what, 1e-6);
+    }
+
+    private static void assertNumbers(double[] expected, List<List<Object>> rows, String what, double tolerance) {
         assertEquals(1, rows.size(), what + ": " + rows);
         List<Object> actual = rows.get(0);
         assertEquals(expected.length, actual.size(), what + ": " + actual);
         for (int k = 0; k < expected.length; k++) {
             Object v = actual.get(k);
             assertTrue(v instanceof Number, what + " column " + (k + 1) + ": " + v);
-            assertEquals(expected[k], ((Number) v).doubleValue(), 1e-6, what + " column " + (k + 1) + ": " + actual);
+            assertEquals(
+                    expected[k], ((Number) v).doubleValue(), tolerance, what + " column " + (k + 1) + ": " + actual);
         }
     }
 
     /** {@code rows} holds the numbers (or NULLs) of {@code expected}, row by row, to 1e-6. */
     private static void assertRows(Double[][] expected, List<List<Object>> rows, String what) {
+        assertRows(expected, rows, what, 1e-6);
+    }
+
+    private static void assertRows(Double[][] expected, List<List<Object>> rows, String what, double tolerance) {
         assertEquals(expected.length, rows.size(), what + ": " + rows);
         for (int r = 0; r < expected.length; r++) {
             List<Object> actual = rows.get(r);
@@ -884,7 +950,7 @@ public abstract class ArithmeticRoundTripContract {
                     assertEquals(null, v, what + " row " + (r + 1) + ": " + rows);
                 } else {
                     assertTrue(v instanceof Number, what + " row " + (r + 1) + ": " + rows);
-                    assertEquals(expected[r][k], ((Number) v).doubleValue(), 1e-6, what + ": " + rows);
+                    assertEquals(expected[r][k], ((Number) v).doubleValue(), tolerance, what + ": " + rows);
                 }
             }
         }

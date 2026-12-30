@@ -609,11 +609,26 @@ UNSIGNED` becomes `DECIMAL(20, 0)` in 0.3 documents, so all of its values
 are exact. A legacy (0.1 / 0.2) document's `DECIMAL` stops at 19 digits,
 so there it becomes `BIGINT`, read through a guard in MySQL's SQL: a query
 that reads a value of 2^63 or more from the column fails with an error
-that says to use a 0.3 document. Values below 2^63 are not affected. The
-check covers the column anywhere in the query: in a `WHERE`, a join, an
-aggregate or a sort, as well as the select list. DuckDB's unsigned and
-`HUGEINT` columns reach Calcite untyped, and their values pass through as
-the driver returns them.
+that says to use a 0.3 document. The check covers the column anywhere in
+the query: in a `WHERE`, a join, an aggregate or a sort, as well as the
+select list. Values below 2^63 read exactly, but in a legacy document the
+column is now a signed integer like any other. So `u / 2` truncates,
+`AVG` of an `INT` or `SMALLINT UNSIGNED` column is an integer mean, and a
+`CASE` that mixes a parameter with the column (`CASE … THEN ? ELSE u`)
+takes its type from the column, as it does for any `BIGINT`.
+
+A cast of a column to a narrower integer type (`CAST(u AS BIGINT)`,
+`CAST(ui AS INTEGER)`, `CAST(us AS SMALLINT)`, `CAST(ut AS TINYINT)`)
+is range-checked on MySQL / MariaDB. MySQL's `CAST(x AS SIGNED)`
+reinterprets the bits of an unsigned value (2^64 - 1 came back as -1),
+and Calcite wrote casts to `SMALLINT` / `TINYINT`, which MySQL does not
+parse. A value that does not fit now raises an error that says so. This
+applies to integer and scale-0 `DECIMAL` operands. MySQL still clamps a
+narrowing cast to a `DECIMAL` type, such as `CAST(u AS DECIMAL(19, 0))`
+in a 0.3 document, and the general DECIMAL cast check is to fix that.
+
+DuckDB's unsigned and `HUGEINT` columns reach Calcite untyped, and their
+values pass through as the driver returns them.
 
 IN lists stay predicates, pushed to the warehouse as `IN (...)`, in shelf
 filters, in raw SQL run on a connection that holds an Ossie schema (engine or

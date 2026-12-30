@@ -24,7 +24,7 @@ class DuckDbUnsignedReadTest extends UnsignedReadContract {
 
     @Override
     protected String[] unsignedTypes() {
-        return new String[] {"UBIGINT", "UINTEGER"};
+        return new String[] {"UBIGINT", "UINTEGER", "USMALLINT", "UTINYINT"};
     }
 
     @Override
@@ -43,11 +43,15 @@ class DuckDbUnsignedReadTest extends UnsignedReadContract {
     }
 
     /**
-     * Also Calcite refusing an operation on an untyped column (AVG of a UBIGINT fails to prepare,
-     * as on main): a failed query, not a value.
+     * Also Calcite or Ossie refusing an operation on an untyped column (AVG of a UBIGINT fails to
+     * prepare, as on main; #55 says the type has no SQL type in Ossie): a failed query, not a value.
      */
     @Override
     protected boolean namesTheProblem(Exception e) {
-        return super.namesTheProblem(e) || messages(e).contains("Unable to implement");
+        String text = messages(e);
+        return super.namesTheProblem(e)
+                || text.contains("Unable to implement")
+                || text.contains("no SQL type in Ossie")
+                || text.contains("Ossie cannot");
     }
 }

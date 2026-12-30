@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
@@ -94,7 +95,7 @@ public abstract class UnsignedReadContract {
         return null;
     }
 
-    /** The warehouse's 64-bit and 32-bit unsigned integer types. */
+    /** The warehouse's 64-, 32-, 16- and 8-bit unsigned integer types. */
     protected abstract String[] unsignedTypes();
 
     /** The warehouse's 128-bit integer type, or null if it has none. */
@@ -117,18 +118,18 @@ public abstract class UnsignedReadContract {
         try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
                 Statement st = c.createStatement()) {
             st.execute("DROP TABLE IF EXISTS ub");
-            st.execute("CREATE TABLE ub (id INT, u " + types[0] + ", ui " + types[1] + ", k BIGINT"
-                    + (huge == null ? "" : ", h " + huge) + ")");
+            st.execute("CREATE TABLE ub (id INT, u " + types[0] + ", ui " + types[1] + ", k BIGINT, us " + types[2]
+                    + ", ut " + types[3] + (huge == null ? "" : ", h " + huge) + ")");
             String[][] rows = {
-                {"1", "0", "0", "0", "0"},
-                {"2", MAX_SIGNED, "2147483647", MAX_SIGNED, "170141183460469231731687303715884105727"},
-                {"3", TWO_TO_63, "2147483648", "-1", "-170141183460469231731687303715884105728"},
-                {"4", MAX_UNSIGNED, "4294967295", "5", "18446744073709551616"},
-                {"5", "NULL", "NULL", "NULL", "NULL"}
+                {"1", "0", "0", "0", "0", "0", "0"},
+                {"2", MAX_SIGNED, "2147483647", MAX_SIGNED, "32767", "127", "170141183460469231731687303715884105727"},
+                {"3", TWO_TO_63, "2147483648", "-1", "32768", "128", "-170141183460469231731687303715884105728"},
+                {"4", MAX_UNSIGNED, "4294967295", "5", "65535", "255", "18446744073709551616"},
+                {"5", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL"}
             };
             for (String[] r : rows) {
-                st.execute("INSERT INTO ub VALUES (" + r[0] + ", " + r[1] + ", " + r[2] + ", " + r[3]
-                        + (huge == null ? "" : ", " + r[4]) + ")");
+                st.execute("INSERT INTO ub VALUES (" + String.join(", ", Arrays.copyOf(r, 6))
+                        + (huge == null ? "" : ", " + r[6]) + ")");
             }
         }
     }
@@ -273,6 +274,55 @@ public abstract class UnsignedReadContract {
 
     @ParameterizedTest
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void narrowingCastOfAnUnsignedColumnIsExactOrFails(String version) throws Exception {
+        String small = " FROM \"ub\" WHERE \"id\" IN (1, 2, 5) ORDER BY \"id\"";
+        String all = " FROM \"ub\" ORDER BY \"id\"";
+        forEachPath(version, (path, run) -> {
+            // a value that does not fit fails, never wraps (MySQL's CAST AS SIGNED reinterprets the bits)
+            for (String cast : List.of(
+                    "CAST(\"u\" AS BIGINT)",
+                    "CAST(\"u\" AS INTEGER)",
+                    "CAST(\"ui\" AS INTEGER)",
+                    "CAST(\"us\" AS SMALLINT)",
+                    "CAST(\"ut\" AS TINYINT)")) {
+                failsClearly(path, run, "SELECT " + cast + all);
+                // no row has a negative value: no rows, or an error (DuckDB compares the uncast column)
+                noRowsOrFailsClearly(path, run, "SELECT \"id\" FROM \"ub\" WHERE " + cast + " < 0");
+            }
+            // values that fit come back exact, in both versions
+            check("0.3.0.dev0", path, run, "SELECT CAST(\"u\" AS BIGINT)" + small, "0", MAX_SIGNED, null);
+            check("0.3.0.dev0", path, run, "SELECT CAST(\"ui\" AS INTEGER)" + small, "0", "2147483647", null);
+            check("0.3.0.dev0", path, run, "SELECT CAST(\"us\" AS SMALLINT)" + small, "0", "32767", null);
+            check("0.3.0.dev0", path, run, "SELECT CAST(\"ut\" AS TINYINT)" + small, "0", "127", null);
+            check(
+                    "0.3.0.dev0",
+                    path,
+                    run,
+                    "SELECT CAST(\"ui\" AS BIGINT)" + all,
+                    "0",
+                    "2147483647",
+                    "2147483648",
+                    "4294967295",
+                    null);
+        });
+    }
+
+    /**
+     * A 0.3 document's explicit cast of 2^64 - 1 to DECIMAL(19, 0) must fail too; MySQL clamps it to
+     * 9999999999999999999. That is MySQL's clamp of any narrowing DECIMAL cast, not specific to
+     * unsigned columns, and is fixed by the general DECIMAL cast check (WP-F).
+     */
+    @Test
+    @Disabled("needs the general narrowing DECIMAL cast check (WP-F); enable once both have landed")
+    void narrowingDecimalCastOfAnUnsignedValueFails() throws Exception {
+        forEachPath(
+                "0.3.0.dev0",
+                (path, run) ->
+                        failsClearly(path, run, "SELECT CAST(\"u\" AS DECIMAL(19, 0)) FROM \"ub\" WHERE \"id\" = 4"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
     void unsignedIntValuesAreExact(String version) throws Exception {
         // a 32-bit unsigned value fits a BIGINT, so it is exact in both document versions
         forEachPath(version, (path, run) -> {
@@ -384,7 +434,8 @@ public abstract class UnsignedReadContract {
         return text.contains("2^63")
                 || text.contains("out of range")
                 || text.contains("outside of valid range")
-                || text.contains("Could not cast value");
+                || text.contains("Could not cast value")
+                || text.contains("does not fit");
     }
 
     static String messages(Throwable e) {
@@ -394,6 +445,19 @@ public abstract class UnsignedReadContract {
             for (Throwable s : t.getSuppressed()) text.append(s.getMessage()).append(" | ");
         }
         return text.toString();
+    }
+
+    private void failsClearly(String path, Run run, String sql) {
+        Exception e = assertThrows(Exception.class, () -> run.rows(sql), path + ": " + sql + " gave a value");
+        assertTrue(namesTheProblem(e), path + ": " + sql + " failed with an unclear error: " + messages(e));
+    }
+
+    private void noRowsOrFailsClearly(String path, Run run, String sql) {
+        try {
+            assertEquals(List.of(), run.rows(sql), path + ": " + sql);
+        } catch (Exception e) {
+            assertTrue(namesTheProblem(e), path + ": " + sql + " failed with an unclear error: " + messages(e));
+        }
     }
 
     private static void exactOrError(String path, Run run, String sql, List<String> expected) {

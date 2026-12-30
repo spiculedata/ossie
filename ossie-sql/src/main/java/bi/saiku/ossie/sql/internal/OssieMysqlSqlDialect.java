@@ -111,7 +111,8 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
     @Override
     public RexNode prepareUnparse(RexNode rex) {
-        return ArithmeticUnparse.prepare(super.prepareUnparse(rex), ArithmeticUnparse.Style.MYSQL);
+        return ArithmeticUnparse.prepare(
+                MysqlIntegerCasts.prepare(super.prepareUnparse(rex)), ArithmeticUnparse.Style.MYSQL);
     }
 
     @Override
