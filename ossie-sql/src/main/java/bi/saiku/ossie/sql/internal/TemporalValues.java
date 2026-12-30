@@ -31,6 +31,7 @@ final class TemporalValues {
     private static final int MAX_FRACTION_DIGITS = 3;
     private static final int MIN_YEAR = 1;
     private static final int MAX_YEAR = 9999;
+    private static final String FIRST_DAY_TEXT = "0001-01-01";
     private static final int NANOS_PER_MILLI = 1_000_000;
     private static final long MILLIS_PER_SECOND = 1000;
     private static final DateTimeFormatter TIME_TEXT = DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.ROOT);
@@ -91,6 +92,28 @@ final class TemporalValues {
                 + "; bind a year from " + MIN_YEAR + " to " + MAX_YEAR + ".");
     }
 
+    /**
+     * @throws SQLException when a {@code java.sql} value is before 0001-01-01 00:00 in the JVM's
+     *     calendar: {@code toLocalDateTime} and {@code toLocalDate} drop the era, so 6 BC would be
+     *     bound as 0006-01-01
+     */
+    static void requireCommonEra(Object value) throws SQLException {
+        long millis;
+        long firstMillis;
+        if (value instanceof Timestamp t) {
+            millis = t.getTime();
+            firstMillis = Timestamp.valueOf(FIRST_DAY_TEXT + " 00:00:00").getTime();
+        } else if (value instanceof java.sql.Date d) {
+            millis = d.getTime();
+            firstMillis = java.sql.Date.valueOf(FIRST_DAY_TEXT).getTime();
+        } else {
+            return;
+        }
+        if (millis >= firstMillis) return;
+        throw new SQLException("Date or timestamp parameter '" + value + "' is before year " + MIN_YEAR
+                + "; bind a year from " + MIN_YEAR + " to " + MAX_YEAR + ".");
+    }
+
     /** {@code value} as a {@code java.time} local value where it is one; otherwise itself. */
     private static Object local(SqlTypeName kind, Object value) throws SQLException {
         if (value instanceof Number n && !(value instanceof Double) && !(value instanceof Float)) {
@@ -105,6 +128,7 @@ final class TemporalValues {
                             ZoneOffset.UTC);
             };
         }
+        requireCommonEra(value);
         if (value instanceof Timestamp t) return t.toLocalDateTime();
         if (value instanceof java.sql.Date d) return d.toLocalDate();
         if (value instanceof Time t) {

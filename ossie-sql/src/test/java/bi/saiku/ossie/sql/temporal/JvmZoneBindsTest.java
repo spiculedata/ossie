@@ -25,16 +25,18 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 /**
- * Bound times and timestamps keep their wall-clock value when the JVM's zone has daylight saving:
- * a time in the spring-forward gap ({@code 2024-03-10 02:30} in America/New_York) and one in the
- * repeated hour ({@code 2024-11-03 01:30}).
+ * Bound values that depend on the JVM's zone. Times and timestamps keep their wall-clock value when
+ * the zone has daylight saving: a time in the spring-forward gap ({@code 2024-03-10 02:30} in
+ * America/New_York) and one in the repeated hour ({@code 2024-11-03 01:30}). A {@code java.sql}
+ * date or timestamp before year 1, whose era {@code toLocalDateTime} would drop, is rejected.
  *
  * <p>Calcite and Avatica read the JVM's zone at different times (Calcite once, when its classes
- * load), so the zone can't be changed inside a running test JVM. The build runs this class in a
- * second surefire execution with {@code -Duser.timezone=America/New_York}; in any other zone it is
- * skipped. PostgreSQL and MySQL run when they are configured ({@link LiveDatabase}).
+ * load), so the zone can't be changed inside a running test JVM. The build also runs this class in
+ * surefire executions with {@code -Duser.timezone=America/New_York} and {@code Asia/Kolkata}; the
+ * daylight-saving checks are skipped in a zone without a gap. PostgreSQL and MySQL run when they
+ * are configured ({@link LiveDatabase}).
  */
-class DaylightSavingBindsTest {
+class JvmZoneBindsTest {
 
     private static final LocalDateTime IN_GAP = LocalDateTime.parse("2024-03-10T02:30:00");
 
@@ -64,6 +66,72 @@ class DaylightSavingBindsTest {
             check(c, warehouse + " engine");
             check(factory, warehouse + " factory");
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "h2, 0.3.0.dev0", "h2, 0.2.0.dev0",
+        "duckdb, 0.3.0.dev0", "duckdb, 0.2.0.dev0",
+        "postgres, 0.3.0.dev0", "postgres, 0.2.0.dev0",
+        "mysql, 0.3.0.dev0", "mysql, 0.2.0.dev0"
+    })
+    void javaSqlValuesBeforeYearOneAreRejected(String warehouse, String version) throws Exception {
+        String[] w = warehouse(warehouse);
+        seed(w);
+        // OssieEngine connections only: on a jdbc:calcite:model connection Avatica has dropped the
+        // era by the time any Ossie code sees the value (a documented limit, like sub-millisecond
+        // Timestamps there).
+        try (OssieEngine engine = OssieEngine.builder()
+                        .semanticModelYaml(doc(version))
+                        .jdbcUrl(w[0])
+                        .credentials(w[1], w[2])
+                        .build();
+                Connection c = engine.openConnection()) {
+            String path = warehouse + " engine";
+            String after = "SELECT \"id\" FROM \"ts_dst\" WHERE \"ts\" > ? ORDER BY \"id\"";
+            try (PreparedStatement ps = c.prepareStatement(after)) {
+                ps.setTimestamp(1, java.sql.Timestamp.valueOf("0001-01-01 00:00:00"));
+                assertEquals(List.of(1L, 2L, 3L), TimestampPrecisionContract.ids(ps), path + ": year 1");
+                assertBeforeYearOne(
+                        ps,
+                        () -> ps.setTimestamp(1, java.sql.Timestamp.valueOf(LocalDateTime.of(-5, 1, 1, 0, 0))),
+                        path + ": Timestamp 6 BC");
+                assertBeforeYearOne(
+                        ps,
+                        () -> ps.setTimestamp(1, new java.sql.Timestamp(-70_000_000_000_000L)),
+                        path + ": epoch -7e13");
+                assertBeforeYearOne(
+                        ps,
+                        () -> ps.setObject(1, java.sql.Timestamp.valueOf(LocalDateTime.of(-5, 1, 1, 0, 0))),
+                        path + ": setObject Timestamp 6 BC");
+            }
+            String onDay = "SELECT \"id\" FROM \"ts_dst\" WHERE CAST(\"ts\" AS DATE) > ? ORDER BY \"id\"";
+            try (PreparedStatement ps = c.prepareStatement(onDay)) {
+                ps.setDate(1, java.sql.Date.valueOf("0001-01-01"));
+                assertEquals(List.of(1L, 2L, 3L), TimestampPrecisionContract.ids(ps), path + ": date year 1");
+                assertBeforeYearOne(
+                        ps, () -> ps.setDate(1, java.sql.Date.valueOf(LocalDate.of(0, 6, 1))), path + ": Date 1 BC");
+            }
+        }
+    }
+
+    private interface Bind {
+        void run() throws SQLException;
+    }
+
+    /** Binding with {@code bind} and running {@code ps} fails, naming the year. */
+    private static void assertBeforeYearOne(PreparedStatement ps, Bind bind, String label) {
+        SQLException e = org.junit.jupiter.api.Assertions.assertThrows(
+                SQLException.class,
+                () -> {
+                    bind.run();
+                    TimestampPrecisionContract.ids(ps);
+                },
+                label);
+        Throwable root = e;
+        while (root.getCause() != null) root = root.getCause();
+        String message = root.getMessage() + " / " + e.getMessage();
+        org.junit.jupiter.api.Assertions.assertTrue(message.contains("year"), label + ": " + message);
     }
 
     private static void check(Connection c, String path) throws SQLException {
@@ -115,6 +183,7 @@ class DaylightSavingBindsTest {
             st.execute("INSERT INTO ts_dst VALUES (1, TIMESTAMP '2024-03-10 02:30:00')");
             st.execute("INSERT INTO ts_dst VALUES (2, TIMESTAMP '2024-11-03 01:30:00')");
             st.execute("INSERT INTO ts_dst VALUES (3, TIMESTAMP '2024-11-03 02:30:00')");
+            st.execute("INSERT INTO ts_dst VALUES (4, TIMESTAMP '0001-01-01 00:00:00')");
         }
     }
 

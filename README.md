@@ -658,8 +658,9 @@ warehouse stores for them.
 Limits:
 
 - On `jdbc:calcite:model` connections, Avatica truncates a bound `java.sql.Timestamp`
-  to milliseconds as it is set, with no error. Use `OssieEngine.openConnection` for
-  checked binds.
+  to milliseconds as it is set, and drops the era of a `java.sql.Timestamp` or
+  `java.sql.Date` before year 1 (6 BC is bound as 0006), with no error. Use
+  `OssieEngine.openConnection` for checked binds, where both are rejected.
 - A column Calcite types as `ANY` (DuckDB `TIMESTAMPTZ`, `TIMETZ`, `TIMESTAMP_S`,
   `TIMESTAMP_MS`, `TIMESTAMP_NS`, and H2 `WITH TIME ZONE` types) is read at
   milliseconds, but Calcite can't use it in a date function (`EXTRACT`, `FLOOR`), and

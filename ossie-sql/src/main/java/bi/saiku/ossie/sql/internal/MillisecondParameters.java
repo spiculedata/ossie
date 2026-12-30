@@ -23,7 +23,9 @@ import java.util.Set;
  * gone when the value is set), so the check is on the statement: {@code setTimestamp} and {@code
  * setObject} with a {@code Timestamp}, {@code LocalDateTime}, {@code LocalTime}, {@code
  * OffsetDateTime}, {@code OffsetTime} or {@code ZonedDateTime} whose nanoseconds are not whole
- * milliseconds throw an {@link SQLException}. A {@code java.sql.Time} holds milliseconds only.
+ * milliseconds throw an {@link SQLException}, as do {@code setTimestamp}, {@code setDate} and
+ * {@code setObject} with a {@code java.sql} value before year 1, whose era Avatica would lose. A
+ * {@code java.sql.Time} holds milliseconds only.
  * {@code java.time} values, text and values with a time zone reach the warehouse statement as
  * they are, where {@link WarehouseDatetimeBinds} binds them as wall-clock text. A {@code
  * java.time} value is not turned into a {@code java.sql} one here: that conversion goes through
@@ -33,7 +35,7 @@ import java.util.Set;
 final class MillisecondParameters {
 
     private static final Set<String> STATEMENT_FACTORIES = Set.of("prepareStatement", "prepareCall");
-    private static final Set<String> SETTERS = Set.of("setTimestamp", "setObject");
+    private static final Set<String> SETTERS = Set.of("setTimestamp", "setDate", "setObject");
 
     private MillisecondParameters() {}
 
@@ -65,6 +67,7 @@ final class MillisecondParameters {
                 MillisecondParameters.class.getClassLoader(), new Class<?>[] {type}, (proxy, method, args) -> {
                     if (SETTERS.contains(method.getName()) && args != null && args.length > 1) {
                         TemporalValues.requireMilliseconds(args[1]);
+                        TemporalValues.requireCommonEra(args[1]);
                     }
                     Object result;
                     try {
