@@ -15,6 +15,7 @@ import java.util.Locale;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
+import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
@@ -111,8 +112,28 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
                     .unparse(writer, leftPrec, rightPrec);
             return;
         }
+        if (call.getKind() == SqlKind.IS_NOT_DISTINCT_FROM || call.getKind() == SqlKind.IS_DISTINCT_FROM) {
+            nullSafeEquals(writer, call);
+            return;
+        }
         if (backslashEscapes && LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
         super.unparseCall(writer, call, leftPrec, rightPrec);
+    }
+
+    /**
+     * {@code a IS [NOT] DISTINCT FROM b} as MySQL's null-safe {@code ([NOT] (a <=> b))}: MySQL does
+     * not parse {@code IS DISTINCT FROM}, which Calcite's decorrelator writes when it joins a
+     * correlated subquery back on a nullable column.
+     */
+    private static void nullSafeEquals(SqlWriter writer, SqlCall call) {
+        SqlWriter.Frame outer = writer.startList("(", ")");
+        if (call.getKind() == SqlKind.IS_DISTINCT_FROM) writer.keyword("NOT");
+        SqlWriter.Frame inner = writer.startList("(", ")");
+        call.operand(0).unparse(writer, 0, 0);
+        writer.sep("<=>");
+        call.operand(1).unparse(writer, 0, 0);
+        writer.endList(inner);
+        writer.endList(outer);
     }
 
     /** The operands of a {@code ||} chain, nested {@code ||} calls flattened in order. */

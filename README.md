@@ -600,6 +600,24 @@ as written and it applies its own `CHAR` rules, as in SQL run on it
 directly; `CHAR` values come back without trailing spaces, as MySQL
 returns them.
 
+A row-value IN subquery, `(a, b) [NOT] IN (SELECT c, d ...)`, follows SQL's
+three-valued logic in raw SQL on a connection that holds an Ossie schema (engine
+or factory), in every document version. A row is FALSE as soon as one pair of
+non-null values differs, UNKNOWN if no pair differs but one value is NULL, and
+TRUE if every pair is equal. Calcite's own rewrite returns UNKNOWN whenever any
+left-hand column is NULL. So `NOT IN` dropped rows that differed in another
+column, and `IN` used as a value gave NULL instead of FALSE, with no error.
+Ossie rewrites the parse tree (through a global Calcite hook, only for Ossie
+connections) into a correlated scalar subquery that ranks the subquery rows as
+equal, not different, or different. A plain `IN` in a `WHERE`, `HAVING` or `ON`
+condition is left as it is, because Calcite already gets that right. When the
+left side holds an aggregate or a window, the rewrite cannot move it into the
+subquery, so such a query fails if a compared column can be NULL. On MySQL /
+MariaDB, Calcite's `IS [NOT] DISTINCT FROM` (which its decorrelator writes) is
+sent as `<=>`. On Calcite 1.41, two row-value IN subqueries used as values in one
+select list, or a `NOT IN` in a join condition, fail to prepare in Calcite's
+decorrelator (1.42 plans them).
+
 IN lists stay predicates, pushed to the warehouse as `IN (...)`, in shelf
 filters, in raw SQL run on a connection that holds an Ossie schema (engine or
 factory), and in the expressions of metrics read through their views. By
