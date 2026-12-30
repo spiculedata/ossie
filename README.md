@@ -379,6 +379,36 @@ holds up to 8 warehouse connections; a query waits at most 30 seconds
 for a free one before failing, and connections idle for 5 minutes are
 closed.
 
+### Your own Calcite connection (`OssieSchemaFactory`)
+
+An application that opens its own `jdbc:calcite:` connection with a
+Calcite model naming `bi.saiku.ossie.sql.internal.OssieSchemaFactory`
+(operands `ossieYaml` or `ossieDocumentInline`, `modelName`, `jdbcUrl`,
+`jdbcUser`, `jdbcPassword`) gets the same schema, pushdown dialects and
+planner rules as `openConnection()`. Calcite fixes a connection's type
+system before it reads the model, so the factory cannot set it: for a
+`0.3.0.dev0` document, open the connection with the properties
+`OssieSchemaFactory.connectionProperties(version)` returns, which is
+`typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE`:
+
+```
+jdbc:calcite:model=/path/to/model.json;caseSensitive=false;typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE
+```
+
+Without it, a query that reads the model on a `0.3.0.dev0` document
+fails with a message naming the property, instead of returning, for
+example, an integer `AVG` truncated or rounded by the warehouse. Legacy
+documents need no extra property and keep Calcite's default type
+system, as before. Unlike the engine, such a connection reads the
+warehouse catalog when it is opened and uses Calcite's own connection
+pool; and filter values are whatever literals your SQL contains.
+
+Connections over the engine and over the factory are read-only, for
+documents of every version: INSERT, UPDATE, DELETE and MERGE into a
+source table through the hidden `__<model>_jdbc` sub-schema fail with
+"the Ossie warehouse sub-schema is read-only", and into the model's own
+tables with "Ossie model tables are read-only".
+
 ### How field and metric names are resolved
 
 The engine picks one of two modes from the document's `version`:
@@ -558,6 +588,31 @@ dialect with string literals escaped as MySQL reads them (backslashes
 included), for documents of every version; when the server's `sql_mode`
 includes `NO_BACKSLASH_ESCAPES`, only quotes are doubled.
 
+On MySQL / MariaDB, fixed-width `CHAR(n)` columns reach Calcite as
+`VARCHAR(n)`, for documents of every version, through the engine and
+through your own `OssieSchemaFactory` connection alike. Calcite would
+otherwise compare a `CHAR(n)` column with string literals padded to `n`
+characters, which MySQL's default (no-pad) collations never match: filters
+such as `c IN ('EAST', 'WEST')` returned no rows. Literals now reach MySQL
+as written and it applies its own `CHAR` rules, as in SQL run on it
+directly; `CHAR` values come back without trailing spaces, as MySQL
+returns them.
+
+IN lists stay predicates, pushed to the warehouse as `IN (...)`, in shelf
+filters, in raw SQL run on a connection that holds an Ossie schema (engine or
+factory), and in the expressions of metrics read through their views. By
+default Calcite turns an IN list of 20 or more values into a join with
+`VALUES`; on Postgres those values are compared with a `CHAR(n)` column as
+text, so the list matched no rows and NOT IN matched every row. Ossie sets
+Calcite's IN-list threshold through a global Calcite hook that applies only to
+statements on connections with an Ossie schema; other Calcite connections in
+the same JVM keep the default. Calcite expands views without that hook, so a
+metric view's SQL has each long list rewritten as ORs of IN lists (ANDs of NOT
+IN lists) of at most 19 values. This is tested on Postgres, MySQL, DuckDB and
+H2 with lists of up to 3001 values. A pushed-down list is not split for
+warehouses that cap its length: Oracle rejects more than 1000 values in one
+IN list (ORA-01795).
+
 ---
 
 ## OSSIE_SQL_2026 semantics
@@ -642,7 +697,9 @@ raw `executeSql` included:
   squares, so on DuckDB they lose precision when the values are large and close together
   (`VAR_POP` of 3000000000 … 3000000003 gives `0`, not `1.25`). A Calcite connection you open yourself over
   `OssieSchemaFactory` (your own `model.json`) gets this, and the 38-digit DECIMALs, only with the
-  connection property `typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE`.
+  connection property `typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE`
+  (`OssieSchemaFactory.connectionProperties`); without it, queries on a `0.3.0.dev0` document
+  fail rather than return different numbers.
 
 **Full OSSIE_SQL_2026 guarantees are for `0.3.0.dev0` documents.** Legacy documents (any version)
 keep the previous dialects and Calcite's default type system, so ANSI_SQL expressions and sorts
