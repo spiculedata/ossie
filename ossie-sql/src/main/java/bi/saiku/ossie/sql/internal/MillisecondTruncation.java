@@ -60,6 +60,9 @@ import org.apache.calcite.util.TimestampString;
  *       ({@code FLOOR(ts TO MILLISECOND) = L} as {@code ts >= L AND ts < L + 1ms}), which a
  *       warehouse index on the column can serve.
  * </ul>
+ *
+ * <p>It also marks a bound DATE, TIME or TIMESTAMP parameter with its type ({@link
+ * DatetimeParameters}).
  */
 final class MillisecondTruncation {
 
@@ -129,7 +132,7 @@ final class MillisecondTruncation {
      * millisecond FLOOR with a literal written as a range; anything else is returned as is.
      */
     static RexNode prepare(TargetEngine engine, RexNode rex) {
-        if (!(rex instanceof RexCall call)) return rex;
+        if (!(rex instanceof RexCall call)) return DatetimeParameters.prepare(engine, rex);
         RexNode range = rangeComparison(call);
         if (range != null) return range;
         if (millisecondFloorOperand(call) != null) {

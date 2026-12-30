@@ -190,6 +190,69 @@ public abstract class TimestampPrecisionContract {
         }
     }
 
+    /**
+     * Avatica keeps a bound timestamp as epoch milliseconds, so a parameter with more than
+     * milliseconds would be truncated; the connection Ossie hands out rejects it.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void boundParametersCarryAtMostMilliseconds(String version) throws Exception {
+        String byTs = "SELECT \"id\" FROM \"ts_micros\" WHERE \"ts\" = ? ORDER BY \"id\"";
+        String byTm = "SELECT \"id\" FROM \"ts_micros\" WHERE \"tm\" = ? ORDER BY \"id\"";
+        java.sql.Timestamp millis = java.sql.Timestamp.valueOf("2024-01-01 10:00:00.123");
+        java.sql.Timestamp micros = java.sql.Timestamp.valueOf("2024-01-01 10:00:00.123456");
+        try (OssieEngine engine = engine(doc(version));
+                Connection c = engine.openConnection()) {
+            try (java.sql.PreparedStatement ps = c.prepareStatement(byTs)) {
+                ps.setTimestamp(1, millis);
+                assertEquals(List.of(1L, 2L, 3L, 4L), ids(ps), "setTimestamp .123");
+                ps.setObject(1, millis.toLocalDateTime());
+                assertEquals(List.of(1L, 2L, 3L, 4L), ids(ps), "setObject LocalDateTime .123");
+                assertRejected(() -> ps.setTimestamp(1, micros), "setTimestamp .123456");
+                assertRejected(() -> ps.setTimestamp(1, micros, java.util.Calendar.getInstance()), "setTimestamp(cal)");
+                assertRejected(() -> ps.setObject(1, micros), "setObject Timestamp");
+                assertRejected(() -> ps.setObject(1, micros, java.sql.Types.TIMESTAMP), "setObject(type)");
+                assertRejected(() -> ps.setObject(1, micros.toLocalDateTime()), "setObject LocalDateTime");
+            }
+            String after = "SELECT \"id\" FROM \"ts_micros\" WHERE \"ts\" > ? ORDER BY \"id\"";
+            try (java.sql.PreparedStatement ps = c.prepareStatement(after)) {
+                ps.setTimestamp(1, millis);
+                assertEquals(List.of(5L), ids(ps), "ts > .123");
+            }
+            String onDay = "SELECT \"id\" FROM \"ts_micros\" WHERE CAST(\"ts\" AS DATE) = ? ORDER BY \"id\"";
+            try (java.sql.PreparedStatement ps = c.prepareStatement(onDay)) {
+                ps.setDate(1, java.sql.Date.valueOf("2024-01-01"));
+                assertEquals(List.of(1L, 2L, 3L, 4L, 5L), ids(ps), "setDate");
+                ps.setObject(1, java.time.LocalDate.parse("2024-01-02"));
+                assertEquals(List.of(), ids(ps), "setObject LocalDate");
+            }
+            try (java.sql.PreparedStatement ps = c.prepareStatement(byTm)) {
+                ps.setTime(1, java.sql.Time.valueOf("23:59:59"));
+                assertEquals(List.of(2L), ids(ps), "setTime 23:59:59");
+                ps.setObject(1, java.time.LocalTime.parse("10:00:00.123"));
+                assertEquals(List.of(4L), ids(ps), "setObject LocalTime .123");
+                assertRejected(() -> ps.setObject(1, java.time.LocalTime.parse("10:00:00.1236")), "LocalTime .1236");
+            }
+        }
+    }
+
+    private interface Bind {
+        void run() throws SQLException;
+    }
+
+    private static void assertRejected(Bind bind, String label) {
+        SQLException e = assertThrows(SQLException.class, bind::run, label);
+        assertTrue(e.getMessage().contains("millisecond"), label + ": " + e.getMessage());
+    }
+
+    private static List<Long> ids(java.sql.PreparedStatement ps) throws SQLException {
+        List<Long> ids = new ArrayList<>();
+        try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) ids.add(rs.getLong(1));
+        }
+        return ids;
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
     void narrowingCastsTruncateAsCalciteDoes(String version) throws Exception {
