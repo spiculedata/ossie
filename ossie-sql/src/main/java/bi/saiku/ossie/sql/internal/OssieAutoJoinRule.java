@@ -5,10 +5,11 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.model.Relationship;
-import bi.saiku.ossie.model.SemanticModel;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -20,7 +21,6 @@ import org.apache.calcite.plan.RelOptPlanner;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
-import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Join;
@@ -28,8 +28,6 @@ import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.core.TableScan;
-import org.apache.calcite.rel.metadata.RelColumnOrigin;
-import org.apache.calcite.rel.metadata.RelMetadataQuery;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexInputRef;
@@ -83,15 +81,19 @@ import org.slf4j.LoggerFactory;
  *       unit to more than one dataset already joined (a cycle): {@link AmbiguousJoinException}.
  *   <li>A relationship key column is not a column of the dataset's source table: {@link
  *       IllegalArgumentException} naming the relationship and column.
- *   <li>A unit nothing links in its region has a relationship to a dataset the query reads outside
- *       the region (through an outer join, say), and no predicate of the query relates the two:
- *       {@link IllegalArgumentException} naming the relationship.
+ *   <li>A unit nothing links in its region has a relationship to a dataset the query block reads
+ *       outside the region (through an outer join, say), and no positive equality in a WHERE or
+ *       inner join of that block relates the two ({@link QueryBlocks}): {@link
+ *       IllegalArgumentException} naming the relationship.
+ *   <li>A relationship would join a dataset the region reads more than once: {@link
+ *       IllegalArgumentException}, as it cannot tell which read to join.
  *   <li>The rewrite did not run, because a {@link Hook#PROGRAM} handler added after Ossie's
  *       replaced Calcite's program instead of wrapping it: {@link IllegalStateException}.
  * </ul>
  *
- * <p>A region that reads one dataset twice ({@code FROM A a, A b}), or datasets of two Ossie
- * schemas, is left unchanged.
+ * <p>No relationship joins two reads of one dataset ({@code FROM A a, A b} stays a cross join, a
+ * self relationship included). A region that reads datasets of two Ossie schemas is left
+ * unchanged.
  */
 public final class OssieAutoJoinRule {
 
@@ -99,23 +101,11 @@ public final class OssieAutoJoinRule {
 
     private static final AtomicBoolean HOOK_INSTALLED = new AtomicBoolean();
 
-    /**
-     * Set when the statement being prepared on this thread has a comma join over Ossie datasets,
-     * cleared when {@link #PROGRAM} runs: still set at implementation means the rewrite was skipped.
-     */
-    private static final ThreadLocal<Boolean> REWRITE_PENDING = new ThreadLocal<>();
-
     /** The rewrite as a program step: the whole query, before the standard program. */
     static final Program PROGRAM = (planner, rel, requiredOutputTraits, materializations, lattices) -> {
-        REWRITE_PENDING.remove();
-        return rewrite(rel, new Query(datasetsRead(rel), relatedPairs(rel)));
+        AutoJoinGuard.rewriteRan();
+        return rewrite(rel, new QueryBlocks(rel));
     };
-
-    /**
-     * What the rewrite knows of the whole query: the datasets it reads (lower-cased), and the pairs
-     * of datasets some predicate (WHERE or ON) relates, as {@link #pair} keys.
-     */
-    private record Query(Set<String> datasets, Set<String> relatedPairs) {}
 
     private OssieAutoJoinRule() {}
 
@@ -135,108 +125,11 @@ public final class OssieAutoJoinRule {
             Program rest = holder.get() == null ? Programs.standard() : holder.get();
             holder.set(Programs.sequence(PROGRAM, rest));
         });
-        Hook.CONVERTED.add((Consumer<RelNode>) rel -> {
-            if (hasOssieCommaJoin(rel)) REWRITE_PENDING.set(Boolean.TRUE);
-            else REWRITE_PENDING.remove();
-        });
-        Hook.PLAN_BEFORE_IMPLEMENTATION.add((Consumer<RelRoot>) root -> requireRewriteRan());
-    }
-
-    /**
-     * Fail a statement whose comma joins over Ossie datasets reach implementation without the
-     * rewrite: a {@link Hook#PROGRAM} handler added after Ossie's replaced the program instead of
-     * wrapping it, and the comma joins would stay cross joins that repeat every row.
-     */
-    private static void requireRewriteRan() {
-        if (REWRITE_PENDING.get() == null) return;
-        REWRITE_PENDING.remove();
-        throw new IllegalStateException("Ossie's auto-join did not run for this query: a Calcite Hook.PROGRAM"
-                + " handler added after Ossie's replaced the program instead of wrapping the one the holder"
-                + " already has, so the query's comma joins would stay cross joins. Wrap it with"
-                + " Programs.sequence(yours, holder.get()), or write every join in the query as JOIN ... ON");
-    }
-
-    /** Whether {@code rel} (or a subquery in it) has a comma join over an Ossie dataset. */
-    private static boolean hasOssieCommaJoin(RelNode rel) {
-        boolean[] found = {false};
-        new RelVisitor() {
-            @Override
-            public void visit(RelNode node, int ordinal, RelNode parent) {
-                if (found[0]) return;
-                if (isCommaJoin(node) && !datasetsRead(node).isEmpty()) {
-                    found[0] = true;
-                    return;
-                }
-                node.accept(new RexShuttle() {
-                    @Override
-                    public RexNode visitSubQuery(RexSubQuery subQuery) {
-                        found[0] |= hasOssieCommaJoin(subQuery.rel);
-                        return subQuery;
-                    }
-                });
-                super.visit(node, ordinal, parent);
-            }
-        }.go(rel);
-        return found[0];
-    }
-
-    /** The key of an unordered pair of datasets, lower-cased. */
-    private static String pair(String a, String b) {
-        String x = a.toLowerCase(Locale.ROOT);
-        String y = b.toLowerCase(Locale.ROOT);
-        return x.compareTo(y) <= 0 ? x + "|" + y : y + "|" + x;
-    }
-
-    /**
-     * The pairs of tables (by last name) whose columns one conjunct of a filter or join condition
-     * in {@code rel}, or in a subquery of it, reads together.
-     */
-    private static Set<String> relatedPairs(RelNode rel) {
-        Set<String> pairs = new HashSet<>();
-        RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
-        new RelVisitor() {
-            @Override
-            public void visit(RelNode node, int ordinal, RelNode parent) {
-                if (node instanceof Filter filter) {
-                    addPairs(filter.getCondition(), filter.getInput(), mq, pairs);
-                } else if (node instanceof Join join && keepsBothSides(join)) {
-                    addPairs(join.getCondition(), join, mq, pairs);
-                }
-                node.accept(new RexShuttle() {
-                    @Override
-                    public RexNode visitSubQuery(RexSubQuery subQuery) {
-                        pairs.addAll(relatedPairs(subQuery.rel));
-                        return subQuery;
-                    }
-                });
-                super.visit(node, ordinal, parent);
-            }
-        }.go(rel);
-        return pairs;
-    }
-
-    /** Add the pairs of tables each conjunct of {@code condition} over {@code input}'s row reads. */
-    private static void addPairs(RexNode condition, RelNode input, RelMetadataQuery mq, Set<String> pairs) {
-        for (RexNode conjunct : RelOptUtil.conjunctions(condition)) {
-            Set<String> tables = new HashSet<>();
-            for (int i : RelOptUtil.InputFinder.bits(conjunct)) {
-                Set<RelColumnOrigin> origins = mq.getColumnOrigins(input, i);
-                if (origins == null) continue;
-                for (RelColumnOrigin origin : origins) {
-                    List<String> name = origin.getOriginTable().getQualifiedName();
-                    tables.add(name.get(name.size() - 1));
-                }
-            }
-            for (String a : tables) {
-                for (String b : tables) {
-                    if (!a.equalsIgnoreCase(b)) pairs.add(pair(a, b));
-                }
-            }
-        }
+        AutoJoinGuard.install();
     }
 
     /** The Ossie datasets {@code rel} scans, lower-cased (subqueries in expressions not included). */
-    private static Set<String> datasetsRead(RelNode rel) {
+    static Set<String> datasetsRead(RelNode rel) {
         Set<String> datasets = new HashSet<>();
         new RelVisitor() {
             @Override
@@ -254,9 +147,9 @@ public final class OssieAutoJoinRule {
     /**
      * {@code rel} with every comma-join region rewritten, including those inside subqueries.
      *
-     * @param query what the rewrite knows of the whole query
+     * @param query the blocks of the whole statement and the reads its predicates relate
      */
-    private static RelNode rewrite(RelNode rel, Query query) {
+    private static RelNode rewrite(RelNode rel, QueryBlocks query) {
         if (isRegionRoot(rel)) {
             RelNode rewritten = rewriteRegion(rel, query);
             if (rewritten != null) return rewritten;
@@ -272,7 +165,7 @@ public final class OssieAutoJoinRule {
         return node.accept(new RexShuttle() {
             @Override
             public RexNode visitSubQuery(RexSubQuery subQuery) {
-                RelNode inner = rewrite(subQuery.rel, new Query(datasetsRead(subQuery.rel), query.relatedPairs()));
+                RelNode inner = rewrite(subQuery.rel, query);
                 RexSubQuery visited = (RexSubQuery) super.visitSubQuery(subQuery);
                 return inner == subQuery.rel ? visited : visited.clone(inner);
             }
@@ -280,7 +173,7 @@ public final class OssieAutoJoinRule {
     }
 
     /** The region rooted at {@code join}, rebuilt; null when it applies no relationship or can't be rebuilt. */
-    private static RelNode rewriteRegion(RelNode join, Query query) {
+    private static RelNode rewriteRegion(RelNode join, QueryBlocks query) {
         RelBuilder builder = RelFactories.LOGICAL_BUILDER.create(join.getCluster(), null);
         Rebuild rebuild = new Rebuild(builder, query);
         Built built;
@@ -317,9 +210,27 @@ public final class OssieAutoJoinRule {
      * the original subtree, its index in {@code node}'s row; each of {@code datasets} has its full
      * scan row in {@code node}'s row from its {@code offsets} entry on.
      */
-    private record Built(RelNode node, int[] map, List<String> datasets, List<Integer> offsets, boolean hasUserJoin) {
+    private record Built(
+            RelNode node,
+            int[] map,
+            List<String> datasets,
+            List<TableScan> scans,
+            List<Integer> offsets,
+            boolean hasUserJoin) {
         int width() {
             return node.getRowType().getFieldCount();
+        }
+    }
+
+    /**
+     * The relationships by which the two sides of a cross join reach one read outside it: {@code
+     * seen} is whether side 0, side 1, and a filtering equality reached it.
+     */
+    private record Reach(List<String> relationships, boolean[] seen) {
+        void add(int side, String relationship, boolean filters) {
+            if (!relationships.contains(relationship)) relationships.add(relationship);
+            seen[side] = true;
+            seen[2] |= filters;
         }
     }
 
@@ -344,13 +255,13 @@ public final class OssieAutoJoinRule {
     /** One rebuild of a comma-join region. */
     private static final class Rebuild {
         private final RelBuilder builder;
-        private final Query query;
+        private final QueryBlocks query;
         private OssieSchema schema;
         private boolean relationshipApplied;
         /** Each rebuilt dataset's full scan row, for finding key columns by name. */
         private final Map<String, RelDataType> scanRows = new HashMap<>();
 
-        Rebuild(RelBuilder builder, Query query) {
+        Rebuild(RelBuilder builder, QueryBlocks query) {
             this.builder = builder;
             this.query = query;
         }
@@ -365,7 +276,8 @@ public final class OssieAutoJoinRule {
                 Built input = unit(filter.getInput());
                 RexNode condition = remap(filter.getCondition(), input, null);
                 RelNode node = builder.push(input.node()).filter(condition).build();
-                return new Built(node, input.map(), input.datasets(), input.offsets(), input.hasUserJoin());
+                return new Built(
+                        node, input.map(), input.datasets(), input.scans(), input.offsets(), input.hasUserJoin());
             } else if (rel instanceof Project project) {
                 return project(project);
             } else if (rel instanceof Join userJoin && keepsBothSides(userJoin)) {
@@ -403,7 +315,7 @@ public final class OssieAutoJoinRule {
                     : builder.push(input.node())
                             .project(expressions, List.of(), true)
                             .build();
-            return new Built(node, map, input.datasets(), input.offsets(), input.hasUserJoin());
+            return new Built(node, map, input.datasets(), input.scans(), input.offsets(), input.hasUserJoin());
         }
 
         /** A node the rebuild does not look into (its own regions rewritten): no relationship links it. */
@@ -411,7 +323,7 @@ public final class OssieAutoJoinRule {
             RelNode node = rewrite(rel, query);
             int[] map = new int[rel.getRowType().getFieldCount()];
             for (int i = 0; i < map.length; i++) map[i] = i;
-            return new Built(node, map, List.of(), List.of(), false);
+            return new Built(node, map, List.of(), List.of(), List.of(), false);
         }
 
         private Built scan(TableScan scan) throws CannotRebuild {
@@ -424,7 +336,7 @@ public final class OssieAutoJoinRule {
             scanRows.put(dataset, scan.getRowType());
             int[] map = new int[scan.getRowType().getFieldCount()];
             for (int i = 0; i < map.length; i++) map[i] = i;
-            return new Built(scan, map, List.of(dataset), List.of(0), false);
+            return new Built(scan, map, List.of(dataset), List.of(scan), List.of(0), false);
         }
 
         /** A join the user wrote, rebuilt over its rebuilt sides with its own condition and type. */
@@ -457,6 +369,8 @@ public final class OssieAutoJoinRule {
             }
             List<Integer> pending = new ArrayList<>();
             for (int i = 1; i < units.size(); i++) pending.add(i);
+            List<String> regionReads = new ArrayList<>();
+            for (Built unit : units) regionReads.addAll(unit.datasets());
             Set<Integer> joinedUnits = new HashSet<>(List.of(0));
             int[] unitOffsets = new int[units.size()];
             Built current = units.get(0);
@@ -468,7 +382,7 @@ public final class OssieAutoJoinRule {
                         chosen = candidate;
                         break;
                     }
-                    link = link(current, units.get(candidate), hasUserJoin);
+                    link = link(current, units.get(candidate), hasUserJoin, regionReads);
                     if (link != null) {
                         chosen = candidate;
                         break;
@@ -494,7 +408,7 @@ public final class OssieAutoJoinRule {
                 int unit = columns.get(i)[0];
                 map[i] = unitOffsets[unit] + units.get(unit).map()[columns.get(i)[1]];
             }
-            return new Built(current.node(), map, current.datasets(), current.offsets(), hasUserJoin);
+            return new Built(current.node(), map, current.datasets(), current.scans(), current.offsets(), hasUserJoin);
         }
 
         private static boolean linkedByUser(List<UserCondition> conditions, Set<Integer> joined, int unit) {
@@ -525,30 +439,53 @@ public final class OssieAutoJoinRule {
         }
 
         /**
-         * Before cross joining {@code next} to {@code joined}, which nothing links: fail when a
-         * relationship links either to a dataset the query reads outside this region (through an
-         * outer join, say) and no predicate of the query relates the two. The relationship cannot
-         * join the region, and the cross join would repeat every row of the result.
+         * Before cross joining {@code next} to {@code joined}, which nothing links, check the
+         * relationships from their datasets to reads of other datasets in the same query block
+         * outside this region (behind an outer join, say; see {@link QueryBlocks}). Fail when such
+         * a read is not related to the dataset by a positive equality, or when both sides reach one
+         * read and only an outer join's own condition relates them: nothing then filters the cross
+         * join, which would repeat every row of the result.
          */
         private void requireUnrelatedElsewhere(Built joined, Built next, RelNode region) {
-            Set<String> inRegion = datasetsRead(region);
-            List<String> sides = new ArrayList<>(joined.datasets());
-            sides.addAll(next.datasets());
-            for (String dataset : sides) {
-                for (Relationship r : schema.model().getRelationships()) {
-                    String other = otherEnd(r, dataset);
-                    if (other == null) continue;
-                    String key = other.toLowerCase(Locale.ROOT);
-                    if (!query.datasets().contains(key) || inRegion.contains(key)) continue;
-                    if (query.relatedPairs().contains(pair(dataset, other))) continue;
-                    throw new IllegalArgumentException("Ossie cannot auto-join the comma join of " + joined.datasets()
-                            + " and " + next.datasets() + ": no relationship links them, but relationship '"
-                            + r.getName() + "' links '" + dataset + "' to '" + other
-                            + "', which the query joins outside that comma join (FROM a, b LEFT JOIN c ON ... reads"
-                            + " as (a, b) LEFT JOIN c ON ...), and no predicate of the query relates them; write"
-                            + " every join in the query as JOIN ... ON");
+            Set<RelNode> inRegion = scansIn(region);
+            Map<RelNode, Reach> reached = new IdentityHashMap<>();
+            for (int side = 0; side < 2; side++) {
+                Built built = side == 0 ? joined : next;
+                for (int k = 0; k < built.datasets().size(); k++) {
+                    String dataset = built.datasets().get(k);
+                    TableScan scan = built.scans().get(k);
+                    for (Relationship r : schema.model().getRelationships()) {
+                        String other = RelationshipLinks.otherEnd(r, dataset);
+                        if (other == null) continue;
+                        for (TableScan read : query.blockScans(scan)) {
+                            if (inRegion.contains(read) || !lastName(read).equalsIgnoreCase(other)) continue;
+                            boolean filters = query.related(scan, read);
+                            if (!filters && !query.outerRelated(scan, read)) {
+                                throw unlinkable(joined, next, List.of(r.getName()), dataset, other, "no equality");
+                            }
+                            reached.computeIfAbsent(read, x -> new Reach(new ArrayList<>(), new boolean[3]))
+                                    .add(side, r.getName(), filters);
+                        }
+                    }
                 }
             }
+            for (Map.Entry<RelNode, Reach> e : reached.entrySet()) {
+                Reach reach = e.getValue();
+                if (reach.seen()[0] && reach.seen()[1] && !reach.seen()[2]) {
+                    String other = lastName((TableScan) e.getKey());
+                    throw unlinkable(joined, next, reach.relationships(), "both", other, "only an outer join's ON");
+                }
+            }
+        }
+
+        private static IllegalArgumentException unlinkable(
+                Built joined, Built next, List<String> relationships, String dataset, String other, String what) {
+            return new IllegalArgumentException("Ossie cannot auto-join the comma join of " + joined.datasets()
+                    + " and " + next.datasets() + ": no relationship links them, but relationships "
+                    + relationships.stream().map(n -> "'" + n + "'").toList() + " link " + dataset + " to '" + other
+                    + "', which the query joins outside that comma join (FROM a, b LEFT JOIN c ON ... reads as"
+                    + " (a, b) LEFT JOIN c ON ...), and " + what + " in the query relates them in a WHERE or"
+                    + " inner join; write every join in the query as JOIN ... ON");
         }
 
         /**
@@ -583,20 +520,16 @@ public final class OssieAutoJoinRule {
         /** {@code left} and {@code right} joined into {@code node}: their maps and datasets, right shifted. */
         private Built combine(RelNode node, Built left, Built right, boolean hasUserJoin) throws CannotRebuild {
             List<String> datasets = new ArrayList<>(left.datasets());
+            datasets.addAll(right.datasets());
+            List<TableScan> scans = new ArrayList<>(left.scans());
+            scans.addAll(right.scans());
             List<Integer> offsets = new ArrayList<>(left.offsets());
-            for (int i = 0; i < right.datasets().size(); i++) {
-                String dataset = right.datasets().get(i);
-                // One dataset read twice: its columns could not be told apart.
-                for (String earlier : datasets) {
-                    if (earlier.equalsIgnoreCase(dataset)) throw new CannotRebuild();
-                }
-                datasets.add(dataset);
-                offsets.add(left.width() + right.offsets().get(i));
-            }
+            for (int offset : right.offsets()) offsets.add(left.width() + offset);
             int[] map = new int[left.map().length + right.map().length];
             System.arraycopy(left.map(), 0, map, 0, left.map().length);
             for (int i = 0; i < right.map().length; i++) map[left.map().length + i] = left.width() + right.map()[i];
-            return new Built(node, map, datasets, offsets, hasUserJoin || left.hasUserJoin() || right.hasUserJoin());
+            return new Built(
+                    node, map, datasets, scans, offsets, hasUserJoin || left.hasUserJoin() || right.hasUserJoin());
         }
 
         /**
@@ -605,13 +538,18 @@ public final class OssieAutoJoinRule {
          * @throws AmbiguousJoinException when two relationships link one pair of their datasets, or
          *     relationships link {@code next} to more than one dataset of {@code joined}
          */
-        private Link link(Built joined, Built next, boolean hasUserJoin) {
+        private Link link(Built joined, Built next, boolean hasUserJoin, List<String> regionReads) {
             Link found = null;
             List<String> linkedBy = new ArrayList<>();
             for (String nextName : next.datasets()) {
                 for (String joinedName : joined.datasets()) {
-                    Relationship r = pickRelationship(schema.model(), joinedName, nextName, hasUserJoin);
+                    // Two reads of one dataset: no relationship joins them (a self relationship has no side).
+                    if (joinedName.equalsIgnoreCase(nextName)) continue;
+                    Relationship r =
+                            RelationshipLinks.pickRelationship(schema.model(), joinedName, nextName, hasUserJoin);
                     if (r == null) continue;
+                    requireReadOnce(regionReads, joinedName, r, nextName);
+                    requireReadOnce(regionReads, nextName, r, joinedName);
                     linkedBy.add(r.getName());
                     found = new Link(r, joinedName, nextName);
                 }
@@ -621,6 +559,21 @@ public final class OssieAutoJoinRule {
                         String.join("/", next.datasets()), String.join("/", joined.datasets()), linkedBy, hasUserJoin);
             }
             return found;
+        }
+
+        /**
+         * @throws IllegalArgumentException when the region reads {@code dataset} more than once, so
+         *     {@code r} cannot tell which read to join to {@code other}
+         */
+        private static void requireReadOnce(List<String> regionReads, String dataset, Relationship r, String other) {
+            int reads = 0;
+            for (String read : regionReads) {
+                if (read.equalsIgnoreCase(dataset)) reads++;
+            }
+            if (reads < 2) return;
+            throw new IllegalArgumentException("Ossie cannot auto-join the comma join: it reads dataset '" + dataset
+                    + "' more than once, so relationship '" + r.getName() + "' cannot tell which read to join to '"
+                    + other + "'; write every join in the query as JOIN ... ON");
         }
 
         /**
@@ -645,9 +598,9 @@ public final class OssieAutoJoinRule {
         private RexNode keyCondition(Link link, Built joined, Built next) {
             RexBuilder rex = builder.getRexBuilder();
             Relationship relationship = link.relationship();
-            List<String> joinedCols = keyColumns(schema, relationship, link.joinedName());
-            List<String> nextCols = keyColumns(schema, relationship, link.nextName());
-            requirePairedKeys(relationship, joinedCols, nextCols);
+            List<String> joinedCols = RelationshipLinks.keyColumns(schema, relationship, link.joinedName());
+            List<String> nextCols = RelationshipLinks.keyColumns(schema, relationship, link.nextName());
+            RelationshipLinks.requirePairedKeys(relationship, joinedCols, nextCols);
             int joinedBase = joined.offsets().get(joined.datasets().indexOf(link.joinedName()));
             int nextBase = next.offsets().get(next.datasets().indexOf(link.nextName()));
             RelDataType joinedRow = joined.node().getRowType();
@@ -655,10 +608,11 @@ public final class OssieAutoJoinRule {
             List<RexNode> conjuncts = new ArrayList<>();
             for (int k = 0; k < joinedCols.size(); k++) {
                 int ji = joinedBase
-                        + keyOrdinal(
+                        + RelationshipLinks.keyOrdinal(
                                 relationship, link.joinedName(), scanRows.get(link.joinedName()), joinedCols.get(k));
                 int ni = nextBase
-                        + keyOrdinal(relationship, link.nextName(), scanRows.get(link.nextName()), nextCols.get(k));
+                        + RelationshipLinks.keyOrdinal(
+                                relationship, link.nextName(), scanRows.get(link.nextName()), nextCols.get(k));
                 RexNode l = rex.makeInputRef(joinedRow.getFieldList().get(ji).getType(), ji);
                 RexNode r = rex.makeInputRef(nextRow.getFieldList().get(ni).getType(), joined.width() + ni);
                 conjuncts.add(rex.makeCall(SqlStdOperatorTable.EQUALS, l, r));
@@ -687,15 +641,25 @@ public final class OssieAutoJoinRule {
         }
     }
 
-    /** The dataset at the other end of {@code r} from {@code dataset}, or null when {@code r} does not join it. */
-    private static String otherEnd(Relationship r, String dataset) {
-        if (r.getFrom() == null || r.getTo() == null || r.getFrom().equalsIgnoreCase(r.getTo())) return null;
-        if (r.getFrom().equalsIgnoreCase(dataset)) return r.getTo();
-        if (r.getTo().equalsIgnoreCase(dataset)) return r.getFrom();
-        return null;
+    /** The scans in {@code rel} (subqueries in expressions not included), by identity. */
+    private static Set<RelNode> scansIn(RelNode rel) {
+        Set<RelNode> scans = Collections.newSetFromMap(new IdentityHashMap<>());
+        new RelVisitor() {
+            @Override
+            public void visit(RelNode node, int ordinal, RelNode parent) {
+                if (node instanceof TableScan) scans.add(node);
+                super.visit(node, ordinal, parent);
+            }
+        }.go(rel);
+        return scans;
     }
 
-    private static boolean isCommaJoin(RelNode rel) {
+    private static String lastName(TableScan scan) {
+        List<String> name = scan.getTable().getQualifiedName();
+        return name.get(name.size() - 1);
+    }
+
+    static boolean isCommaJoin(RelNode rel) {
         return rel instanceof Join j
                 && j.getJoinType() == JoinRelType.INNER
                 && j.getCondition().isAlwaysTrue();
@@ -755,74 +719,6 @@ public final class OssieAutoJoinRule {
             return null; // planned outside a Calcite catalog: not an Ossie table
         }
         return owner != null && owner.schema instanceof OssieSchema ossie ? ossie : null;
-    }
-
-    /**
-     * Return the single Ossie relationship linking two datasets, or null when none exists.
-     * Directional-agnostic: matches (from=A, to=B) OR (from=B, to=A), names case-insensitively
-     * (the same matching {@link JoinGraph} plans with). With none the join stays Cartesian: the
-     * shelf translator rejects unconnected datasets before planning, while hand-written SQL may
-     * mean a cross join.
-     *
-     * @param hasUserJoin whether the query also has joins the user wrote, which the error message
-     *     then mentions
-     * @throws AmbiguousJoinException when more than one matches — better than silent wrong results
-     */
-    private static Relationship pickRelationship(SemanticModel model, String left, String right, boolean hasUserJoin) {
-        List<Relationship> matches = new ArrayList<>();
-        for (Relationship r : model.getRelationships()) {
-            if (r.getFrom() == null || r.getTo() == null) continue;
-            if ((r.getFrom().equalsIgnoreCase(left) && r.getTo().equalsIgnoreCase(right))
-                    || (r.getFrom().equalsIgnoreCase(right) && r.getTo().equalsIgnoreCase(left))) {
-                matches.add(r);
-            }
-        }
-        if (matches.isEmpty()) return null;
-        if (matches.size() > 1) {
-            List<String> names = new ArrayList<>();
-            for (Relationship r : matches) names.add(r.getName());
-            throw new AmbiguousJoinException(left, right, names, hasUserJoin);
-        }
-        return matches.get(0);
-    }
-
-    /**
-     * The warehouse columns {@code datasetName}'s side of {@code relationship} joins on: the
-     * relationship's from or to keys, which name fields in {@code 0.3.0.dev0} documents and are
-     * mapped to source columns by {@link OssieSchema#joinKeyColumns}.
-     */
-    private static List<String> keyColumns(OssieSchema schema, Relationship relationship, String datasetName) {
-        boolean isFrom = relationship.getFrom().equalsIgnoreCase(datasetName);
-        List<String> keys = isFrom ? relationship.getFromColumns() : relationship.getToColumns();
-        return schema.joinKeyColumns(relationship, datasetName, keys);
-    }
-
-    /**
-     * Never leave a relationship's datasets as a cross join because its keys can't be paired: the
-     * schema rejects such a model up front, this re-checks the keys a condition is built from.
-     */
-    private static void requirePairedKeys(Relationship relationship, List<String> oneSide, List<String> otherSide) {
-        if (oneSide.size() == otherSide.size() && !oneSide.isEmpty()) return;
-        RelationshipKeys.requirePaired(
-                relationship,
-                relationship.getFromColumns().size(),
-                relationship.getToColumns().size());
-        RelationshipKeys.requirePaired(relationship, oneSide.size(), otherSide.size());
-    }
-
-    /**
-     * The ordinal of key column {@code columnName} in dataset {@code datasetName}'s row.
-     *
-     * @throws IllegalArgumentException when the dataset's source table has no such column: without
-     *     the key the datasets would stay cross joined, which multiplies every value
-     */
-    private static int keyOrdinal(Relationship relationship, String datasetName, RelDataType row, String columnName) {
-        for (int i = 0; i < row.getFieldCount(); i++) {
-            if (row.getFieldList().get(i).getName().equalsIgnoreCase(columnName)) return i;
-        }
-        throw new IllegalArgumentException("Ossie relationship '" + relationship.getName()
-                + "' cannot be auto-joined: the source table of dataset '" + datasetName + "' has no column '"
-                + columnName + "' (columns: " + row.getFieldNames() + ")");
     }
 
     /**

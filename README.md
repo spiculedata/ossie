@@ -380,9 +380,15 @@ rather than run as a cross join: two relationships between one pair of
 comma-joined datasets, or relationships that link a dataset to more
 than one of the others (a cycle), are errors; so is a relationship key
 column that the source table lacks, and a comma join no relationship
-links while one links it to a dataset the query reads through an outer
-join (`FROM a, b LEFT JOIN c ON ...`) and no predicate of the query
-relates the two. Write every join with `JOIN ... ON` in those cases.
+links while one links it to a dataset the same query block reads
+through an outer join (`FROM a, b LEFT JOIN c ON ...`) and no positive
+equality (`=` or `IS NOT DISTINCT FROM`) in that block's `WHERE` or
+inner joins relates the two (the outer join's own `ON`, another
+`UNION` branch or a subquery does not count), and a relationship to a
+dataset the comma join reads more than once (`FROM orders o1, orders
+o2, customers c`). Write every join with `JOIN ... ON` in those cases.
+Two reads of one dataset are never joined on a relationship, so
+`FROM orders o1, orders o2` stays a cross join.
 If a `Hook.PROGRAM` handler added after Ossie's replaces Calcite's
 program instead of wrapping it, a query with a comma join fails rather
 than skip the auto-join. Datasets that no relationship links are left

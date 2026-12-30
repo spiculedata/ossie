@@ -377,6 +377,85 @@ public abstract class AutoJoinKeysContract {
     }
 
     /**
+     * Next to an outer join, only a positive equality in the same query block, in a WHERE or an
+     * inner join's ON, relates a comma dataset to the dataset behind the outer join. A predicate
+     * that reads both but does not equate them, one in another block (a UNION branch, a subquery),
+     * one in the outer join's own ON, or one on another read of the dataset does not: the query is
+     * an error instead of a cross join.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void onlyAnEqualityInTheSameBlockRelatesACommaJoinToAnOuterJoin(String version) throws Exception {
+        String doc = doc(version, "cust_id");
+        String left =
+                "\"regions\" \"r\", \"orders\" \"o\" LEFT JOIN \"customers\" \"c\" ON \"o\".\"cust_id\" = \"c\".\"id\"";
+        String byRegion = "\"c\".\"region\" = \"r\".\"code\"";
+        List<String> notRelating = List.of(
+                threeWay(left, " WHERE " + byRegion + " OR \"r\".\"code\" <> 'Q'"),
+                threeWay(left, " WHERE NOT (" + byRegion + ")"),
+                threeWay(left, " WHERE \"c\".\"region\" <> \"r\".\"code\""),
+                "SELECT \"r\".\"label\", SUM(\"o\".\"amount\") FROM " + left + " GROUP BY \"r\".\"label\""
+                        + " UNION ALL SELECT \"r2\".\"label\", 0 FROM \"customers\" \"c2\" JOIN \"regions\" \"r2\""
+                        + " ON \"c2\".\"region\" = \"r2\".\"code\"",
+                threeWay(
+                        left,
+                        " WHERE EXISTS (SELECT 1 FROM \"customers\" \"c2\", \"regions\" \"r2\""
+                                + " WHERE \"c2\".\"region\" = \"r2\".\"code\")"),
+                threeWay(left + " AND " + byRegion, ""),
+                threeWay(
+                        left,
+                        " WHERE EXISTS (SELECT 1 FROM \"customers\" \"c2\" WHERE \"c2\".\"region\" = \"r\".\"code\")"),
+                threeWay(left + " JOIN \"customers\" \"c2\" ON \"c2\".\"region\" = \"r\".\"code\"", ""));
+        List<String> relating = List.of(
+                threeWay(left, " WHERE " + byRegion),
+                threeWay(left, " WHERE CAST(\"c\".\"region\" AS VARCHAR(8)) = \"r\".\"code\""),
+                threeWay(left, " WHERE \"c\".\"region\" IS NOT DISTINCT FROM \"r\".\"code\""),
+                threeWay(left + " JOIN \"zones\" \"z\" ON " + byRegion + " AND \"z\".\"code\" = \"r\".\"zone\"", ""));
+        for (Connection c : connections(doc, version)) {
+            try (c) {
+                for (String sql : notRelating) {
+                    Throwable e = assertThrows(Exception.class, () -> rows(c, sql), sql);
+                    String text = messages(e);
+                    assertTrue(text.contains("'c_r'") && text.contains("every join"), text);
+                }
+                for (String sql : relating) assertEquals(List.of("East|10", "West|20"), rows(c, sql), sql);
+            }
+        }
+    }
+
+    /**
+     * A comma join next to a dataset read twice: a relationship to that dataset cannot tell which
+     * read to join, so it is an error rather than a cross join. Reads of one dataset that no
+     * relationship joins stay as written.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void aRelationshipToADatasetReadTwiceIsAnError(String version) throws Exception {
+        String doc = doc(version, "cust_id");
+        String byCustomer =
+                "SELECT \"c\".\"region\", SUM(\"o1\".\"amount\") FROM %s GROUP BY \"c\".\"region\" ORDER BY 1";
+        for (Connection c : connections(doc, version)) {
+            try (c) {
+                for (String from : List.of(
+                        "\"orders\" \"o1\" JOIN \"orders\" \"o2\" ON \"o1\".\"id\" = \"o2\".\"id\", \"customers\" \"c\"",
+                        "\"orders\" \"o1\", \"orders\" \"o2\", \"customers\" \"c\"")) {
+                    Throwable e = assertThrows(Exception.class, () -> rows(c, byCustomer.formatted(from)), from);
+                    String text = messages(e);
+                    assertTrue(text.contains("'orders'") && text.contains("more than once"), text);
+                }
+                assertEquals(
+                        List.of("E|10", "W|20"),
+                        rows(
+                                c,
+                                byCustomer.formatted(
+                                        "\"orders\" \"o1\" JOIN \"orders\" \"o2\" ON \"o1\".\"id\" ="
+                                                + " \"o2\".\"id\" JOIN \"customers\" \"c\" ON \"c\".\"id\" = \"o1\".\"cust_id\"")));
+                assertEquals(List.of("x|4"), rows(c, "SELECT 'x', COUNT(*) FROM \"orders\" \"o1\", \"orders\" \"o2\""));
+            }
+        }
+    }
+
+    /**
      * A program set after Ossie's, replacing it instead of wrapping it, would skip the auto-join:
      * a comma join then fails instead of staying a cross join. Explicit joins still run.
      */
