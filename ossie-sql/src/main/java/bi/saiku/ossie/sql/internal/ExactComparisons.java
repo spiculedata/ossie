@@ -35,7 +35,9 @@ import org.apache.calcite.sql.SqlBasicTypeNameSpec;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlNumericLiteral;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.util.SqlBasicVisitor;
@@ -96,11 +98,13 @@ final class ExactComparisons {
     /** What a statement's preparation has found so far. */
     private static final class Statement {
         final boolean castsToWideDecimal;
+        final List<BigDecimal> fractionalLiterals;
         RelNode rewritten;
         RelNode trimmed;
 
-        Statement(boolean castsToWideDecimal) {
+        Statement(boolean castsToWideDecimal, List<BigDecimal> fractionalLiterals) {
             this.castsToWideDecimal = castsToWideDecimal;
+            this.fractionalLiterals = fractionalLiterals;
         }
     }
 
@@ -110,19 +114,20 @@ final class ExactComparisons {
         Hook.PARSE_TREE.add((Consumer<Object>) args -> {
             STATEMENT.remove();
             if (args instanceof Object[] parsed && parsed.length > 1 && parsed[1] instanceof SqlNode tree) {
-                STATEMENT.set(new Statement(castsToWideDecimal(tree)));
+                STATEMENT.set(new Statement(castsToWideDecimal(tree), fractionalLiterals(tree)));
             }
         });
         Hook.CONVERTED.add((Consumer<Object>) converted -> {
             if (!(converted instanceof RelNode rel)) return;
             Statement statement = STATEMENT.get();
             boolean explicit = statement == null || statement.castsToWideDecimal;
+            ExactCommonTypes.check(rel, statement == null ? List.of() : statement.fractionalLiterals);
             RelNode rewritten = rewrite(rel, explicit);
             if (rewritten == rel) {
                 STATEMENT.remove();
                 return;
             }
-            Statement current = statement == null ? new Statement(true) : statement;
+            Statement current = statement == null ? new Statement(true, List.of()) : statement;
             current.rewritten = rewritten;
             STATEMENT.set(current);
         });
@@ -169,6 +174,23 @@ final class ExactComparisons {
             }
         });
         return found[0];
+    }
+
+    /** The exact numeric literals of {@code tree} that have decimal places, without sign. */
+    private static List<BigDecimal> fractionalLiterals(SqlNode tree) {
+        List<BigDecimal> found = new ArrayList<>();
+        tree.accept(new SqlBasicVisitor<Void>() {
+            @Override
+            public Void visit(SqlLiteral literal) {
+                if (literal instanceof SqlNumericLiteral numeric && numeric.isExact()) {
+                    BigDecimal value =
+                            numeric.getValueAs(BigDecimal.class).abs().stripTrailingZeros();
+                    if (value.scale() > 0) found.add(value);
+                }
+                return null;
+            }
+        });
+        return List.copyOf(found);
     }
 
     private static boolean isDecimal(String typeName) {
@@ -272,7 +294,7 @@ final class ExactComparisons {
      * Whether {@code expr}, an expression of {@code node}, reads a column through the guard of
      * {@link UntypedGuard}, following its input fields down the plan.
      */
-    private static boolean readsGuard(RelNode node, RexNode expr) {
+    static boolean readsGuard(RelNode node, RexNode expr) {
         if (UntypedGuard.reads(expr)) return true;
         for (RexNode ref : inputRefs(expr)) {
             if (inputReadsGuard(node, ((RexInputRef) ref).getIndex())) return true;
@@ -358,7 +380,7 @@ final class ExactComparisons {
      * decimal places than its operand, as Calcite writes to compare two DECIMALs whose common type
      * does not fit.
      */
-    private static boolean narrows(RexBuilder rexBuilder, RexNode node) {
+    static boolean narrows(RexBuilder rexBuilder, RexNode node) {
         if (node.getKind() != SqlKind.CAST || !(node instanceof RexCall cast)) return false;
         RelDataType target = cast.getType();
         RelDataType source = cast.getOperands().get(0).getType();

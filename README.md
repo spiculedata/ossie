@@ -701,7 +701,11 @@ raw `executeSql` included:
   type would need more digits than the limit (a `DECIMAL(38, 0)` column with `1.2345`) is made
   exactly when one side is a literal (`k = 1.2345` is false, `k < 1.2345` is `k <= 1`), and fails
   with an error saying it `cannot be compared exactly` when both are columns or expressions, or
-  when the statement casts to a DECIMAL of 19 or more digits itself.
+  when the statement casts to a DECIMAL of 19 or more digits itself. Giving such values one type
+  (`COALESCE(k, 1.5)`, a `CASE`, `NULLIF`, the columns of a `UNION`, `INTERSECT` or `EXCEPT`,
+  `VALUES` rows) fails with an error saying it `would drop decimal places`; so does
+  `COALESCE(b, 1.5)` on a BIGINT on a legacy connection, whose limit is 19 digits, and a
+  `CASE` value or set operation column cast explicitly to the full precision with fewer places.
   `AVG` of a floating-point argument stays floating-point. `STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`
   and `VAR_SAMP`, which Calcite computes from the same mean, keep their fractions too
   (`STDDEV_POP` of 1, 2, 2, 2 is `0.433013`). DuckDB divides the DECIMAL sum by the count in
