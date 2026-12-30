@@ -92,9 +92,8 @@ public class OssieDatasetTable extends AbstractTable implements ScannableTable, 
 
     /**
      * Look up the JDBC-backed physical table for this dataset. Split-name form: everything after
-     * the last "." is the table; anything before it is the schema qualifier and is currently
-     * IGNORED (JdbcSchema only sees the tables in its default catalog/schema — a future pass will
-     * resolve fully-qualified names). Cache once resolved.
+     * the last "." is the table; anything before it is the schema qualifier, which {@link
+     * ModelTablesJdbcSchema} reads the table from. Cache once resolved.
      */
     private Table resolveDelegate() {
         if (jdbcSchema == null) return null;

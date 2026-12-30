@@ -120,8 +120,8 @@ final class JoinGraph {
 
     /**
      * {@link OssieAutoJoinRule} joins each dataset to the earlier ones through exactly one
-     * relationship and leaves the join Cartesian when there are several, so a plan where a
-     * dataset has more than one relationship to the datasets before it is rejected.
+     * relationship and fails when there are several, so a plan where a dataset has more than one
+     * relationship to the datasets before it is rejected here, with the path in the message.
      */
     private void requireSingleLinks(String subject, List<String> wanted, List<String> plan) {
         for (int i = 1; i < plan.size(); i++) {

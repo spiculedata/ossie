@@ -57,7 +57,14 @@ public final class OssieConnections implements AutoCloseable {
         OssieAutoJoinRule.installPlannerHook();
         ReadOnlyTables.install();
         UntypedGuard.install();
+        ExactComparisons.install();
+        UntypedColumnUses.install();
+        ParameterFit.install();
         InListConversion.install();
+        LiteralTimeTruncation.install();
+        SubMillisecondLiterals.install();
+        RowValueInRewrite.install();
+        SubQueryFilters.install();
     }
 
     /**
@@ -66,13 +73,34 @@ public final class OssieConnections implements AutoCloseable {
      * @param password warehouse password, or null
      */
     public OssieConnections(SemanticModel model, String documentVersion, String jdbcUrl, String user, String password) {
+        this(model, documentVersion, jdbcUrl, user, password, null);
+    }
+
+    /**
+     * @param documentVersion the Ossie document's {@code version}
+     * @param user warehouse user, or null for {@code driverProperties}' {@code user}
+     * @param password warehouse password, or null for {@code driverProperties}' {@code password}
+     * @param driverProperties properties the warehouse driver gets on every connection, or null
+     */
+    public OssieConnections(
+            SemanticModel model,
+            String documentVersion,
+            String jdbcUrl,
+            String user,
+            String password,
+            Properties driverProperties) {
         this.model = model;
         this.documentVersion = documentVersion;
         this.jdbcUrl = jdbcUrl;
         this.pool = new BasicDataSource();
         pool.setUrl(jdbcUrl);
-        pool.setUsername(user);
-        pool.setPassword(password);
+        Properties driver = driverProperties == null ? new Properties() : driverProperties;
+        pool.setUsername(user != null ? user : driver.getProperty("user"));
+        pool.setPassword(password != null ? password : driver.getProperty("password"));
+        for (String name : driver.stringPropertyNames()) {
+            if (!name.equals("user") && !name.equals("password"))
+                pool.addConnectionProperty(name, driver.getProperty(name));
+        }
         pool.setMaxWait(MAX_WAIT_FOR_CONNECTION);
         pool.setDurationBetweenEvictionRuns(IDLE_EVICTION_INTERVAL);
         pool.setMinEvictableIdle(MAX_IDLE);
@@ -85,7 +113,8 @@ public final class OssieConnections implements AutoCloseable {
 
     /**
      * A new Calcite connection with the model's schema as its default schema and the warehouse
-     * sub-schema beside it.
+     * sub-schema beside it. Its prepared statements reject a time or timestamp parameter with more
+     * than milliseconds ({@link MillisecondParameters}).
      *
      * @param calciteProperties Calcite connection properties (case sensitivity, type system)
      * @throws SQLException when this is closed or the warehouse can't be reached
@@ -99,7 +128,7 @@ public final class OssieConnections implements AutoCloseable {
             root.add(warehouseSchemaName(model.getName()), shared.warehouse());
             root.add(model.getName(), shared.ossie());
             calcite.setSchema(model.getName());
-            return connection;
+            return MillisecondParameters.wrap(connection);
         } catch (SQLException | RuntimeException e) {
             connection.close();
             throw e;
@@ -120,7 +149,7 @@ public final class OssieConnections implements AutoCloseable {
         ModelTablesJdbcSchema warehouse = ModelTablesJdbcSchema.create(
                 detachedRoot,
                 warehouseName,
-                pool,
+                WarehouseDatetimeBinds.wrap(DuckDbTimestampTzReads.wrapIfDuckDb(pool, jdbcUrl)),
                 dialect(),
                 model,
                 documentVersion,

@@ -234,6 +234,22 @@ class PostgresColumnTypeFilterTest {
     }
 
     @Test
+    void numericColumnWithoutAPrecisionInANamedSchemaFailsNamingIt() throws Exception {
+        execute(
+                "DROP SCHEMA IF EXISTS ct_s CASCADE",
+                "CREATE SCHEMA ct_s",
+                "CREATE TABLE ct_s.ct_far (id INT, v NUMERIC)",
+                "INSERT INTO ct_s.ct_far VALUES (1, 20.49), (2, 20.5)");
+        String model = LEGACY.replace("source: ct_n", "source: ct_s.ct_far");
+        try (OssieEngine engine = engine(model)) {
+            requireUndeclared("v", () -> engine.executeSql("SELECT COUNT(*) FROM u WHERE v = 20.5"));
+            requireUndeclared("v", () -> engine.executeSql("SELECT SUM(v) FROM u"));
+        } finally {
+            execute("DROP SCHEMA IF EXISTS ct_s CASCADE");
+        }
+    }
+
+    @Test
     void joinsThatDoNotReadItStillWork() throws Exception {
         try (OssieEngine engine = engine(JOINED)) {
             assumeWholeTableReadable(engine, "SELECT id FROM product");

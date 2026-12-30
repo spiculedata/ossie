@@ -11,6 +11,7 @@ import bi.saiku.ossie.model.OssieDocument;
 import bi.saiku.ossie.model.SemanticModel;
 import bi.saiku.ossie.sql.internal.DatasetSources;
 import bi.saiku.ossie.sql.internal.FilterParameters;
+import bi.saiku.ossie.sql.internal.ModelChecks;
 import bi.saiku.ossie.sql.internal.OssieConnections;
 import bi.saiku.ossie.sql.internal.OssieSchemaFactory;
 import bi.saiku.ossie.sql.internal.OssieShelfSqlTranslator;
@@ -85,7 +86,6 @@ public final class OssieEngine implements AutoCloseable {
     private final OssieDocument document;
     private final SemanticModel semantic;
     private final String jdbcUrl;
-    private final Properties jdbcProperties;
     private final OssieShelfSqlTranslator translator;
     /** The engine's warehouse connection pool and the schemas its connections share. */
     private final OssieConnections connections;
@@ -107,18 +107,15 @@ public final class OssieEngine implements AutoCloseable {
                                     .map(SemanticModel::getName)
                                     .toList());
         }
+        ModelChecks.requireUsable(resolved, document.getVersion());
         DatasetSources.requireSupported(resolved);
         RelationshipKeys.requirePaired(resolved);
         this.semantic = resolved;
         this.jdbcUrl = Objects.requireNonNull(b.jdbcUrl, "jdbcUrl is required");
-        this.jdbcProperties = new Properties();
-        if (b.jdbcUsername != null) this.jdbcProperties.setProperty("user", b.jdbcUsername);
-        if (b.jdbcPassword != null) this.jdbcProperties.setProperty("password", b.jdbcPassword);
-        if (b.extraJdbcProperties != null) this.jdbcProperties.putAll(b.extraJdbcProperties);
         this.translator = new OssieShelfSqlTranslator(OssieSql2026Rewriter.TargetEngine.fromJdbcUrl(jdbcUrl));
 
-        this.connections =
-                new OssieConnections(resolved, document.getVersion(), jdbcUrl, b.jdbcUsername, b.jdbcPassword);
+        this.connections = new OssieConnections(
+                resolved, document.getVersion(), jdbcUrl, b.jdbcUsername, b.jdbcPassword, b.extraJdbcProperties);
     }
 
     /**
@@ -250,8 +247,8 @@ public final class OssieEngine implements AutoCloseable {
             throw new SQLException(
                     "Calcite JDBC driver not on the classpath. Add org.apache.calcite:calcite-core to your build.", e);
         }
+        // Calcite connection properties only: warehouse driver properties go to the engine's pool.
         Properties props = new Properties();
-        props.putAll(jdbcProperties);
         // caseSensitive=false lets our double-quoted identifiers resolve to warehouse columns
         // regardless of the operator's chosen case in the YAML.
         props.setProperty("caseSensitive", "false");
@@ -370,8 +367,9 @@ public final class OssieEngine implements AutoCloseable {
         }
 
         /**
-         * Extra JDBC properties passed to the warehouse driver. Merged with any credentials set
-         * via {@link #credentials}.
+         * Extra JDBC properties passed to the warehouse driver on every connection of the engine's
+         * pool (for example a session time zone, default schema or session variables). {@code
+         * user} and {@code password} here are used when {@link #credentials} does not set them.
          */
         public Builder jdbcProperties(Properties props) {
             this.extraJdbcProperties = props;

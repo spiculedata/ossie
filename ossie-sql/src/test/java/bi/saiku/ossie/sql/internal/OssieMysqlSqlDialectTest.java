@@ -23,6 +23,22 @@ class OssieMysqlSqlDialectTest {
     private static final SqlDialect ESCAPING = OssieMysqlSqlDialect.create(mysqlMetaData(), true);
     private static final SqlDialect NO_BACKSLASH_ESCAPES = OssieMysqlSqlDialect.create(mysqlMetaData(), false);
 
+    @ParameterizedTest
+    @CsvSource({"jdbc:mysql://h/db", "jdbc:mariadb://h/db"})
+    void timestampCastsKeepTheirFractionalDigits(String url) throws Exception {
+        SqlDialect dialect = OssieSqlDialects.forJdbcUrl(url, "0.3.0.dev0").create(mysqlMetaData());
+        org.apache.calcite.rel.type.RelDataTypeFactory types =
+                new org.apache.calcite.sql.type.SqlTypeFactoryImpl(dialect.getTypeSystem());
+        String[][] cases = {
+            {"TIMESTAMP", "3", "DATETIME(3)"}, {"TIMESTAMP", "0", "DATETIME"}, {"TIME", "3", "TIME(3)"},
+        };
+        for (String[] c : cases) {
+            org.apache.calcite.sql.type.SqlTypeName name = org.apache.calcite.sql.type.SqlTypeName.valueOf(c[0]);
+            SqlNode spec = dialect.getCastSpec(types.createSqlType(name, Integer.parseInt(c[1])));
+            assertEquals(c[2], spec.toSqlString(dialect).getSql(), url + " " + c[0] + "(" + c[1] + ")");
+        }
+    }
+
     @Test
     void stringLiteralsEscapeBackslashesAndQuotes() {
         assertEquals("'plain'", ESCAPING.quoteStringLiteral("plain"));

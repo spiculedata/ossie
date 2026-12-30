@@ -24,7 +24,8 @@ import org.apache.calcite.sql.type.SqlTypeName;
 /**
  * Unparses Calcite's {@code FLOOR(d TO unit)}, the form {@link DateTruncExpansion} gives {@code
  * DATE_TRUNC}, for warehouses where Calcite's stock unparse does not fit. Weeks start on Monday, as
- * an OSSIE_SQL_2026 week does.
+ * the warehouses' and an OSSIE_SQL_2026 week do; {@link WeekStart} writes Calcite's Sunday weeks
+ * from them, except a DuckDB DATE or TIMESTAMP, which is bucketed from a Sunday.
  *
  * <ul>
  *   <li>H2 has no {@code FLOOR ... TO} syntax: {@code DATE_TRUNC('unit', d)}, with {@code ISO_WEEK}
@@ -94,6 +95,39 @@ final class DatetimeFloorUnparse {
             };
 
     /**
+     * DuckDB's {@code time_bucket(INTERVAL '7 days', d, origin)} with a Sunday origin, in place of
+     * Calcite's {@code FLOOR(d TO WEEK)}, whose weeks start on Sunday ({@link WeekStart}); see {@link
+     * #duckDbPrepare}. Operands: the date or timestamp, and the FLOOR unit.
+     */
+    private static SqlFunction duckDbSundayBucket(String origin) {
+        return new SqlFunction(
+                "TIME_BUCKET",
+                SqlKind.OTHER_FUNCTION,
+                ReturnTypes.ARG0,
+                null,
+                OperandTypes.ANY_ANY,
+                SqlFunctionCategory.TIMEDATE) {
+            @Override
+            public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                SqlWriter.Frame frame = writer.startFunCall("TIME_BUCKET");
+                writer.literal("INTERVAL '7 days'");
+                writer.sep(",", true);
+                call.operand(0).unparse(writer, 0, 0);
+                writer.sep(",", true);
+                writer.literal(origin);
+                writer.endFunCall(frame);
+            }
+        };
+    }
+
+    /** {@link #duckDbSundayBucket} of a DATE: 2000-01-02 is a Sunday. */
+    private static final SqlFunction DUCKDB_SUNDAY_BUCKET_DATE = duckDbSundayBucket("DATE '2000-01-02'");
+
+    /** {@link #duckDbSundayBucket} of a TIMESTAMP. */
+    private static final SqlFunction DUCKDB_SUNDAY_BUCKET_TIMESTAMP =
+            duckDbSundayBucket("TIMESTAMP '2000-01-02 00:00:00'");
+
+    /**
      * DuckDB's {@code date_trunc} plus a zero interval, {@code (date_trunc('unit', (d)) + ((d) - (d)))}, in
      * place of a {@code FLOOR(d TO unit)} of an untyped operand; see {@link #duckDbPrepare}. Operands:
      * the timestamp, and the FLOOR unit.
@@ -145,10 +179,29 @@ final class DatetimeFloorUnparse {
         Object unit = unitLiteral.getValue();
         if (!(unit instanceof TimeUnitRange range) || !DUCKDB_WIDTHS.containsKey(range)) return rex;
         SqlTypeName operandType = call.getOperands().get(0).getType().getSqlTypeName();
+        if (WeekStart.isWeekFloor(call)) return duckDbSundayWeek(call, operandType);
         return switch (operandType) {
             case DATE, TIMESTAMP -> new DuckDbFloorCall(call, DUCKDB_TIME_BUCKET);
             case ANY -> new DuckDbFloorCall(call, DUCKDB_DATE_TRUNC_KEEPING_TYPE);
             default -> rex;
+        };
+    }
+
+    /**
+     * For the legacy DuckDB dialect's {@code prepareUnparse}: Calcite's {@code FLOOR(d TO WEEK)} of a
+     * DATE or TIMESTAMP becomes a time bucket from a Sunday; anything else is returned as is.
+     */
+    static RexNode duckDbWeekPrepare(RexNode rex) {
+        if (!(rex instanceof RexCall call) || !WeekStart.isWeekFloor(call)) return rex;
+        return duckDbSundayWeek(call, call.getOperands().get(0).getType().getSqlTypeName());
+    }
+
+    /** A Sunday time bucket of a DATE or TIMESTAMP week FLOOR; {@code call} itself for another type. */
+    private static RexNode duckDbSundayWeek(RexCall call, SqlTypeName operandType) {
+        return switch (operandType) {
+            case DATE -> new DuckDbFloorCall(call, DUCKDB_SUNDAY_BUCKET_DATE);
+            case TIMESTAMP -> new DuckDbFloorCall(call, DUCKDB_SUNDAY_BUCKET_TIMESTAMP);
+            default -> call;
         };
     }
 

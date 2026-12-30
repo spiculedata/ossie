@@ -160,7 +160,10 @@ public final class OssieQuery {
                 throw new IllegalArgumentException(
                         "Filter on " + dataset + "." + field + " has a null value; use IS_NULL to match nulls");
             }
-            this.values = values == null ? Collections.emptyList() : List.copyOf(values);
+            // IN with one value given as a string: a list of one, not the empty list, which matches nothing
+            boolean isOneOfOne = values == null && value != null && "IN".equalsIgnoreCase(op);
+            List<String> list = isOneOfOne ? List.of(value) : values;
+            this.values = list == null ? Collections.emptyList() : List.copyOf(list);
         }
 
         public String getDataset() {

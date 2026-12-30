@@ -7,7 +7,7 @@
     <parent>
         <groupId>bi.saiku.ossie</groupId>
         <artifactId>ossie-parent</artifactId>
-        <version>0.2.0</version>
+        <version>0.2.1-SNAPSHOT</version>
     </parent>
 
     <artifactId>ossie-sql</artifactId>
@@ -96,6 +96,54 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
+                <executions>
+                    <!-- Datetime text in JVM zones with daylight saving (see DatetimeTextZoneContract). -->
+                    <execution>
+                        <id>datetime-text-new-york</id>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <test>*DatetimeTextZoneTest</test>
+                            <failIfNoSpecifiedTests>false</failIfNoSpecifiedTests>
+                            <argLine>-Duser.timezone=America/New_York</argLine>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>datetime-text-london</id>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <test>*DatetimeTextZoneTest</test>
+                            <failIfNoSpecifiedTests>false</failIfNoSpecifiedTests>
+                            <argLine>-Duser.timezone=Europe/London</argLine>
+                        </configuration>
+                    </execution>
+                    <!-- Bound values in fixed JVM zones, one with daylight saving (see JvmZoneBindsTest). -->
+                    <execution>
+                        <id>daylight-saving</id>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <test>JvmZoneBindsTest</test>
+                            <failIfNoSpecifiedTests>false</failIfNoSpecifiedTests>
+                            <argLine>-Duser.timezone=America/New_York</argLine>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>asia-kolkata</id>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <test>JvmZoneBindsTest</test>
+                            <failIfNoSpecifiedTests>false</failIfNoSpecifiedTests>
+                            <argLine>-Duser.timezone=Asia/Kolkata</argLine>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

@@ -84,6 +84,8 @@ abstract class ResolvingShuttle extends SqlShuttle {
 
     /** The niladic built-in an unquoted one-part identifier names, as a call; else null. */
     static SqlCall nullaryCall(SqlIdentifier id) {
+        // a column named user is common and the database user is not in OSSIE_SQL_2026; CURRENT_USER is it
+        if (id.isSimple() && id.getSimple().equalsIgnoreCase("USER")) return null;
         if (id.names.size() != 1 || id.isComponentQuoted(0)) return null;
         List<SqlOperator> operators = new ArrayList<>();
         SqlStdOperatorTable.instance()

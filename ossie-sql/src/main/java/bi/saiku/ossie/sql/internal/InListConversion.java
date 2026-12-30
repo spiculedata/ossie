@@ -45,14 +45,17 @@ final class InListConversion {
     }
 
     /** Whether the statement Calcite is preparing on this thread is on a connection with an Ossie schema. */
-    private static boolean preparingOnOssieConnection() {
+    static boolean preparingOnOssieConnection() {
         CalcitePrepare.Context context = CalcitePrepare.Dummy.peek();
         if (context == null) return false;
         return holdsOssieSchema(context.getRootSchema());
     }
 
-    static boolean holdsOssieSchema(CalciteSchema root) {
-        return root.getSubSchemaMap().values().stream()
-                .anyMatch(s -> s.schema instanceof OssieSchema || s.schema instanceof ModelTablesJdbcSchema);
+    /** Whether {@code schema} holds an Ossie schema, at any depth. */
+    static boolean holdsOssieSchema(CalciteSchema schema) {
+        return schema.getSubSchemaMap().values().stream()
+                .anyMatch(s -> s.schema instanceof OssieSchema
+                        || s.schema instanceof ModelTablesJdbcSchema
+                        || holdsOssieSchema(s));
     }
 }

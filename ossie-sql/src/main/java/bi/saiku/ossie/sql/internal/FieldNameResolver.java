@@ -13,8 +13,10 @@ import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Pattern;
 import org.apache.calcite.avatica.util.Casing;
 import org.apache.calcite.avatica.util.Quoting;
 import org.apache.calcite.sql.SqlCall;
@@ -399,14 +401,45 @@ final class FieldNameResolver implements ShelfExpressions {
      * {@code DATEDIFF} part word is quoted first, as Calcite's parser rejects keywords there.
      */
     static SqlNode parse(String text, String label) {
+        String name = text.strip();
+        if (NAME.matcher(name).matches() && !VALUE_WORDS.contains(name.toUpperCase(Locale.ROOT))) {
+            return new SqlIdentifier(name, SqlParserPos.ZERO);
+        }
+        String sql = Sql2026Text.quoteDateDiffPart(text);
         try {
-            return SqlParser.create(Sql2026Text.quoteDateDiffPart(text), PARSER_CONFIG)
-                    .parseExpression();
+            return SqlParser.create(sql, PARSER_CONFIG).parseExpression();
         } catch (SqlParseException e) {
+            String message = String.valueOf(e.getMessage()).split("\\R")[0].replaceAll("\\s*Was expecting.*", "");
             throw new IllegalArgumentException(
-                    "Ossie " + label + " has an unparseable expression '" + text + "': " + e.getMessage(), e);
+                    "Ossie " + label + " has an unparseable expression '" + text + "': " + message
+                            + " A column whose name is a SQL keyword, such as date or order, must be in double quotes"
+                            + " here.",
+                    e);
         }
     }
+
+    /** One unquoted name. */
+    private static final Pattern NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_$]*");
+
+    /** Words that are a value on their own; any other single word is a column, a SQL keyword or not. */
+    private static final Set<String> VALUE_WORDS = Set.of(
+            "NULL",
+            "TRUE",
+            "FALSE",
+            "UNKNOWN",
+            "CURRENT_DATE",
+            "CURRENT_TIME",
+            "CURRENT_TIMESTAMP",
+            "LOCALTIME",
+            "LOCALTIMESTAMP",
+            "CURRENT_USER",
+            "SESSION_USER",
+            "SYSTEM_USER",
+            "CURRENT_CATALOG",
+            "CURRENT_SCHEMA",
+            "CURRENT_ROLE",
+            "CURRENT_PATH",
+            "PI");
 
     /**
      * Whether a field declares no expression at all (no {@code sql}, no non-portable entries); such

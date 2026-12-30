@@ -267,11 +267,12 @@ class CurrentDocumentEngineTest {
                     query().rows("customers", "country").values("revenue").build());
             assertTrue(sql.contains("\"customers\".\"COUNTRY\""), sql);
             assertTrue(sql.contains("\"orders\".\"ORDER_TOTAL\""), sql);
-            // Wide-table lowering (Section 5.4): the home dataset LEFT JOINs the dimension dataset on
-            // the source columns of the relationship's key fields.
+            // Wide-table lowering (Section 5.4): the home dataset (its rows numbered, to count each
+            // once per group) LEFT JOINs the dimension dataset on the source columns of the
+            // relationship's key fields.
             assertTrue(
                     sql.contains(
-                            "FROM \"orders\" LEFT JOIN \"customers\" ON \"orders\".\"CUSTOMER_ID\" = \"customers\".\"ID\""),
+                            "AS \"orders\" LEFT JOIN \"customers\" ON \"orders\".\"CUSTOMER_ID\" = \"customers\".\"ID\""),
                     sql);
         }
     }
