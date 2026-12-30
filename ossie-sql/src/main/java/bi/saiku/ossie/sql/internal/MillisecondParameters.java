@@ -11,11 +11,14 @@ import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.List;
 import java.util.Set;
+import org.apache.calcite.avatica.AvaticaConnection;
 
 /**
  * A connection whose prepared statements reject a time or timestamp parameter with more than
- * milliseconds.
+ * milliseconds, and which closes its open statements when it is closed.
  *
  * <p>Avatica keeps a bound {@code java.sql.Timestamp} as epoch milliseconds, and a {@code
  * java.time} value at millisecond precision too, so {@code 10:00:00.123456} would be compared as
@@ -50,6 +53,14 @@ final class MillisecondParameters {
                                 : result);
     }
 
+    /**
+     * Closes the statements still open on {@code connection}, and so their results. Calcite does not
+     * when the connection closes, and an open result keeps its warehouse connection from the pool.
+     */
+    private static void closeStatements(AvaticaConnection connection) throws SQLException {
+        for (Statement statement : List.copyOf(connection.statementMap.values())) statement.close();
+    }
+
     private static PreparedStatement checked(PreparedStatement statement) {
         if (statement instanceof CallableStatement callable) {
             return proxy(CallableStatement.class, callable, (method, args, result) -> result);
@@ -68,6 +79,10 @@ final class MillisecondParameters {
                     if (SETTERS.contains(method.getName()) && args != null && args.length > 1) {
                         TemporalValues.requireMilliseconds(args[1]);
                         TemporalValues.requireCommonEra(args[1]);
+                    }
+                    if (target instanceof AvaticaConnection connection
+                            && method.getName().equals("close")) {
+                        closeStatements(connection);
                     }
                     Object result;
                     try {

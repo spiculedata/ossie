@@ -4,6 +4,7 @@
  */
 package bi.saiku.ossie.sql.internal;
 
+import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -42,7 +43,8 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * {@code macaddr}/{@code macaddr8} (Postgres), {@code UUID} (H2, DuckDB, MariaDB), {@code INET4}
  * and {@code INET6} (MariaDB), and {@code ENUM} (H2). For all but {@code ENUM} the literal, or the
  * bound string, is first read as a value of the column's type by the warehouse and written back as
- * text ({@link WarehouseValueText}): every spelling the warehouse accepts matches ({@code
+ * text ({@link WarehouseValueText}), or, on every warehouse but MariaDB, compared as that value, which is the same
+ * and lets the warehouse use an index on the column: every spelling the warehouse accepts matches ({@code
  * 'A0EEBC99-...'}, a uuid without hyphens, an IPv6 address written out in full), and text that is
  * not such a value fails, as the warehouse's own comparison does. {@code ENUM} labels compare as
  * written, with their case.
@@ -199,11 +201,18 @@ final class UntypedText {
                     .createTypeWithNullability(
                             rex.getTypeFactory().createSqlType(SqlTypeName.VARCHAR),
                             column.getType().isNullable() || value.getType().isNullable());
-            RexNode left = rex.makeCast(varchar, column);
             RexNode text = value instanceof RexLiteral
                     ? value
                     : SqlTypeFamily.CHARACTER.contains(value.getType()) ? value : rex.makeCast(varchar, value);
-            RexNode right = readsLiteral(typeName)
+            boolean readsLiteral = readsLiteral(typeName);
+            if (readsLiteral && origin.table().warehouseEngine() != TargetEngine.MYSQL) {
+                // the column as it is, so that the warehouse can use an index on it
+                RexNode parsed = rex.makeCall(
+                        column.getType(), WarehouseValueText.valueFunction(baseName(typeName)), List.of(text));
+                return rex.makeCall(visited.getOperator(), i == 0 ? List.of(column, parsed) : List.of(parsed, column));
+            }
+            RexNode left = rex.makeCast(varchar, column);
+            RexNode right = readsLiteral
                     ? rex.makeCall(
                             varchar,
                             WarehouseValueText.function(

@@ -164,6 +164,7 @@ public class OssieSchemaFactory implements SchemaFactory {
                             + modelName + "' in " + source + "; available: "
                             + models.stream().map(m -> m.getName()).toList()));
         }
+        ModelChecks.requireUsable(chosen, doc.getVersion());
         DatasetSources.requireSupported(chosen);
         RelationshipKeys.requirePaired(chosen);
         // Attach the JDBC warehouse as a hidden sub-schema of parentSchema. Calcite's JdbcSchema

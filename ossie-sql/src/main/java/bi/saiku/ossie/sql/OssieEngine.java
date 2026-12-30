@@ -11,6 +11,7 @@ import bi.saiku.ossie.model.OssieDocument;
 import bi.saiku.ossie.model.SemanticModel;
 import bi.saiku.ossie.sql.internal.DatasetSources;
 import bi.saiku.ossie.sql.internal.FilterParameters;
+import bi.saiku.ossie.sql.internal.ModelChecks;
 import bi.saiku.ossie.sql.internal.OssieConnections;
 import bi.saiku.ossie.sql.internal.OssieSchemaFactory;
 import bi.saiku.ossie.sql.internal.OssieShelfSqlTranslator;
@@ -106,6 +107,7 @@ public final class OssieEngine implements AutoCloseable {
                                     .map(SemanticModel::getName)
                                     .toList());
         }
+        ModelChecks.requireUsable(resolved, document.getVersion());
         DatasetSources.requireSupported(resolved);
         RelationshipKeys.requirePaired(resolved);
         this.semantic = resolved;

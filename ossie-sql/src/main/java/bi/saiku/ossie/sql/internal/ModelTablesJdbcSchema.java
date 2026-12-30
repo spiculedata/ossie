@@ -108,9 +108,18 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             String documentVersion,
             TargetEngine engine) {
         Expression expression = Schemas.subSchemaExpression(parentSchema, name, JdbcSchema.class);
-        JdbcConvention convention = JdbcConvention.of(dialect, expression, name);
+        JdbcConvention convention = JdbcConvention.of(dialect, expression, conventionName(name));
         return new ModelTablesJdbcSchema(
                 dataSource, dialect, convention, sourceTables(model), engine == TargetEngine.MYSQL, engine);
+    }
+
+    /**
+     * {@code schemaName} as a convention name. Calcite puts it in the names of planner rules, which
+     * may not hold an apostrophe or many other characters; the hash keeps two such names apart.
+     */
+    private static String conventionName(String schemaName) {
+        String safe = schemaName.replaceAll("[^A-Za-z0-9_]", "_");
+        return safe.equals(schemaName) ? safe : safe + "_" + Integer.toHexString(schemaName.hashCode());
     }
 
     /**

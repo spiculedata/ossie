@@ -51,6 +51,22 @@ final class WarehouseValueText {
         };
     }
 
+    /** The function reading a string as a {@code typeName}, which fails on text that is not one. */
+    static SqlFunction valueFunction(String typeName) {
+        return new SqlFunction(
+                "WAREHOUSE_VALUE",
+                SqlKind.OTHER_FUNCTION,
+                ReturnTypes.ARG0,
+                null,
+                OperandTypes.ANY,
+                SqlFunctionCategory.STRING) {
+            @Override
+            public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                unparseCast(writer, call, typeName);
+            }
+        };
+    }
+
     /** {@code CAST(CAST(s AS type) AS text)}. */
     private static void unparseText(SqlWriter writer, SqlCall call, String typeName, String text) {
         SqlWriter.Frame outer = writer.startFunCall("CAST");

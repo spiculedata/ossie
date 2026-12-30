@@ -4,8 +4,16 @@
  */
 package bi.saiku.ossie.sql.pushdown;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import bi.saiku.ossie.sql.OssieEngine;
 import bi.saiku.ossie.sql.filters.LiveDatabase;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
+import org.apache.calcite.runtime.Hook;
+import org.junit.jupiter.api.Test;
 
 /** {@link UntypedValueFormsContract} on a live PostgreSQL server; skipped unless one is configured. */
 class PostgresUntypedValueFormsTest extends UntypedValueFormsContract {
@@ -47,5 +55,19 @@ class PostgresUntypedValueFormsTest extends UntypedValueFormsContract {
     @Override
     protected List<Column> composites() {
         return List.of(new Column("ia", "INTEGER[]", "'{1,2}'"));
+    }
+
+    /** The column is compared as it is: a cast of it would keep Postgres from using its index. */
+    @Test
+    void aUuidFilterCanUseTheColumnsIndex() throws Exception {
+        List<String> pushed = new ArrayList<>();
+        String value = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        try (OssieEngine engine = engine();
+                Hook.Closeable ignored =
+                        Hook.QUERY_PLAN.addThread((Consumer<Object>) sql -> pushed.add(sql.toString()))) {
+            engine.executeSql("SELECT \"id\" FROM \"uforms\" WHERE \"u\" = '" + value + "'");
+        }
+        assertEquals(1, pushed.size());
+        assertTrue(pushed.get(0).contains("\"u\" = CAST('" + value + "' AS UUID)"), pushed.get(0));
     }
 }

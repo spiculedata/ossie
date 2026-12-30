@@ -364,6 +364,13 @@ try (var engine = OssieEngine.builder()
 }
 ```
 
+Use one connection per thread, as with most JDBC drivers. Calcite keeps a
+connection's open statements in a map that is not thread-safe, so threads
+that share one see some of their statements fail. `openConnection()` is
+cheap: an engine's connections share its schemas and its pool of warehouse
+connections, and `execute` / `executeSql` can be called from any thread.
+Closing a connection closes the statements and results still open on it.
+
 `customers` and `orders` are Ossie datasets, not warehouse tables.
 Ossie's auto-join wires the join between them from the
 `relationships` block in the YAML — you don't write the ON clause. It
@@ -458,6 +465,13 @@ source table through the hidden `__<model>_jdbc` sub-schema fail with
 tables with "Ossie model tables are read-only".
 
 ### How field and metric names are resolved
+
+In a `0.3.0.dev0` document, an expression that is one unquoted word names a
+column, even when the word is a SQL keyword (`date`, `order`, `user`), except
+for the words that are values themselves (`CURRENT_DATE`, `CURRENT_USER`,
+`TRUE`, `NULL`…). `user` is always the column of that name, never the
+database user. In a longer expression, put a keyword column in double quotes:
+`"order" + 1`.
 
 The engine picks one of two modes from the document's `version`:
 

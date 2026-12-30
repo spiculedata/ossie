@@ -200,13 +200,17 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
 
     /** {@code rowType} with each {@code ANY} column whose type is known given it. */
     private RelDataType withKnownTypes(RelDataType rowType, RelDataTypeFactory typeFactory) {
-        if (!untypedColumns.hasKnownTypes()) return rowType;
+        if (!untypedColumns.hasOwnTypes()) return rowType;
         RelDataTypeFactory.Builder builder = typeFactory.builder();
         for (RelDataTypeField field : rowType.getFieldList()) {
             RelDataType type = field.getType();
             RelDataType known = type.getSqlTypeName() == SqlTypeName.ANY
                     ? untypedColumns.typeOf(field.getName(), type, typeFactory)
                     : null;
+            if (untypedColumns.isMistyped(field.getName())) {
+                known = typeFactory.createTypeWithNullability(
+                        typeFactory.createSqlType(SqlTypeName.ANY), type.isNullable());
+            }
             builder.add(field.getName(), known != null ? known : type);
         }
         return builder.build();

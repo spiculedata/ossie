@@ -263,7 +263,7 @@ public abstract class UntypedValueFormsContract {
                 + "metrics:\n- name: row_count\n  expression: {sql: \"COUNT(uforms.id)\"}\n";
     }
 
-    private OssieEngine engine() throws Exception {
+    protected OssieEngine engine() throws Exception {
         return OssieEngine.builder()
                 .semanticModelYaml(doc())
                 .jdbcUrl(jdbcUrl())

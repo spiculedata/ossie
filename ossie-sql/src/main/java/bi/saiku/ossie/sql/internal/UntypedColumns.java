@@ -43,7 +43,7 @@ import org.slf4j.LoggerFactory;
  * text: MySQL compares and casts it as JSON ({@code CAST(json AS SIGNED)} reads {@code "7abc"} as
  * 7). It and every other column Calcite types as {@code ANY} stays {@code ANY}: binary large
  * objects, H2's {@code CLOB} (which H2 will not cast to a number), Postgres's {@code json}, {@code
- * uuid} and {@code inet}, MariaDB's {@code UUID} and {@code INET6}, H2's {@code ENUM}, DuckDB's
+ * uuid} and {@code inet}, MariaDB's {@code UUID} and {@code INET6}, H2's {@code UUID} and {@code ENUM}, DuckDB's
  * {@code UUID}, time zone columns. {@link UntypedColumnUses} refuses the uses whose result the
  * warehouse's type would decide.
  */
@@ -150,9 +150,18 @@ final class UntypedColumns {
         return typeFactory.createTypeWithNullability(type, untyped.isNullable());
     }
 
-    /** Whether some column has a known type. */
-    boolean hasKnownTypes() {
-        return !knownTypes.isEmpty();
+    /** Whether some column has a type other than the JDBC adapter's. */
+    boolean hasOwnTypes() {
+        return !knownTypes.isEmpty() || typeNames.keySet().stream().anyMatch(this::isMistyped);
+    }
+
+    /**
+     * Whether the JDBC adapter gives {@code column} a type that is not the warehouse's: H2 reports a
+     * {@code UUID} as {@code BINARY}, so a UUID compared with its text matched nothing, with no
+     * error. Such a column is {@code ANY}, as other warehouses' {@code UUID} columns are.
+     */
+    boolean isMistyped(String column) {
+        return engine == TargetEngine.H2 && "UUID".equalsIgnoreCase(typeNames.get(column));
     }
 
     /** The warehouse's name for {@code column}'s type, or null when not read. */
