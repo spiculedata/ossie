@@ -51,6 +51,10 @@ import org.slf4j.LoggerFactory;
  * ({@link LikeEscapeUnparse}): MySQL's default {@code LIKE} escape is a backslash. With {@code
  * NO_BACKSLASH_ESCAPES} it has none (and rejects {@code ESCAPE ''}), so the {@code LIKE} is left as
  * is.
+ *
+ * <p>{@code EXTRACT(WEEK FROM d)} is written as {@code WEEK(d, 3)}, the ISO 8601 week number
+ * Calcite computes; MySQL's own {@code EXTRACT(WEEK)} starts weeks on Sunday and counts from 0
+ * ({@link DatePartUnparse}).
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -111,6 +115,7 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
                     .unparse(writer, leftPrec, rightPrec);
             return;
         }
+        if (DatePartUnparse.mysql(writer, call)) return;
         if (backslashEscapes && LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
         super.unparseCall(writer, call, leftPrec, rightPrec);
     }

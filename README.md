@@ -630,6 +630,16 @@ a pattern as an escape by default, it is pushed down as
 `LIKE pattern ESCAPE ''`, for documents of every version (on MySQL with
 `NO_BACKSLASH_ESCAPES`, which has no default escape, it is left as is).
 
+Date parts keep Calcite's numbering on Postgres, MySQL / MariaDB, DuckDB
+and H2, for documents of every version: `EXTRACT(DOW FROM d)` and
+`DAYOFWEEK(d)` in raw SQL and legacy expressions count Sunday as 1 and
+Saturday as 7, and `EXTRACT(WEEK FROM d)` / `WEEK(d)` is the ISO 8601 week
+number. Postgres and DuckDB count `DOW` from Sunday as 0, H2's `DOW` and
+`WEEK` follow the JVM's locale, and MySQL's `EXTRACT(WEEK)` starts weeks on
+Sunday from 0, so these are pushed down as `MOD(EXTRACT(ISODOW FROM d), 7) + 1`,
+`ISO_WEEK(d)` (H2) and `WEEK(d, 3)` (MySQL). In a `0.3.0.dev0` field or
+metric, `DAYOFWEEK` is the ISO day number (Monday 1), as the spec defines it.
+
 ---
 
 ## OSSIE_SQL_2026 semantics

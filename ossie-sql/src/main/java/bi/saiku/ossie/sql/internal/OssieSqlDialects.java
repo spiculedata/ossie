@@ -71,6 +71,10 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * ESCAPE} is written with {@code ESCAPE ''} ({@link LikeEscapeUnparse}): those warehouses read a
  * backslash in the pattern as an escape by default, where Calcite's {@code LIKE} has no escape
  * character. DuckDB has none by default either.
+ *
+ * <p>For documents of every version, the DuckDB, H2, Postgres and MySQL dialects write the date
+ * parts whose numbering the warehouse reads differently ({@code EXTRACT(DOW)}, and {@code
+ * EXTRACT(WEEK)} on H2 and MySQL) so they return Calcite's value ({@link DatePartUnparse}).
  */
 public final class OssieSqlDialects {
 
@@ -85,12 +89,19 @@ public final class OssieSqlDialects {
      * Legacy documents on DuckDB: Calcite's Postgres dialect, with 38-digit DECIMAL casts, so the
      * DECIMAL the Ossie type system derives (an AVG's) is never cast narrower (#35), and told that
      * DuckDB sorts NULLs last in both directions so that a {@code DESC} sort keeps Calcite's NULLS
-     * FIRST (#53).
+     * FIRST (#53); {@code EXTRACT(DOW)} written as Calcite's Sunday-first day number ({@link
+     * DatePartUnparse}, #36).
      */
     public static final SqlDialect LEGACY_DUCKDB =
             new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT
                     .withNullCollation(NullCollation.LAST)
-                    .withDataTypeSystem(POSTGRES_TYPES));
+                    .withDataTypeSystem(POSTGRES_TYPES)) {
+                @Override
+                public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                    if (DatePartUnparse.postgresOrDuckDb(writer, call)) return;
+                    super.unparseCall(writer, call, leftPrec, rightPrec);
+                }
+            };
 
     /**
      * DuckDB: Postgres syntax (no CHARACTER SET on casts), NULLs last in both directions; {@code
@@ -105,6 +116,12 @@ public final class OssieSqlDialects {
                 public RexNode prepareUnparse(RexNode rex) {
                     return DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex));
                 }
+
+                @Override
+                public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                    if (DatePartUnparse.postgresOrDuckDb(writer, call)) return;
+                    super.unparseCall(writer, call, leftPrec, rightPrec);
+                }
             };
 
     /**
@@ -118,6 +135,7 @@ public final class OssieSqlDialects {
                 @Override
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                     if (DatetimeFloorUnparse.h2(writer, call)) return;
+                    if (DatePartUnparse.h2(writer, call)) return;
                     if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
                     super.unparseCall(writer, castSelectedParameter(call), leftPrec, rightPrec);
                 }
@@ -218,6 +236,7 @@ public final class OssieSqlDialects {
         return new H2SqlDialect(SqlDialects.createContext(metaData).withDataTypeSystem(LEGACY_H2_TYPES)) {
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                if (DatePartUnparse.h2(writer, call)) return;
                 if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))
                     super.unparseCall(writer, call, leftPrec, rightPrec);
             }
@@ -228,6 +247,7 @@ public final class OssieSqlDialects {
         return new PostgresqlSqlDialect(context) {
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                if (DatePartUnparse.postgresOrDuckDb(writer, call)) return;
                 if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))
                     super.unparseCall(writer, call, leftPrec, rightPrec);
             }
