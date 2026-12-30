@@ -12,12 +12,13 @@ import java.util.function.Predicate;
 import org.apache.calcite.plan.RelOptPlanner;
 import org.apache.calcite.plan.RelOptRule;
 import org.apache.calcite.plan.RelOptRuleCall;
-import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.plan.hep.HepProgramBuilder;
 import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.logical.LogicalAggregate;
 import org.apache.calcite.rel.logical.LogicalProject;
+import org.apache.calcite.rel.metadata.DefaultRelMetadataProvider;
 import org.apache.calcite.rel.rules.CoreRules;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
@@ -26,6 +27,9 @@ import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeUtil;
+import org.apache.calcite.tools.Program;
+import org.apache.calcite.tools.Programs;
+import org.apache.calcite.tools.RelBuilder;
 
 /**
  * Keeps the condition of {@code AGG(CASE WHEN c THEN e END)} and {@code AGG(e) FILTER (WHERE c)}
@@ -41,20 +45,30 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
  * when a CASE in its input contains such an expression, and a FILTER over one is rewritten into the
  * CASE form, which every warehouse evaluates lazily, for the aggregates that ignore NULL (where the
  * two forms are equal).
+ *
+ * <p>That rewrite runs before the cost-based planner ({@link #PROGRAM}), not only inside it: there
+ * the aggregate with the FILTER and the rewritten one are alternatives, and when Calcite aggregates
+ * either itself (as when a {@code COUNT(*) FILTER} next to it cannot be pushed to MySQL) the cheaper
+ * plan can be the original, which computes {@code e} for every row.
  */
 final class DivisionGuardRules {
 
     private static final Set<String> SUBSTRINGS = Set.of("SUBSTRING", "SUBSTR");
 
+    /** Functions that fail outside their domain (a negative or zero argument) on some warehouse. */
+    private static final Set<String> PARTIAL_MATH = Set.of("LN", "LOG", "LOG10", "LOG2", "SQRT", "POWER");
+
     /**
-     * The calls that can raise an error for some rows: division (by zero), a cast of a character
-     * value to a number, date or time (an unparseable string), and SUBSTRING (a negative length). A
+     * The calls that can raise an error for some rows: division and MOD (by zero), a cast of a character
+     * value to a number, date or time (an unparseable string), SUBSTRING (a negative length), and
+     * logarithms, square roots and powers (a negative argument). A
      * guard that raises an error inside a CASE (such as a string-cast guard) adds its test here.
      */
     private static final List<Predicate<RexCall>> CAN_RAISE = List.of(
-            call -> call.getKind() == SqlKind.DIVIDE,
+            call -> call.getKind() == SqlKind.DIVIDE || call.getKind() == SqlKind.MOD,
             DivisionGuardRules::castsCharacterToNumberOrDatetime,
-            call -> SUBSTRINGS.contains(call.getOperator().getName().toUpperCase(Locale.ROOT)));
+            call -> SUBSTRINGS.contains(call.getOperator().getName().toUpperCase(Locale.ROOT)),
+            call -> PARTIAL_MATH.contains(call.getOperator().getName().toUpperCase(Locale.ROOT)));
 
     /** {@code AGGREGATE_CASE_TO_FILTER}, except where a CASE guards an expression that can raise. */
     static final RelOptRule CASE_TO_FILTER = CoreRules.AGGREGATE_CASE_TO_FILTER
@@ -71,6 +85,17 @@ final class DivisionGuardRules {
             Set.of(SqlKind.SUM, SqlKind.SUM0, SqlKind.AVG, SqlKind.MIN, SqlKind.MAX, SqlKind.COUNT);
 
     private DivisionGuardRules() {}
+
+    /**
+     * The statement program: {@link #FILTER_TO_CASE} on the logical plan, then Calcite's standard
+     * program.
+     */
+    static final Program PROGRAM = Programs.sequence(
+            Programs.of(
+                    new HepProgramBuilder().addRuleInstance(FILTER_TO_CASE).build(),
+                    true,
+                    DefaultRelMetadataProvider.INSTANCE),
+            Programs.standard());
 
     /** Replaces the stock rule in {@code planner} and adds {@link #FILTER_TO_CASE}. */
     static void apply(RelOptPlanner planner) {
@@ -128,12 +153,12 @@ final class DivisionGuardRules {
                 changed = true;
             }
             if (!changed) return;
-            RelNode input = call.builder()
-                    .push(project.getInput())
-                    .project(exprs, List.of(), true)
-                    .build();
-            call.transformTo(aggregate.copy(
-                    aggregate.getTraitSet(), input, aggregate.getGroupSet(), aggregate.getGroupSets(), aggCalls));
+            // RelBuilder drops the input fields no aggregate uses any longer, such as the raising
+            // expression itself: Calcite computes every field of the input when it aggregates for a
+            // warehouse without FILTER, and would evaluate it for the rows the FILTER excludes
+            RelBuilder builder = call.builder().push(project.getInput()).project(exprs, List.of(), true);
+            builder.aggregate(builder.groupKey(aggregate.getGroupSet(), aggregate.getGroupSets()), aggCalls);
+            call.transformTo(builder.build());
             call.getPlanner().prune(aggregate);
         }
 

@@ -103,6 +103,11 @@ public class OssieAutoJoinRule extends RelOptRule {
                 DivisionGuardRules.apply(relOptPlanner);
             }
         });
+        org.apache.calcite.runtime.Hook.PROGRAM.add(
+                (java.util.function.Consumer<org.apache.calcite.util.Holder<org.apache.calcite.tools.Program>>)
+                        holder -> {
+                            if (holder.get() == null) holder.set(DivisionGuardRules.PROGRAM);
+                        });
     }
 
     private OssieAutoJoinRule() {

@@ -45,13 +45,18 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
  * {@code (i / j) / j} tests {@code i} and {@code j}, not a copy of {@code i / j}; any other
  * operand is its own leaf. Operands that cannot be NULL need no test.
  *
+ * <p>{@code MOD(a, b)} is guarded the same way, as {@code COALESCE(MOD((a), NULLIF((b), 0)), ...)}:
+ * MySQL and DuckDB return NULL for a zero divisor where PostgreSQL and H2 raise the error.
+ *
  * <p>The error is DuckDB's {@code error('Division by zero')}. MySQL and MariaDB (which share this
  * dialect) have no function that raises an error in a query; {@code ~0 + CHAR_LENGTH('Division by
  * zero')} overflows BIGINT UNSIGNED on both, and the error message quotes the expression, text
  * included: {@code BIGINT UNSIGNED value is out of range in '(~(0) + char_length('Division by
  * zero'))'}. MySQL evaluates it only when it is reached, and does not fold it out of the message in
  * a WHERE (it does fold {@code 'Division by zero' IS NOT NULL} to {@code true}). Every function and
- * operator the guard uses exists in MariaDB as in MySQL.
+ * operator the guard uses exists in MariaDB as in MySQL. The {@code IF(..., NULL, NULL)} around it
+ * is cast to the type of the quotient ({@link #mysqlErrorType}): MariaDB types a COALESCE of a
+ * number and an untyped NULL as a string, which MAX, MIN and ORDER BY then compare as text.
  *
  * <p>A guard does not see the condition of a surrounding CASE, FILTER or AND: those are kept
  * around the division by {@link DivisionGuardRules} (CASE and FILTER in aggregates) and by writing
@@ -66,16 +71,21 @@ final class DivisionGuard {
 
     private static final String DUCKDB_ERROR = "error('" + DIVISION_BY_ZERO + "')";
 
+    /** MySQL's largest DECIMAL precision and scale. */
+    private static final int MYSQL_MAX_PRECISION = 65;
+
+    private static final int MYSQL_MAX_SCALE = 30;
+
+    /** The MySQL cast type of a guard whose operand types are not known: any number widens it. */
+    private static final String MYSQL_UNKNOWN_TYPE = "SIGNED";
+
+    private static final String MOD = "MOD";
+
     /** MySQL's integer division, which truncates toward zero. */
     static final SqlBinaryOperator MYSQL_DIV = integerDivision("DIV");
 
     /** DuckDB's integer division, which truncates toward zero. */
     static final SqlBinaryOperator DUCKDB_DIV = integerDivision("//");
-
-    private static final GuardedDivision MYSQL_GUARDED_DIV = new GuardedDivision("DIV", MYSQL_ERROR);
-    private static final GuardedDivision MYSQL_GUARDED_DIVIDE = new GuardedDivision("/", MYSQL_ERROR);
-    private static final GuardedDivision DUCKDB_GUARDED_DIV = new GuardedDivision("//", DUCKDB_ERROR);
-    private static final GuardedDivision DUCKDB_GUARDED_DIVIDE = new GuardedDivision("/", DUCKDB_ERROR);
 
     private static final Set<SqlTypeName> SIGNED_INTEGERS =
             Set.of(SqlTypeName.TINYINT, SqlTypeName.SMALLINT, SqlTypeName.INTEGER, SqlTypeName.BIGINT);
@@ -83,18 +93,19 @@ final class DivisionGuard {
     private DivisionGuard() {}
 
     /**
-     * For {@code prepareUnparse} on MySQL ({@code mysql} true) or DuckDB: rewrites a DIVIDE call, and
-     * moves the conjuncts of an AND that divide after the others.
+     * For {@code prepareUnparse} on MySQL ({@code mysql} true) or DuckDB: rewrites a DIVIDE or MOD
+     * call, and moves the conjuncts of an AND that divide after the others.
      */
     static RexNode prepare(RexNode rex, boolean mysql) {
         if (!(rex instanceof RexCall call)) return rex;
         if (call.getKind() == SqlKind.AND) return conjunctionDividingLast(call);
-        if (call.getKind() != SqlKind.DIVIDE || call.getOperands().size() != 2) return rex;
+        if (!isDivision(call)) return rex;
         RexNode dividend = call.getOperands().get(0);
         RexNode divisor = call.getOperands().get(1);
+        boolean modulo = call.getKind() == SqlKind.MOD;
         boolean integer = isSignedInteger(dividend.getType()) && isSignedInteger(divisor.getType());
         if (isNonZeroLiteral(divisor)) {
-            if (!integer) return rex;
+            if (modulo || !integer) return rex;
             return new DivisionCall(call.getType(), mysql ? MYSQL_DIV : DUCKDB_DIV, call.getOperands());
         }
         Set<RexNode> leaves = new LinkedHashSet<>();
@@ -102,10 +113,32 @@ final class DivisionGuard {
         addNullableLeaves(divisor, leaves);
         List<RexNode> operands = new ArrayList<>(List.of(dividend, divisor));
         operands.addAll(leaves);
-        GuardedDivision op = mysql
-                ? (integer ? MYSQL_GUARDED_DIV : MYSQL_GUARDED_DIVIDE)
-                : (integer ? DUCKDB_GUARDED_DIV : DUCKDB_GUARDED_DIVIDE);
-        return new DivisionCall(call.getType(), op, operands);
+        String operator = modulo ? MOD : integer ? (mysql ? "DIV" : "//") : "/";
+        String error = mysql ? mysqlError(mysqlErrorType(call.getType())) : DUCKDB_ERROR;
+        return new DivisionCall(call.getType(), new GuardedDivision(operator, error), operands);
+    }
+
+    /**
+     * The MySQL error expression, of SQL type {@code type}. It maps onto a typed warehouse error
+     * text, {@code WarehouseError.text(engine, message, type)}: DuckDB's {@code error(...)} needs no
+     * type.
+     */
+    private static String mysqlError(String type) {
+        return "CAST(" + MYSQL_ERROR + " AS " + type + ")";
+    }
+
+    /**
+     * The MySQL cast type for a value of Calcite type {@code type}: DOUBLE for an approximate
+     * number, DECIMAL(p, s) for a decimal (within MySQL's limits), otherwise SIGNED (BIGINT).
+     */
+    static String mysqlErrorType(RelDataType type) {
+        if (SqlTypeUtil.isApproximateNumeric(type)) return "DOUBLE";
+        if (type.getSqlTypeName() == SqlTypeName.DECIMAL) {
+            int precision = Math.min(type.getPrecision(), MYSQL_MAX_PRECISION);
+            int scale = Math.min(Math.min(type.getScale(), MYSQL_MAX_SCALE), precision);
+            return "DECIMAL(" + precision + ", " + scale + ")";
+        }
+        return MYSQL_UNKNOWN_TYPE;
     }
 
     /**
@@ -115,9 +148,10 @@ final class DivisionGuard {
     static boolean unparseUnprepared(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec, boolean mysql) {
         if (!isUnguardedDivision(call)) return false;
         SqlOperator op = call.getOperator();
-        GuardedDivision guarded = op == MYSQL_DIV || op == DUCKDB_DIV
-                ? (mysql ? MYSQL_GUARDED_DIV : DUCKDB_GUARDED_DIV)
-                : (mysql ? MYSQL_GUARDED_DIVIDE : DUCKDB_GUARDED_DIVIDE);
+        String operator = call.getKind() == SqlKind.MOD
+                ? MOD
+                : op == MYSQL_DIV || op == DUCKDB_DIV ? (mysql ? "DIV" : "//") : "/";
+        GuardedDivision guarded = new GuardedDivision(operator, mysql ? mysqlError(MYSQL_UNKNOWN_TYPE) : DUCKDB_ERROR);
         SqlNode dividend = call.operand(0);
         SqlNode divisor = call.operand(1);
         guarded.createCall(call.getParserPosition(), dividend, divisor, dividend, divisor)
@@ -145,16 +179,22 @@ final class DivisionGuard {
 
     private static boolean containsDivision(RexNode node) {
         if (!(node instanceof RexCall call)) return false;
-        if (call.getKind() == SqlKind.DIVIDE
-                && !isNonZeroLiteral(call.getOperands().get(1))) return true;
+        if (isDivision(call) && !isNonZeroLiteral(call.getOperands().get(1))) return true;
         return call.getOperands().stream().anyMatch(DivisionGuard::containsDivision);
     }
 
-    /** A plain division whose divisor is not a non-zero literal. */
+    /** A DIVIDE or MOD call with two operands. */
+    private static boolean isDivision(RexCall call) {
+        return (call.getKind() == SqlKind.DIVIDE || call.getKind() == SqlKind.MOD)
+                && call.getOperands().size() == 2;
+    }
+
+    /** A plain division or MOD whose divisor is not a non-zero literal. */
     private static boolean isUnguardedDivision(SqlCall call) {
         SqlOperator op = call.getOperator();
         if (call.operandCount() != 2) return false;
-        if (call.getKind() != SqlKind.DIVIDE && op != MYSQL_DIV && op != DUCKDB_DIV) return false;
+        if (call.getKind() != SqlKind.DIVIDE && call.getKind() != SqlKind.MOD && op != MYSQL_DIV && op != DUCKDB_DIV)
+            return false;
         return !(call.operand(1) instanceof SqlNumericLiteral lit
                 && lit.getValueAs(BigDecimal.class).signum() != 0);
     }
@@ -184,7 +224,7 @@ final class DivisionGuard {
     /** A call that is NULL if and only if one of its operands is (or that fails). */
     private static boolean isNullOnlyFromOperands(RexCall call) {
         return switch (call.getKind()) {
-            case PLUS, MINUS, TIMES, DIVIDE, MINUS_PREFIX, PLUS_PREFIX, BITXOR -> true;
+            case PLUS, MINUS, TIMES, DIVIDE, MOD, MINUS_PREFIX, PLUS_PREFIX, BITXOR -> true;
             case CAST ->
                 SqlTypeUtil.isNumeric(call.getType())
                         && SqlTypeUtil.isNumeric(call.getOperands().get(0).getType());
@@ -205,7 +245,8 @@ final class DivisionGuard {
 
     /**
      * Operands: the dividend, the divisor, then the leaves that must not be NULL for a zero divisor
-     * to raise the error.
+     * to raise the error. {@code operator} is an infix division operator or {@code MOD}; {@code
+     * error} is the SQL that raises the error, typed like the quotient.
      */
     private static final class GuardedDivision extends SqlSpecialOperator {
         private final String operator;
@@ -220,15 +261,20 @@ final class DivisionGuard {
         @Override
         public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
             SqlWriter.Frame coalesce = writer.startFunCall("COALESCE");
-            SqlWriter.Frame quotient = writer.startList("", "");
+            boolean modulo = operator.equals(MOD);
+            SqlWriter.Frame quotient = modulo ? writer.startFunCall(MOD) : writer.startList("", "");
             parenthesized(writer, call.operand(0));
-            writer.sep(operator);
+            writer.sep(modulo ? "," : operator);
             SqlWriter.Frame nullif = writer.startFunCall("NULLIF");
             parenthesized(writer, call.operand(1));
             writer.sep(",", true);
             writer.literal("0");
             writer.endFunCall(nullif);
-            writer.endList(quotient);
+            if (modulo) {
+                writer.endFunCall(quotient);
+            } else {
+                writer.endList(quotient);
+            }
             writer.sep(",", true);
             if (call.operandCount() == 2) {
                 writer.literal(error);

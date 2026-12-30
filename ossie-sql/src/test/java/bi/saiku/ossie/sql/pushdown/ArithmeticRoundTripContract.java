@@ -83,12 +83,14 @@ public abstract class ArithmeticRoundTripContract {
               - {name: dx_div_dz, expression: {sql: "dx / dz"}}
               - {name: f_div_fz, expression: {sql: "f / fz"}}
               - {name: safe_ratio, expression: {sql: "CASE WHEN z2 <> 0 THEN i / z2 ELSE 0 END"}}
+              - {name: i_mod_z, expression: {sql: "MOD(i, z)"}}
               metrics:
               - {name: max_xor, expression: {sql: "MAX(i ^ j)"}}
               - {name: sum_i_div_sum_z, expression: {sql: "SUM(i) / SUM(z)"}}
               - {name: sum_f_div_sum_fz, expression: {sql: "SUM(f) / SUM(fz)"}}
               - {name: row_safe_sum, expression: {sql: "SUM(CASE WHEN z2 <> 0 THEN i / z2 END)"}}
               - {name: row_safe_avg, expression: {sql: "AVG(CASE WHEN z2 <> 0 THEN f / z2 END)"}}
+              - {name: mod_sum_i_sum_z, expression: {sql: "MOD(SUM(i), SUM(z))"}}
             """;
 
     private static final String LEGACY_DOC =
@@ -124,6 +126,8 @@ public abstract class ArithmeticRoundTripContract {
                 expression:
                   dialects:
                   - {dialect: ANSI_SQL, expression: "AVG(CASE WHEN arith_vals.z2 <> 0 THEN arith_vals.f / arith_vals.z2 END)"}
+              - name: mod_sum_i_sum_z
+                expression: {dialects: [{dialect: ANSI_SQL, expression: "MOD(SUM(arith_vals.i), SUM(arith_vals.z))"}]}
             """;
 
     /** XOR in raw SQL, in the shape Saiku sends (qualified, double-quoted identifiers). */
@@ -148,7 +152,10 @@ public abstract class ArithmeticRoundTripContract {
             "SELECT \"id\" FROM \"arith_vals\" WHERE \"i\" / \"z\" > 0",
             "SELECT SUM(\"i\") / SUM(\"z\") FROM \"arith_vals\"",
             // every row passes z = 0, so the division runs whichever conjunct a warehouse tests first
-            "SELECT \"id\" FROM \"arith_vals\" WHERE \"i\" / \"z\" <> 99 AND \"z\" = 0");
+            "SELECT \"id\" FROM \"arith_vals\" WHERE \"i\" / \"z\" <> 99 AND \"z\" = 0",
+            "SELECT MOD(\"i\", \"z\") FROM \"arith_vals\"",
+            "SELECT MOD(\"dx\", \"dz\") FROM \"arith_vals\"",
+            "SELECT MOD(SUM(\"i\"), SUM(\"z\")) FROM \"arith_vals\"");
 
     /**
      * Divisions inside aggregates whose zero divisors (z2 of rows 1 and 4) a CASE or a FILTER keeps
@@ -161,12 +168,17 @@ public abstract class ArithmeticRoundTripContract {
             + " AVG(CASE WHEN \"z2\" <> 0 THEN \"f\" / \"z2\" END),"
             + " SUM(\"i\" / \"z2\") FILTER (WHERE \"z2\" <> 0),"
             + " AVG(\"f\" / \"z2\") FILTER (WHERE \"z2\" <> 0),"
-            + " SUM(CASE WHEN \"z2\" > 0 THEN \"i\" / \"z2\" ELSE 0 END)"
+            + " SUM(CASE WHEN \"z2\" > 0 THEN \"i\" / \"z2\" ELSE 0 END),"
+            + " SUM(CASE WHEN \"z2\" <> 0 THEN MOD(\"i\", \"z2\") END),"
+            + " SUM(MOD(\"i\", \"z2\")) FILTER (WHERE \"z2\" <> 0)"
             + " FROM \"arith_vals\"";
 
-    /** The values of {@link #RAW_GUARDED_AGGREGATES}: rows 2 and 3 divide 7 / 2 and 5 / 3, -2.5 / 2 and 1.0 / 3. */
+    /**
+     * The values of {@link #RAW_GUARDED_AGGREGATES}: rows 2 and 3 divide 7 / 2 and 5 / 3, -2.5 / 2 and
+     * 1.0 / 3; MOD(7, 2) + MOD(5, 3) = 3.
+     */
     private static final double[] GUARDED_AGGREGATES = {
-        4, 2, 1.0 / 3, (-1.25 + 1.0 / 3) / 2, 4, (-1.25 + 1.0 / 3) / 2, 4
+        4, 2, 1.0 / 3, (-1.25 + 1.0 / 3) / 2, 4, (-1.25 + 1.0 / 3) / 2, 4, 3, 3
     };
 
     /**
@@ -186,7 +198,7 @@ public abstract class ArithmeticRoundTripContract {
 
     /** Raw SQL that divides a NULL dividend by zero: NULL, no error, as in standard SQL. */
     private static final String RAW_NULL_BY_ZERO = "SELECT \"t\".\"i\" / \"t\".\"z\", \"t\".\"dx\" / \"t\".\"dz\","
-            + " \"t\".\"f\" / \"t\".\"fz\", SUM(\"t\".\"i\") / SUM(\"t\".\"z\")"
+            + " \"t\".\"f\" / \"t\".\"fz\", SUM(\"t\".\"i\") / SUM(\"t\".\"z\"), MOD(\"t\".\"i\", \"t\".\"z\")"
             + " FROM \"arith_vals\" AS \"t\" WHERE \"t\".\"id\" = 4 GROUP BY \"t\".\"i\", \"t\".\"z\","
             + " \"t\".\"dx\", \"t\".\"dz\", \"t\".\"f\", \"t\".\"fz\"";
 
@@ -350,11 +362,11 @@ public abstract class ArithmeticRoundTripContract {
         String prefix = current ? "arith_vals." : "";
         try (OssieEngine engine = engine(current ? CURRENT_DOC : LEGACY_DOC)) {
             // legacy dataset fields are columns, so only 0.3 documents have computed fields
-            List<String> fields = current ? List.of("i_div_z", "dx_div_dz", "f_div_fz") : List.of();
+            List<String> fields = current ? List.of("i_div_z", "dx_div_dz", "f_div_fz", "i_mod_z") : List.of();
             for (String field : fields) {
                 assertDivisionByZero(() -> engine.execute(byId(field)), "field " + field);
             }
-            for (String metric : List.of("sum_i_div_sum_z", "sum_f_div_sum_fz")) {
+            for (String metric : List.of("sum_i_div_sum_z", "sum_f_div_sum_fz", "mod_sum_i_sum_z")) {
                 OssieQuery query = OssieQuery.builder()
                         .factDataset("arith_vals")
                         .values(prefix + metric)
@@ -386,7 +398,7 @@ public abstract class ArithmeticRoundTripContract {
     @ParameterizedTest
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
     void nullDividedByZeroIsNull(String version) throws Exception {
-        assertOnEveryRawPath(version, RAW_NULL_BY_ZERO, List.of(Arrays.asList(null, null, null, null)));
+        assertOnEveryRawPath(version, RAW_NULL_BY_ZERO, List.of(Arrays.asList(null, null, null, null, null)));
     }
 
     // ---- divisions a CASE, FILTER or WHERE keeps from zero ----
@@ -424,6 +436,22 @@ public abstract class ArithmeticRoundTripContract {
 
     @ParameterizedTest
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void rawSqlGuardedLogarithmsInsideAggregatesDoNotFail(String version) throws Exception {
+        // LN and SQRT of a negative number fail on PostgreSQL and DuckDB; the CASE keeps row 2 out
+        String sql = "SELECT SUM(CASE WHEN \"f\" > 0 THEN LN(\"f\") END),"
+                + " SUM(CASE WHEN \"f\" > 0 THEN SQRT(\"f\") END) FROM \"arith_vals\"";
+        double[] expected = {Math.log(2.5), Math.sqrt(2.5) + 1};
+        String doc = version.equals("0.3.0.dev0") ? CURRENT_DOC : LEGACY_DOC;
+        try (OssieEngine engine = engine(doc)) {
+            assertNumbers(expected, rows(engine.executeSql(sql)), "executeSql");
+        }
+        try (Connection c = DriverManager.getConnection(factoryUrl(doc))) {
+            assertNumbers(expected, rows(c, sql), "OssieSchemaFactory");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
     void guardedDivisionInsideMetricDoesNotFail(String version) throws Exception {
         boolean current = version.equals("0.3.0.dev0");
         String prefix = current ? "arith_vals." : "";
@@ -451,6 +479,143 @@ public abstract class ArithmeticRoundTripContract {
         // PostgreSQL and H2 test the cheaper conjunct first, whichever is written first
         for (String sql : RAW_GUARDED_FILTERS) {
             assertOnEveryRawPath(version, sql, List.of(List.of(2L), List.of(3L)));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void filterNextToAnArgumentlessFilterDoesNotFail(String version) throws Exception {
+        // COUNT(*) FILTER cannot be pushed to a warehouse without FILTER, so Calcite aggregates
+        // the rows itself, and must not compute i / z2 for the rows the FILTER of the SUM excludes
+        String sql =
+                "SELECT \"j\", COUNT(*) FILTER (WHERE \"z2\" <> 0), SUM(\"i\" / \"z2\") FILTER (WHERE \"z2\" <> 0),"
+                        + " SUM(MOD(\"i\", \"z2\")) FILTER (WHERE \"z2\" <> 0)"
+                        + " FROM \"arith_vals\" GROUP BY \"j\" ORDER BY \"j\"";
+        Double[][] expected = {{-2.0, 1.0, 3.0, 1.0}, {2.0, 0.0, null, null}, {3.0, 1.0, 1.0, 2.0}};
+        String doc = version.equals("0.3.0.dev0") ? CURRENT_DOC : LEGACY_DOC;
+        try (OssieEngine engine = engine(doc)) {
+            assertRows(expected, rows(engine.executeSql(sql)), "executeSql");
+            try (Connection c = engine.openConnection()) {
+                assertRows(expected, rows(c, sql), "openConnection");
+            }
+        }
+        try (Connection c = DriverManager.getConnection(factoryUrl(doc))) {
+            assertRows(expected, rows(c, sql), "OssieSchemaFactory");
+        }
+    }
+
+    // ---- MOD ----
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void rawSqlModuloKeepsTheSignOfTheDividend(String version) throws Exception {
+        String sql = "SELECT MOD(\"i\", \"j\"), MOD(\"i\", 3), MOD(\"i\", NULLIF(\"z\", 0))"
+                + " FROM \"arith_vals\" ORDER BY \"id\"";
+        assertOnEveryRawPath(
+                version,
+                sql,
+                List.of(
+                        Arrays.asList(-1L, -1L, null),
+                        Arrays.asList(1L, 1L, null),
+                        Arrays.asList(2L, 2L, null),
+                        Arrays.asList(null, null, null)));
+    }
+
+    // ---- result types ----
+
+    /**
+     * Quotients compare as numbers in MAX, MIN and ORDER BY, and come back as numbers: 90 / 10, 100 /
+     * 10 and 25 / 10 are 9, 10 and 2 (2.5), which as text would order 9 above 10.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void quotientsKeepTheirNumericType(String version) throws Exception {
+        boolean current = version.equals("0.3.0.dev0");
+        try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
+                Statement st = c.createStatement()) {
+            st.execute("DROP TABLE IF EXISTS arith_order");
+            st.execute("CREATE TABLE arith_order (id INT, a INT, b INT, d DECIMAL(10,2), f " + doubleType() + ")");
+            st.execute("INSERT INTO arith_order VALUES (1, 90, 10, 90.00, 90.0)");
+            st.execute("INSERT INTO arith_order VALUES (2, 100, 10, 100.00, 100.0)");
+            st.execute("INSERT INTO arith_order VALUES (3, 25, 10, 25.00, 25.0)");
+        }
+        String doc = current
+                ? """
+                version: 0.3.0.dev0
+                name: Arith
+                datasets:
+                - name: arith_order
+                  source: arith_order
+                  primary_key: [id]
+                  fields:
+                  - {name: id, expression: {sql: "id"}}
+                  - {name: a, expression: {sql: "a"}}
+                  - {name: b, expression: {sql: "b"}}
+                  - {name: d, expression: {sql: "d"}}
+                  - {name: a_div_b, expression: {sql: "a / b"}}
+                  metrics:
+                  - {name: max_a_div_b, expression: {sql: "MAX(a / b)"}}
+                  - {name: min_d_div_b, expression: {sql: "MIN(d / b)"}}
+                  - {name: sum_a_div_sum_b, expression: {sql: "SUM(a) / SUM(b)"}}
+                """
+                : """
+                version: 0.2.0.dev0
+                semantic_model:
+                - name: Arith
+                  datasets:
+                  - name: arith_order
+                    source: arith_order
+                    primary_key: [id]
+                    fields:
+                    - name: id
+                      expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
+                  metrics:
+                  - name: max_a_div_b
+                    expression: {dialects: [{dialect: ANSI_SQL, expression: "MAX(arith_order.a / arith_order.b)"}]}
+                  - name: min_d_div_b
+                    expression: {dialects: [{dialect: ANSI_SQL, expression: "MIN(arith_order.d / arith_order.b)"}]}
+                  - name: sum_a_div_sum_b
+                    expression: {dialects: [{dialect: ANSI_SQL, expression: "SUM(arith_order.a) / SUM(arith_order.b)"}]}
+                """;
+        String aggregates = "SELECT MAX(\"a\" / \"b\"), MIN(\"a\" / \"b\"), MAX(\"d\" / \"b\"), MIN(\"d\" / \"b\"),"
+                + " MAX(\"f\" / \"b\"), MIN(\"f\" / \"b\"), SUM(\"a\" / \"b\"), AVG(\"d\" / \"b\")"
+                + " FROM \"arith_order\"";
+        double[] expected = {10, 2, 10, 2.5, 10, 2.5, 21, 21.5 / 3};
+        List<String> orders = List.of(
+                "SELECT \"id\" FROM \"arith_order\" ORDER BY \"a\" / \"b\" DESC",
+                "SELECT \"id\" FROM \"arith_order\" ORDER BY \"d\" / \"b\" DESC",
+                "SELECT \"id\" FROM \"arith_order\" ORDER BY \"f\" / \"b\" DESC");
+        try (OssieEngine engine = engine(doc)) {
+            assertNumbers(expected, rows(engine.executeSql(aggregates)), "executeSql");
+            try (Connection c = engine.openConnection()) {
+                assertNumbers(expected, rows(c, aggregates), "openConnection");
+            }
+            for (String sql : orders) {
+                assertEquals(List.of(List.of(2L), List.of(1L), List.of(3L)), rows(engine.executeSql(sql)), sql);
+            }
+            String prefix = current ? "arith_order." : "";
+            OssieResult metrics = engine.execute(OssieQuery.builder()
+                    .factDataset("arith_order")
+                    .values(prefix + "max_a_div_b")
+                    .values(prefix + "min_d_div_b")
+                    .values(prefix + "sum_a_div_sum_b")
+                    .build());
+            // 0.3 divides exactly: 215 / 30; legacy SUM(a) / SUM(b) is integer division
+            assertNumbers(new double[] {10, 2.5, current ? 215.0 / 30 : 7}, rows(metrics), "metrics");
+            if (current) {
+                List<Object> ratios = column(
+                        engine.execute(OssieQuery.builder()
+                                .factDataset("arith_order")
+                                .rows("arith_order", "id")
+                                .rows("arith_order", "a_div_b")
+                                .sortByField("arith_order", "id", "ASC")
+                                .build()),
+                        1);
+                assertNumbers(new double[] {9, 10, 2.5}, List.of(ratios), "a_div_b");
+            }
+        }
+        try (Connection c = DriverManager.getConnection(factoryUrl(doc))) {
+            assertNumbers(expected, rows(c, aggregates), "OssieSchemaFactory");
         }
     }
 
@@ -530,6 +695,24 @@ public abstract class ArithmeticRoundTripContract {
             Object v = actual.get(k);
             assertTrue(v instanceof Number, what + " column " + (k + 1) + ": " + v);
             assertEquals(expected[k], ((Number) v).doubleValue(), 1e-6, what + " column " + (k + 1) + ": " + actual);
+        }
+    }
+
+    /** {@code rows} holds the numbers (or NULLs) of {@code expected}, row by row, to 1e-6. */
+    private static void assertRows(Double[][] expected, List<List<Object>> rows, String what) {
+        assertEquals(expected.length, rows.size(), what + ": " + rows);
+        for (int r = 0; r < expected.length; r++) {
+            List<Object> actual = rows.get(r);
+            assertEquals(expected[r].length, actual.size(), what + ": " + rows);
+            for (int k = 0; k < expected[r].length; k++) {
+                Object v = actual.get(k);
+                if (expected[r][k] == null) {
+                    assertEquals(null, v, what + " row " + (r + 1) + ": " + rows);
+                } else {
+                    assertTrue(v instanceof Number, what + " row " + (r + 1) + ": " + rows);
+                    assertEquals(expected[r][k], ((Number) v).doubleValue(), 1e-6, what + ": " + rows);
+                }
+            }
         }
     }
 
