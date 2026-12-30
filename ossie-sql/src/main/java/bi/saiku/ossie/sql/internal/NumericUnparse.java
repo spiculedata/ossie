@@ -39,6 +39,9 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
  * prepareUnparse}, where operand types are known. Every form writes each operand once, so the
  * pushed SQL grows linearly with nesting.
  *
+ * <p>On every warehouse a product of quotients is first made one quotient ({@link
+ * QuotientProducts}) and a windowed {@code AVG} divides its sum as it is ({@link WindowAverage}).
+ *
  * <p><b>DECIMAL division.</b> A quotient of exact numbers (DECIMAL or integer) that Calcite types
  * as {@code DECIMAL(p, s)} must keep at least {@code s} decimal places, rounded at its last place:
  *
@@ -55,6 +58,11 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
  *       away from zero at {@code s} places ({@link #duckDbExactQuotient}); a value too large for
  *       {@code HUGEINT} fails with DuckDB's overflow error. A zero divisor gives NULL here, as
  *       DuckDB's {@code //} does; raising the division-by-zero error is left to the division guard.
+ *       A quotient of aggregates or window functions is written without a lambda, which DuckDB
+ *       does not bind in {@code HAVING}; an operand that carries a wider quotient computed below
+ *       is read at the places DuckDB gives it ({@link DuckDbPlaces}), and so is an operand of a
+ *       product or a cast, which is rounded half away from zero to Calcite's scale of it. A DOUBLE
+ *       cast to a DECIMAL is rounded first as Calcite rounds a DOUBLE ({@link DuckDbRound}).
  *       A cast of a DECIMAL to fewer decimal places, which DuckDB truncates, rounds half away from
  *       zero first, as Postgres, MySQL and H2 cast ({@link #isDecimalDownscale}), so a legacy
  *       {@code AVG} of a DECIMAL column, which Calcite casts to the column's type, comes out as on
@@ -101,7 +109,8 @@ final class NumericUnparse {
     private NumericUnparse() {}
 
     /** Postgres: DECIMAL quotients keep their scale; ROUND of an approximate number is half away. */
-    static RexNode postgresPrepare(RexNode rex) {
+    static RexNode postgresPrepare(RexNode original) {
+        RexNode rex = QuotientProducts.folded(WindowAverage.unrounded(original));
         RexNode widened = widenedQuotient(rex);
         if (widened != rex || !isApproximateRound(rex)) return widened;
         return new ExpandedCall((RexCall) rex, new Expansion("OSSIE_ROUND", NumericUnparse::postgresRound));
@@ -112,11 +121,12 @@ final class NumericUnparse {
      * dividend ({@code n / 0.3} of an INTEGER has 1, so 1 / 0.3 was 3.3, not 3.333333).
      */
     static RexNode h2Prepare(RexNode rex) {
-        return widenedQuotient(rex);
+        return widenedQuotient(QuotientProducts.folded(WindowAverage.unrounded(rex)));
     }
 
     /** MySQL and MariaDB: as {@link #postgresPrepare}, ROUND as {@link MySqlRound} writes it. */
-    static RexNode mysqlPrepare(RexNode rex) {
+    static RexNode mysqlPrepare(RexNode original) {
+        RexNode rex = QuotientProducts.folded(WindowAverage.unrounded(original));
         RexNode widened = widenedQuotient(rex);
         if (widened != rex || !isApproximateRound(rex)) return widened;
         RexCall round = (RexCall) rex;
@@ -140,28 +150,102 @@ final class NumericUnparse {
     /** DuckDB: DECIMAL quotients are exact at their scale ({@link #duckDbExactQuotient}). */
     static RexNode duckDbPrepare(RexNode rex) {
         if (!(rex instanceof RexCall call)) return rex;
-        if (isDecimalDownscale(call)) return new ExpandedCall(call, roundingCast(call.getType()));
+        if (isDecimalRecast(call)) {
+            return new ExpandedCall(call, roundingCast(call.getOperands().get(0).getType(), call.getType()));
+        }
+        if (isDecimalProduct(call)) return new ExpandedCall(call, roundedProduct(call));
+        if (isApproximateDecimalCast(call)) {
+            boolean simple = isSimple(call.getOperands().get(0));
+            int precision = call.getType().getPrecision();
+            int scale = call.getType().getScale();
+            Expansion rounded = new Expansion(
+                    "OSSIE_ROUNDING_CAST",
+                    operands -> cast(
+                            DuckDbRound.withConstantPlaces(
+                                    operands.get(0), scale, simple || DuckDbPlaces.aggregates(operands.get(0))),
+                            decimal(precision, scale)));
+            return new ExpandedCall(call, rounded);
+        }
         if (isApproximateRound(call)) {
             Integer places = roundPlaces(call);
             boolean simple = isSimple(call.getOperands().get(0));
             Expansion round = places == null
                     ? new Expansion("OSSIE_ROUND", operands -> DuckDbRound.withPlaces(operands.get(0), operands.get(1)))
                     : new Expansion(
-                            "OSSIE_ROUND", operands -> DuckDbRound.withConstantPlaces(operands.get(0), places, simple));
+                            "OSSIE_ROUND",
+                            operands -> DuckDbRound.withConstantPlaces(
+                                    operands.get(0), places, simple || DuckDbPlaces.aggregates(operands.get(0))));
             return new ExpandedCall(call, round);
         }
         if (!isDecimalQuotient(call)) return rex;
         RelDataType dividend = call.getOperands().get(0).getType();
         RelDataType divisor = call.getOperands().get(1).getType();
         int scale = call.getType().getScale();
-        Expansion exact = new Expansion(
-                "OSSIE_EXACT_QUOTIENT",
-                operands -> duckDbExactQuotient(
-                        unscaled(operands.get(0), dividend),
-                        unscaled(operands.get(1), divisor),
-                        scale + scaleOf(divisor) - scaleOf(dividend),
-                        scale));
+        Expansion exact = new QuotientForm(scale, operands -> {
+            int sx = Math.max(scaleOf(dividend), DuckDbPlaces.places(operands.get(0)));
+            int sy = Math.max(scaleOf(divisor), DuckDbPlaces.places(operands.get(1)));
+            return duckDbExactQuotient(
+                    unscaled(operands.get(0), dividend, sx),
+                    unscaled(operands.get(1), divisor, sy),
+                    scale + sy - sx,
+                    scale,
+                    DuckDbPlaces.aggregates(operands.get(0), operands.get(1)));
+        });
         return new ExpandedCall(call, exact);
+    }
+
+    /**
+     * A DuckDB product of DECIMALs with an operand that has more places than Calcite gave it (a
+     * quotient computed below, {@link DuckDbPlaces}): rounded once at the product's scale where
+     * {@link DuckDbProduct} can split it; otherwise that operand is first rounded half away from zero
+     * to its scale, as Calcite types it, since DuckDB gives a product the sum of its operands' scales
+     * and two sums of 18-place quotients made a DECIMAL(38, 36), which overflowed from 100.
+     */
+    private static Expansion roundedProduct(RexCall call) {
+        List<RelDataType> types =
+                call.getOperands().stream().map(RexNode::getType).toList();
+        int scale = scaleOf(call.getType());
+        return new Expansion("OSSIE_PRODUCT", operands -> {
+            if (operands.size() == 2) {
+                SqlNode split = DuckDbProduct.rounded(
+                        new DuckDbProduct.Factor(operands.get(0), types.get(0), DuckDbPlaces.places(operands.get(0))),
+                        new DuckDbProduct.Factor(operands.get(1), types.get(1), DuckDbPlaces.places(operands.get(1))),
+                        scale);
+                if (split != null) return split;
+            }
+            SqlNode product = null;
+            for (int k = 0; k < operands.size(); k++) {
+                SqlNode operand = operands.get(k);
+                int declared = scaleOf(types.get(k));
+                if (DuckDbPlaces.places(operand) > declared) {
+                    operand = cast(
+                            call(SqlStdOperatorTable.ROUND, operand, exact(Integer.toString(declared))),
+                            decimal(DUCKDB_MAX_PRECISION, declared));
+                }
+                product = product == null ? operand : times(product, operand);
+            }
+            return product;
+        });
+    }
+
+    private static boolean isDecimalProduct(RexCall call) {
+        return call.getKind() == SqlKind.TIMES
+                && call.getType().getSqlTypeName() == SqlTypeName.DECIMAL
+                && call.getOperands().stream().anyMatch(o -> o.getType().getSqlTypeName() == SqlTypeName.DECIMAL);
+    }
+
+    /** The form of a DuckDB quotient of {@code scale} places, whose places {@link DuckDbPlaces} reads. */
+    static final class QuotientForm extends Expansion {
+        private final int scale;
+
+        QuotientForm(int scale, Function<List<SqlNode>, SqlNode> expansion) {
+            super("OSSIE_EXACT_QUOTIENT", expansion);
+            this.scale = scale;
+        }
+
+        int scale() {
+            return scale;
+        }
     }
 
     /**
@@ -175,9 +259,10 @@ final class NumericUnparse {
      * one when the remainder {@code |N| - m * |D|} is at least half of {@code |D|}, with the sign
      * of {@code N * D}, scaled back by an exact {@code 10^-s}. A zero {@code D} gives NULL.
      */
-    static SqlNode duckDbExactQuotient(SqlNode unscaledX, SqlNode unscaledY, int k, int s) {
+    static SqlNode duckDbExactQuotient(SqlNode unscaledX, SqlNode unscaledY, int k, int s, boolean inline) {
         SqlNode n = k > 0 ? times(unscaledX, hugeint(powerOfTen(k))) : unscaledX;
         SqlNode d = k < 0 ? times(unscaledY, hugeint(powerOfTen(-k))) : unscaledY;
+        if (inline) return scaledBack(inlineQuotient(n, d), s);
         SqlNode lambdaN = field("n");
         SqlNode lambdaD = field("d");
         SqlNode absN = call(SqlStdOperatorTable.ABS, lambdaN);
@@ -197,10 +282,26 @@ final class NumericUnparse {
                 call(SqlStdOperatorTable.LESS_THAN, lambdaN, exact("0")),
                 call(SqlStdOperatorTable.LESS_THAN, lambdaD, exact("0")));
         SqlNode signed = times(magnitude, caseWhen(sameSign, exact("1"), exact("-1")));
-        SqlNode unscaledQuotient = cast(signed, decimal(DUCKDB_MAX_PRECISION, 0));
-        SqlNode body = s == 0 ? unscaledQuotient : times(unscaledQuotient, unit(s));
-        SqlNode quotient = NAMED_QUOTIENT.createCall(POS, call(INTEGER_DIVIDE, absN, absD), body);
+        SqlNode quotient = NAMED_QUOTIENT.createCall(POS, call(INTEGER_DIVIDE, absN, absD), scaledBack(signed, s));
         return LAMBDA.createCall(POS, SqlLiteral.createCharString("n,d", POS), n, d, quotient);
+    }
+
+    /**
+     * {@code N / D} rounded half away from zero without a lambda, for operands that hold aggregates
+     * ({@link DuckDbPlaces#aggregates}): {@code (2 * N + SIGN(N) * ABS(D)) // (2 * D)}, as DuckDB's
+     * {@code //} truncates toward zero. Each operand is written twice; DuckDB computes an aggregate
+     * written twice once.
+     */
+    private static SqlNode inlineQuotient(SqlNode n, SqlNode d) {
+        SqlNode twiceN = times(exact("2"), n);
+        SqlNode half = times(call(SqlStdOperatorTable.SIGN, n), call(SqlStdOperatorTable.ABS, d));
+        return call(INTEGER_DIVIDE, call(SqlStdOperatorTable.PLUS, twiceN, half), times(exact("2"), d));
+    }
+
+    /** The unscaled quotient {@code q} as an exact DECIMAL with {@code s} places. */
+    private static SqlNode scaledBack(SqlNode q, int s) {
+        SqlNode unscaledQuotient = cast(q, decimal(DUCKDB_MAX_PRECISION, 0));
+        return s == 0 ? unscaledQuotient : times(unscaledQuotient, unit(s));
     }
 
     /** Name of {@code |N| // |D|} in {@link #duckDbExactQuotient}. */
@@ -221,16 +322,19 @@ final class NumericUnparse {
             };
 
     /**
-     * A DuckDB exact number of type {@code type} as the {@code HUGEINT} of its digits, {@code x *
-     * 10^sx}: an integer is cast; a DECIMAL(p, sx) with {@code p + sx <= 38} is multiplied by
-     * {@code 10^sx} in DECIMAL(38, sx), which cannot overflow, and cast; a wider one's fixed-point
-     * text (DuckDB writes exactly {@code sx} places) is read without its point.
+     * A DuckDB exact number of type {@code type}, with {@code sx} places (its scale, or more where
+     * {@link DuckDbPlaces} finds them), as the {@code HUGEINT} of its digits, {@code x * 10^sx}: an
+     * integer is cast; a DECIMAL(p, sx) with {@code p + sx <= 38} is multiplied by {@code 10^sx} in
+     * DECIMAL(38, sx), which cannot overflow, and cast; any other one's fixed-point text (DuckDB
+     * writes exactly {@code sx} places) is read without its point.
      */
-    private static SqlNode unscaled(SqlNode x, RelDataType type) {
-        int sx = scaleOf(type);
+    private static SqlNode unscaled(SqlNode x, RelDataType type, int sx) {
         if (sx == 0) return hugeint(x);
         SqlNode widened = cast(x, decimal(DUCKDB_MAX_PRECISION, sx));
-        if (type.getPrecision() + sx <= DUCKDB_MAX_PRECISION) return hugeint(times(widened, powerOfTen(sx)));
+        boolean declared = sx == scaleOf(type);
+        if (declared && type.getPrecision() + sx <= DUCKDB_MAX_PRECISION) {
+            return hugeint(times(widened, powerOfTen(sx)));
+        }
         return hugeint(call(
                 SqlStdOperatorTable.REPLACE,
                 cast(widened, varchar()),
@@ -260,15 +364,44 @@ final class NumericUnparse {
                 && from.getScale() > to.getScale();
     }
 
-    /** {@code CAST(ROUND(x, s) AS DECIMAL(p, s))}: DuckDB's {@code ROUND} of a DECIMAL is half away. */
-    private static Expansion roundingCast(RelDataType target) {
+    /**
+     * Whether {@code call} casts a DOUBLE (or REAL) to a DECIMAL. DuckDB's cast does not round such a
+     * value half away from zero at the DECIMAL's scale ({@code CAST(0.005 AS DOUBLE)} as a
+     * DECIMAL(10, 2) is 0.00, so {@code STDDEV_POP} of 0.02 and 0.03 was 0.00, not 0.01); the value
+     * is first rounded as Calcite rounds a DOUBLE ({@link DuckDbRound}), to a DOUBLE the cast keeps.
+     */
+    private static boolean isApproximateDecimalCast(RexCall call) {
+        return call.getKind() == SqlKind.CAST
+                && call.getOperands().size() == 1
+                && call.getType().getSqlTypeName() == SqlTypeName.DECIMAL
+                && SqlTypeUtil.isApproximateNumeric(call.getOperands().get(0).getType());
+    }
+
+    /**
+     * Whether {@code call} casts a DECIMAL to a DECIMAL: to fewer places than its operand's type has
+     * ({@link #isDecimalDownscale}), or than DuckDB gives the operand ({@link DuckDbPlaces}).
+     */
+    private static boolean isDecimalRecast(RexCall call) {
+        return call.getKind() == SqlKind.CAST
+                && call.getOperands().size() == 1
+                && call.getType().getSqlTypeName() == SqlTypeName.DECIMAL
+                && call.getOperands().get(0).getType().getSqlTypeName() == SqlTypeName.DECIMAL;
+    }
+
+    /**
+     * {@code CAST(ROUND(x, s) AS DECIMAL(p, s))} where {@code x} has more than {@code s} places, by
+     * its type {@code from} or by its SQL ({@link DuckDbPlaces}); otherwise a plain cast. DuckDB's
+     * {@code ROUND} of a DECIMAL is half away.
+     */
+    private static Expansion roundingCast(RelDataType from, RelDataType target) {
         int precision = target.getPrecision();
         int scale = target.getScale();
-        return new Expansion(
-                "OSSIE_ROUNDING_CAST",
-                operands -> cast(
-                        call(SqlStdOperatorTable.ROUND, operands.get(0), exact(Integer.toString(scale))),
-                        decimal(precision, scale)));
+        return new Expansion("OSSIE_ROUNDING_CAST", operands -> {
+            SqlNode x = operands.get(0);
+            boolean rounds = Math.max(scaleOf(from), DuckDbPlaces.places(x)) > scale;
+            SqlNode rounded = rounds ? call(SqlStdOperatorTable.ROUND, x, exact(Integer.toString(scale))) : x;
+            return cast(rounded, decimal(precision, scale));
+        });
     }
 
     /** DuckDB's integer division of {@code HUGEINT}s, which truncates toward zero. */
@@ -559,7 +692,7 @@ final class NumericUnparse {
     }
 
     /** An operator that unparses as the SQL its expansion builds from the call's operands. */
-    private static final class Expansion extends SqlSpecialOperator {
+    private static class Expansion extends SqlSpecialOperator {
         private final Function<List<SqlNode>, SqlNode> expansion;
 
         Expansion(String name, Function<List<SqlNode>, SqlNode> expansion) {

@@ -12,6 +12,8 @@ import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexOver;
+import org.apache.calcite.rex.RexWindow;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
@@ -31,11 +33,17 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
  * <ul>
  *   <li>A quotient under a cast to a DECIMAL is worked out at the cast's scale, so it is rounded
  *       once ({@code AVG}, whose sum Calcite casts to the mean's type, and any explicit cast).
+ *   <li>A product of quotients is one quotient ({@link QuotientProducts}).
+ *   <li>A quotient read only as a DOUBLE ({@code POWER}, so the variance in {@code STDDEV_*}) is a
+ *       DOUBLE quotient of its exact operands, whatever its scale.
  *   <li>Any other quotient keeps {@value #WORKING_SCALE} places, or its own scale if more, as far as
  *       its operands' declared types leave room in DuckDB's 38-digit DECIMAL: it is written as it is
- *       computed, as on the other warehouses. Arithmetic, {@code CASE} and {@code COALESCE} over it
- *       carry the wider type up; any other expression reads it cast back to Calcite's type, which
- *       rounds once ({@link NumericUnparse#isDecimalDownscale}).
+ *       computed, as on the other warehouses. Sums, differences, {@code CASE}, {@code COALESCE} and
+ *       windowed {@code SUM}, {@code MIN} and {@code MAX} over it carry the wider type up; any other
+ *       expression reads it cast back to Calcite's type, which rounds once ({@link
+ *       NumericUnparse#isDecimalDownscale}). Where a wider value is read in another expression than
+ *       the one that computes it (an {@code AVG} of a quotient, whose sum is divided above the
+ *       aggregate), its places are read from the SQL written for it ({@link NumericUnparse}).
  *   <li>Calcite's variance, {@code (S2 - S1 * S1 / C) / D} (in a {@code CASE} that turns a negative
  *       difference into 0), is written with one division ({@link VarianceFold}), so the inner
  *       quotient, whose operands' types leave it no room for more places, is not rounded at all.
@@ -51,8 +59,12 @@ final class DuckDbWorkingScale {
     /** Calcite's default DECIMAL precision limit. */
     private static final int CALCITE_DEFAULT_PRECISION = 19;
 
+    /** Calls whose DECIMAL result has the most places of any operand, in DuckDB as in Calcite. */
     private static final Set<SqlKind> CARRIERS =
-            Set.of(SqlKind.PLUS, SqlKind.MINUS, SqlKind.TIMES, SqlKind.MINUS_PREFIX, SqlKind.CASE, SqlKind.COALESCE);
+            Set.of(SqlKind.PLUS, SqlKind.MINUS, SqlKind.MINUS_PREFIX, SqlKind.CASE, SqlKind.COALESCE);
+
+    /** Window aggregates whose DECIMAL result has the places of their operand. */
+    private static final Set<SqlKind> WINDOW_CARRIERS = Set.of(SqlKind.SUM, SqlKind.SUM0, SqlKind.MIN, SqlKind.MAX);
 
     private static final RelDataTypeFactory TYPES = new SqlTypeFactoryImpl(OssieTypeSystem.INSTANCE);
 
@@ -62,27 +74,38 @@ final class DuckDbWorkingScale {
 
     /** {@code rex} with its quotients rounded once, as above. */
     static RexNode widen(RexNode rex) {
-        RexNode visited = visit(rex);
-        return visited instanceof RexCall call && isPlainQuotient(call) ? working(null, call) : visited;
+        RexNode visited = visit(rex, false);
+        return visited instanceof RexCall call && isPlainQuotient(call) ? working(null, call, false) : visited;
     }
 
-    private static RexNode visit(RexNode rex) {
+    /**
+     * {@code rex} with its quotients' places chosen; {@code approximate} when its value is read only
+     * as a DOUBLE ({@code POWER}, through {@code CASE} and {@code COALESCE}).
+     */
+    private static RexNode visit(RexNode rex, boolean approximate) {
         if (!(rex instanceof RexCall original)) return rex;
         RexCall call = original;
+        if (call.getKind() == SqlKind.TIMES && isDecimal(call.getType())) {
+            RexCall folded = QuotientProducts.fold(call);
+            if (folded != null) call = folded;
+        }
         if (isPlainQuotient(call)) {
             RexCall folded = VarianceFold.fold(call);
             if (folded != null) call = folded;
         }
         List<RexNode> operands = new ArrayList<>();
         boolean changed = call != original;
-        for (RexNode operand : call.getOperands()) {
-            RexNode visited = visit(operand);
-            RexNode working = visited instanceof RexCall q && isPlainQuotient(q) ? working(call, q) : visited;
+        for (int k = 0; k < call.getOperands().size(); k++) {
+            RexNode operand = call.getOperands().get(k);
+            boolean readAsDouble = readsAsDouble(call, k, approximate);
+            RexNode visited = visit(operand, readAsDouble);
+            RexNode working =
+                    visited instanceof RexCall q && isPlainQuotient(q) ? working(call, q, readAsDouble) : visited;
             changed |= working != operand;
             operands.add(working);
         }
         if (!changed) return rex;
-        if (CARRIERS.contains(call.getKind()) && isDecimal(call.getType())) return carried(call, operands);
+        if (isDecimal(call.getType()) && isCarrier(call)) return carried(call, operands);
         List<RexNode> typed = new ArrayList<>();
         for (int k = 0; k < operands.size(); k++) {
             RexNode declared = call.getOperands().get(k);
@@ -91,6 +114,23 @@ final class DuckDbWorkingScale {
             typed.add(asIs ? operand : REX.makeAbstractCast(declared.getType(), operand, false));
         }
         return copy(call, call.getType(), typed);
+    }
+
+    /** Whether operand {@code k} of {@code call} is read only as a DOUBLE. */
+    private static boolean readsAsDouble(RexCall call, int k, boolean approximate) {
+        if (call.getOperator() == SqlStdOperatorTable.POWER) return k == 0;
+        if (call.getKind() == SqlKind.COALESCE) return approximate;
+        if (call.getKind() == SqlKind.CASE) {
+            int last = call.getOperands().size() - 1;
+            return approximate && (k == last || k % 2 == 1);
+        }
+        return false;
+    }
+
+    private static boolean isCarrier(RexCall call) {
+        return call instanceof RexOver over
+                ? WINDOW_CARRIERS.contains(over.getAggOperator().getKind())
+                : CARRIERS.contains(call.getKind());
     }
 
     /** A carrier over {@code operands}, typed with the most places of any operand. */
@@ -103,7 +143,7 @@ final class DuckDbWorkingScale {
         RelDataType type = scale > call.getType().getScale()
                 ? decimal(scale, call.getType().isNullable())
                 : call.getType();
-        return call.clone(type, operands);
+        return copy(call, type, operands);
     }
 
     /** Whether {@code call} reads an operand with more places than Calcite gave it as it is. */
@@ -116,12 +156,27 @@ final class DuckDbWorkingScale {
                 || SqlKind.COMPARISON.contains(call.getKind());
     }
 
-    /** {@code quotient}, an operand of {@code parent} (null at the top), at the scale it is rounded to. */
-    private static RexNode working(RexCall parent, RexCall quotient) {
+    /**
+     * {@code quotient}, an operand of {@code parent} (null at the top), at the scale it is rounded
+     * to: a DOUBLE quotient of the exact operands where it is read only as a DOUBLE ({@code
+     * approximate}), so that a variance under {@code POWER} keeps its significant digits however
+     * small it is ({@code STDDEV_SAMP} of 1e-6, -1e-6, 2e-6 is 0.000002, but its variance at its
+     * scale, 12, is 2e-12, whose root is 0.000001).
+     */
+    private static RexNode working(RexCall parent, RexCall quotient, boolean approximate) {
+        if (approximate) {
+            RelDataType dbl = TYPES.createTypeWithNullability(
+                    TYPES.createSqlType(SqlTypeName.DOUBLE), quotient.getType().isNullable());
+            List<RexNode> operands = new ArrayList<>();
+            for (RexNode operand : quotient.getOperands()) operands.add(REX.makeAbstractCast(dbl, operand, false));
+            return new WorkingQuotient(dbl, quotient.getOperator(), operands);
+        }
         int scale = quotient.getType().getScale();
         int target;
         if (parent != null && parent.getKind() == SqlKind.CAST && isDecimal(parent.getType())) {
             target = parent.getType().getScale();
+        } else if (parent != null && parent.getKind() == SqlKind.TIMES) {
+            target = scale;
         } else {
             target = Math.max(scale, Math.min(WORKING_SCALE, room(quotient)));
         }
@@ -168,9 +223,25 @@ final class DuckDbWorkingScale {
     }
 
     private static RexNode copy(RexCall call, RelDataType type, List<RexNode> operands) {
-        return call instanceof WorkingQuotient
-                ? new WorkingQuotient(type, call.getOperator(), operands)
-                : call.clone(type, operands);
+        if (call instanceof WorkingQuotient) return new WorkingQuotient(type, call.getOperator(), operands);
+        if (call instanceof RexOver over) {
+            RexWindow window = over.getWindow();
+            return REX.makeOver(
+                    type,
+                    over.getAggOperator(),
+                    operands,
+                    window.partitionKeys,
+                    window.orderKeys,
+                    window.getLowerBound(),
+                    window.getUpperBound(),
+                    window.getExclude(),
+                    window.isRows(),
+                    true,
+                    false,
+                    over.isDistinct(),
+                    over.ignoreNulls());
+        }
+        return call.clone(type, operands);
     }
 
     static RelDataType decimal(int scale, boolean nullable) {

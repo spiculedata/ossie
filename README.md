@@ -691,6 +691,18 @@ the warehouse's truncation.
   DECIMAL(38, s) that holds `x` exactly. NULL gives NULL, also for NULL places.
 - A DECIMAL quotient has the scale Calcite gives it, rounded half away from zero. DuckDB computes
   it exactly in HUGEINT; Postgres, MySQL and H2 divide a widened dividend natively.
+- A product of quotients, `(a / b) * (c / e)`, is computed as one quotient, `(a * c) / (b * e)`,
+  rounded once at the product's scale (Postgres keeps only about 20 significant digits in a
+  quotient). A windowed `AVG` divides its sum as computed and rounds once. Windows run on H2 too
+  (Calcite's stock H2 dialect evaluates them itself and its casts truncate). On DuckDB, `HAVING`
+  and window functions over quotients, means and deviations run; a mean of a quotient computed
+  below the aggregate (`AVG(d / 3)`) reads the sum at the places DuckDB computed; the variance
+  under `STDDEV_*` is a DOUBLE quotient of its exact parts, so a small variance keeps its digits;
+  a DOUBLE cast to a DECIMAL is rounded half away from zero first.
+- Known: a variance of a quotient (`VAR_POP(d / 3)`) can differ in the last places of its scale.
+  Calcite squares the quotient cast to its type but sums it as computed, and Postgres, MySQL and
+  H2 compute it with more places, so a one-row `VAR_POP(d / 3)` gives 0.0000000000001 there, not
+  0. DuckDB uses Calcite's type for both.
 - Known errors, never wrong values: on MySQL / MariaDB, `ROUND` of a DOUBLE expression that is not
   a column or literal fails at more than 12 places, or from about 8.3 × 10^34; `ROUND` of a value
   below 10^-13 to more than 12 places fails. On DuckDB, `ROUND` of a value below 10^-20 to 20 or
@@ -752,11 +764,7 @@ raw `executeSql` included:
   integer digits (19 before this change).
   `AVG` of a floating-point argument stays floating-point. `STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`
   and `VAR_SAMP`, which Calcite computes from the same mean, keep their fractions too
-  (`STDDEV_POP` of 1, 2, 2, 2 is `0.433013`). DuckDB divides the DECIMAL sum by the count in
-  `DOUBLE`, so there a mean of large BIGINTs or wide DECIMALs is good to about 16 significant
-  digits. The same applies to variance and standard deviation, which Calcite computes as sums of
-  squares, so on DuckDB they lose precision when the values are large and close together
-  (`VAR_POP` of 3000000000 … 3000000003 gives `0`, not `1.25`). A Calcite connection you open yourself over
+  (`STDDEV_POP` of 1, 2, 2, 2 is `0.433013`). A Calcite connection you open yourself over
   `OssieSchemaFactory` (your own `model.json`) gets this, and the 38-digit DECIMALs, only with the
   connection property `typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE`
   (`OssieSchemaFactory.connectionProperties`); without it, queries on a `0.3.0.dev0` document

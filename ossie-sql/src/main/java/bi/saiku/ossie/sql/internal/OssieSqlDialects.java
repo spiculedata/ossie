@@ -141,7 +141,9 @@ public final class OssieSqlDialects {
 
     /**
      * H2 with its default DEFAULT_NULL_ORDERING=LOW; {@code FLOOR(d TO unit)} as H2's DATE_TRUNC; a
-     * bind parameter in a select list cast to VARCHAR ({@link #castSelectedParameter}).
+     * bind parameter in a select list cast to VARCHAR ({@link #castSelectedParameter}); window
+     * functions run on H2 (Calcite's stock H2 dialect evaluates them itself, and its casts of the
+     * DECIMAL rows H2 returns drop places: a windowed {@code SUM(d / 3)} of 0.02 was 0.0066666666666).
      */
     public static final SqlDialect H2 =
             new H2SqlDialect(H2SqlDialect.DEFAULT_CONTEXT
@@ -150,6 +152,11 @@ public final class OssieSqlDialects {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
                     return ArithmeticUnparse.prepare(NumericUnparse.h2Prepare(super.prepareUnparse(rex)), Style.H2);
+                }
+
+                @Override
+                public boolean supportsWindowFunctions() {
+                    return true;
                 }
 
                 @Override
@@ -169,7 +176,7 @@ public final class OssieSqlDialects {
      * against division by zero ({@link DivisionGuard#guardQuotient}).
      */
     private static RexNode duckDbArithmetic(RexNode original) {
-        RexNode rex = DuckDbWorkingScale.widen(original);
+        RexNode rex = DuckDbWorkingScale.widen(WindowAverage.unrounded(original));
         RexNode numeric = NumericUnparse.duckDbPrepare(rex);
         if (numeric == rex) return ArithmeticUnparse.prepare(rex, Style.DUCKDB);
         if (rex.getKind() == SqlKind.DIVIDE) return DivisionGuard.guardQuotient((RexCall) rex, numeric);
@@ -264,13 +271,19 @@ public final class OssieSqlDialects {
 
     /**
      * Legacy documents on H2: what Calcite's auto-detection builds ({@link SqlDialectFactoryImpl}),
-     * with {@code LIKE} written without a default escape.
+     * with {@code LIKE} written without a default escape and window functions run on H2, as {@link
+     * #H2}.
      */
     static SqlDialect legacyH2(DatabaseMetaData metaData) {
         return new H2SqlDialect(SqlDialects.createContext(metaData)) {
             @Override
             public RexNode prepareUnparse(RexNode rex) {
                 return ArithmeticUnparse.prepare(NumericUnparse.h2Prepare(super.prepareUnparse(rex)), Style.H2);
+            }
+
+            @Override
+            public boolean supportsWindowFunctions() {
+                return true;
             }
 
             @Override

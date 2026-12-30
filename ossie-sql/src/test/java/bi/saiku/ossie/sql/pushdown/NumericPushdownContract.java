@@ -97,6 +97,11 @@ public abstract class NumericPushdownContract {
               primary_key: [id]
               fields:
               - {name: id, expression: {sql: "id"}}
+            - name: npw
+              source: npw
+              primary_key: [id]
+              fields:
+              - {name: id, expression: {sql: "id"}}
             - name: npz
               source: npz
               primary_key: [id]
@@ -157,6 +162,12 @@ public abstract class NumericPushdownContract {
                   expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
               - name: npv
                 source: npv
+                primary_key: [id]
+                fields:
+                - name: id
+                  expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
+              - name: npw
+                source: npw
                 primary_key: [id]
                 fields:
                 - name: id
@@ -248,6 +259,11 @@ public abstract class NumericPushdownContract {
             st.execute("INSERT INTO npv VALUES (1, 'a', 1.00, 0.000001, 1), (2, 'a', -1.00, -0.000001, -2),"
                     + " (3, 'a', 2.50, 0.000002, 3), (4, 'b', -2.50, 0.333333, -7), (5, 'b', 276.17, -0.000003, 5),"
                     + " (6, 'b', 0.05, 0.000005, 0)");
+            st.execute("DROP TABLE IF EXISTS npw");
+            st.execute("CREATE TABLE npw (id INT, g VARCHAR(2), d DECIMAL(10,2), f DECIMAL(10,6))");
+            st.execute("INSERT INTO npw VALUES (1, 'a', 0.02, 0.000001), (2, 'a', 0.03, -0.000001),"
+                    + " (3, 'a', NULL, 0.000002), (4, 'b', 276.17, 0.333333), (5, 'b', -2.50, 0.000005),"
+                    + " (6, 'b', 1.00, 0.000000), (7, 'c', 5.00, 0.100000)");
             st.execute("DROP TABLE IF EXISTS npz");
             st.execute("CREATE TABLE npz (id INT, a DECIMAL(10,2), b DECIMAL(10,2))");
             st.execute("INSERT INTO npz VALUES (1, 6.00, 3.00), (2, 5.00, 0.00), (3, 1.00, 2.00)");
@@ -661,6 +677,199 @@ public abstract class NumericPushdownContract {
             }
         }
         assertEquals(List.of(), wrong, version);
+    }
+
+    /**
+     * Quotients read by {@code HAVING}, by window aggregates, by products and by variances, on
+     * table {@code npw}: each runs on every path and gives the exact value rounded once at the
+     * scale the result is declared with ({@link #EXACT_ONCE}), or, for a variance of a quotient,
+     * within the rounding of the quotient at its declared scale ({@link #TYPED_OPERANDS}).
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void havingWindowsAndProductsOverQuotientsAreExact(String version) throws Exception {
+        String doc = doc(version);
+        List<String> wrong = new ArrayList<>();
+        try (OssieEngine engine = engine(doc);
+                Connection viaEngine = engine.openConnection();
+                Connection viaFactory = DriverManager.getConnection(factoryUrl(doc))) {
+            for (Connection c : List.of(viaEngine, viaFactory)) {
+                String path = c == viaEngine ? " (openConnection)" : " (factory)";
+                for (java.util.Map.Entry<String, List<String>> e : EXACT_ONCE.entrySet()) {
+                    compareAtDeclaredScale(e.getKey() + path, e.getValue(), c, e.getKey(), wrong, Slack.NONE);
+                }
+                for (java.util.Map.Entry<String, List<String>> e : ROUNDED_ROWS.entrySet()) {
+                    compareAtDeclaredScale(e.getKey() + path, e.getValue(), c, e.getKey(), wrong, Slack.ROW_HALVES);
+                }
+                for (java.util.Map.Entry<String, List<String>> e : TYPED_OPERANDS.entrySet()) {
+                    compareAtDeclaredScale(e.getKey() + path, e.getValue(), c, e.getKey(), wrong, Slack.TYPED);
+                }
+                for (java.util.Map.Entry<String, List<String>> e : HAVING.entrySet()) {
+                    List<String> keys = new ArrayList<>();
+                    try (Statement st = c.createStatement();
+                            ResultSet rs = st.executeQuery(e.getKey())) {
+                        while (rs.next()) keys.add(rs.getString(1));
+                    } catch (SQLException x) {
+                        keys.add("ERROR " + rootMessage(x));
+                    }
+                    if (!keys.equals(e.getValue())) wrong.add(e.getKey() + path + " gave " + keys);
+                }
+            }
+        }
+        assertEquals(List.of(), wrong, version);
+    }
+
+    private static final String W_GROUPS = " FROM \"npw\" GROUP BY \"g\" ORDER BY \"g\"";
+
+    private static final String W_ROWS = " FROM \"npw\" ORDER BY \"id\"";
+
+    /** Exact values, to more places than any declared scale. */
+    private static final java.util.Map<String, List<String>> EXACT_ONCE = java.util.Map.of(
+            "SELECT \"g\", AVG(\"d\" / 3)" + W_GROUPS,
+            List.of(
+                    "0.008333333333333333333333333333333",
+                    "30.518888888888888888888888888888889",
+                    "1.666666666666666666666666666666667"),
+            "SELECT \"g\", STDDEV_SAMP(\"f\")" + W_GROUPS,
+            List.of("0.000001527525231651946668862682", "0.192448453920350665240961917017", "null"),
+            "SELECT \"g\", STDDEV_POP(\"d\")" + W_GROUPS,
+            List.of("0.005", "130.549159663664204257488601960903", "0"),
+            "SELECT \"id\", SUM(\"d\" / 3) OVER (ORDER BY \"id\" ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)" + W_ROWS,
+            List.of(
+                    "0.006666666666666666666666666666667",
+                    "0.016666666666666666666666666666667",
+                    "0.01",
+                    "92.056666666666666666666666666666667",
+                    "91.223333333333333333333333333333333",
+                    "-0.5",
+                    "2"),
+            "SELECT \"id\", STDDEV_POP(\"d\") OVER (PARTITION BY \"g\")" + W_ROWS,
+            List.of(
+                    "0.005",
+                    "0.005",
+                    "0.005",
+                    "130.549159663664204257488601960903",
+                    "130.549159663664204257488601960903",
+                    "130.549159663664204257488601960903",
+                    "0"),
+            "SELECT \"id\", AVG(\"d\" / 7) OVER (PARTITION BY \"g\")" + W_ROWS,
+            List.of(
+                    "0.003571428571428571428571428571429",
+                    "0.003571428571428571428571428571429",
+                    "0.003571428571428571428571428571429",
+                    "13.079523809523809523809523809523810",
+                    "13.079523809523809523809523809523810",
+                    "13.079523809523809523809523809523810",
+                    "0.714285714285714285714285714285714"),
+            "SELECT \"g\", AVG(\"d\") FROM \"npw\" GROUP BY \"g\" HAVING AVG(\"d\") >= 0.5 ORDER BY \"g\"",
+            List.of("91.556666666666666666666666666666667", "5"),
+            "SELECT \"id\", (\"d\" / 3) * (\"d\" / 7)" + W_ROWS,
+            List.of(
+                    "0.000019047619047619047619047619",
+                    "0.000042857142857142857142857143",
+                    "null",
+                    "3631.898519047619047619047619047619",
+                    "0.297619047619047619047619047619",
+                    "0.047619047619047619047619047619",
+                    "1.190476190476190476190476190476"));
+
+    /**
+     * Exact values of sums of products of quotients. A product of quotients has a declared scale, and
+     * a warehouse that rounds each row's product there (DuckDB) sums values that are each within half
+     * a unit, so the sum of a group's (at most three) rows is within 1.5 units of the exact sum; one
+     * that keeps more places is closer.
+     */
+    private static final java.util.Map<String, List<String>> ROUNDED_ROWS = java.util.Map.of(
+            "SELECT \"g\", SUM((\"d\" / 3) * (\"d\" / 7))" + W_GROUPS,
+            List.of(
+                    "0.000061904761904761904761904762",
+                    "3632.243757142857142857142857142857",
+                    "1.190476190476190476190476190476"));
+
+    /**
+     * Exact values of variances of a quotient. Calcite squares the quotient cast to its type and sums
+     * it as it is, so where a warehouse computes the quotient with more places the two differ in the
+     * last places of the variance's scale.
+     */
+    private static final java.util.Map<String, List<String>> TYPED_OPERANDS = java.util.Map.of(
+            "SELECT \"g\", VAR_POP(\"d\" / 3)" + W_GROUPS,
+            List.of("0.000002777777777777777777777778", "1893.675898765432098765432098765432", "0"),
+            "SELECT \"g\", VAR_SAMP(\"d\" / 3)" + W_GROUPS,
+            List.of("0.000005555555555555555555555556", "2840.513848148148148148148148148148", "null"),
+            "SELECT \"g\", STDDEV_SAMP(\"d\" / 3)" + W_GROUPS,
+            List.of("0.002357022603955158414669481207", "53.296471254184813507992196425682", "null"));
+
+    /** Groups kept by {@code HAVING} over means, deviations and quotients. */
+    private static final java.util.Map<String, List<String>> HAVING = java.util.Map.of(
+            "SELECT \"g\" FROM \"npw\" GROUP BY \"g\" HAVING AVG(\"d\") >= 0.5 ORDER BY \"g\"",
+            List.of("b", "c"),
+            "SELECT \"g\" FROM \"npw\" GROUP BY \"g\" HAVING STDDEV_POP(\"d\") >= 0 ORDER BY \"g\"",
+            List.of("a", "b", "c"),
+            "SELECT \"g\" FROM \"npw\" GROUP BY \"g\" HAVING VAR_SAMP(\"d\") IS NULL ORDER BY \"g\"",
+            List.of("c"),
+            "SELECT \"g\" FROM \"npw\" GROUP BY \"g\" HAVING AVG(\"d\" / 3) > 0.3 ORDER BY \"g\"",
+            List.of("b", "c"),
+            "SELECT \"g\" FROM \"npw\" GROUP BY \"g\" HAVING STDDEV_SAMP(\"f\") > 0.0000015 ORDER BY \"g\"",
+            List.of("a", "b"));
+
+    /**
+     * Column 2 of {@code sql}, at the scale its metadata declares, against {@code exact} rounded
+     * half up at that scale; with {@link Slack#ROW_HALVES}, within 1.5 units of that scale (half a unit for each of at most
+     * three rows); with
+     * {@link Slack#TYPED}, within half a unit of that scale and 1e-9, or a
+     * relative 1e-9 (the rounding of quotients at their declared scales, which a product carries).
+     */
+    private static void compareAtDeclaredScale(
+            String what, List<String> exact, Connection c, String sql, List<String> wrong, Slack slack) {
+        List<String> got = new ArrayList<>();
+        boolean same;
+        try (Statement st = c.createStatement();
+                ResultSet rs = st.executeQuery(sql)) {
+            int scale = rs.getMetaData().getScale(2);
+            boolean decimal = rs.getMetaData().getColumnType(2) == java.sql.Types.DECIMAL;
+            List<BigDecimal> values = new ArrayList<>();
+            while (rs.next()) {
+                Object o = rs.getObject(2);
+                values.add(o == null ? null : new BigDecimal(o.toString()));
+                got.add(String.valueOf(o));
+            }
+            same = values.size() == exact.size();
+            for (int k = 0; same && k < values.size(); k++) {
+                BigDecimal value = values.get(k);
+                if (exact.get(k).equals("null") || value == null) {
+                    same = exact.get(k).equals("null") && value == null;
+                    continue;
+                }
+                BigDecimal expected = new BigDecimal(exact.get(k));
+                if (slack == Slack.ROW_HALVES && decimal) {
+                    same = value.subtract(expected).abs().compareTo(new BigDecimal("1.5").movePointLeft(scale)) <= 0;
+                } else if (slack == Slack.TYPED) {
+                    BigDecimal error = value.subtract(expected).abs();
+                    BigDecimal halfUnit = decimal ? new BigDecimal("0.5").movePointLeft(scale) : BigDecimal.ZERO;
+                    same = error.compareTo(halfUnit.add(new BigDecimal("1e-9"))) <= 0
+                            || error.compareTo(expected.abs().multiply(new BigDecimal("1e-9"))) <= 0;
+                } else if (decimal) {
+                    same = value.setScale(scale, java.math.RoundingMode.HALF_UP)
+                                    .compareTo(expected.setScale(scale, java.math.RoundingMode.HALF_UP))
+                            == 0;
+                } else {
+                    same = value.subtract(expected)
+                                    .abs()
+                                    .compareTo(expected.abs().multiply(new BigDecimal("1e-12")))
+                            <= 0;
+                }
+            }
+            if (!same) wrong.add(what + " gave " + got + " at scale " + scale);
+        } catch (SQLException x) {
+            wrong.add(what + " failed: " + rootMessage(x));
+        }
+    }
+
+    /** How far from the exact value, at the declared scale, a result may be. */
+    private enum Slack {
+        NONE,
+        ROW_HALVES,
+        TYPED
     }
 
     private static List<Object> column(Connection c, String sql) throws SQLException {
