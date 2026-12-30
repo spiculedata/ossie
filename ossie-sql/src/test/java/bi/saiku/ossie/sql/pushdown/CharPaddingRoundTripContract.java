@@ -17,7 +17,9 @@ import java.util.List;
  *
  * <p>A CHAR column keeps its pad where the warehouse stores one: H2 and Postgres. MySQL CHAR columns
  * are exposed as VARCHAR (MySQL strips the pad when reading them) and DuckDB has no CHAR type, so
- * their values have no pad to keep.
+ * their values have no pad to keep. A CHAR value converted to VARCHAR, explicitly or by Calcite
+ * (a CASE of CHAR and VARCHAR branches), loses its pad, as on Postgres; see {@code
+ * CharKeyRoundTripContract}.
  */
 public abstract class CharPaddingRoundTripContract extends ExpressionRoundTripContract {
 
@@ -62,9 +64,10 @@ public abstract class CharPaddingRoundTripContract extends ExpressionRoundTripCo
                 new Case("UPPER(c) || '|'", padded ? "AB   |" : "AB|"),
                 new Case("POSITION(' ' IN c)", padded ? 3 : 0),
                 new Case("SUBSTRING(c FROM 3)", padded ? "   " : ""),
-                new Case("CAST(c AS VARCHAR(5)) || '|'", padded ? "ab   |" : "ab|"),
+                // converting a CHAR value to VARCHAR drops its pad (CharComparison), as on Postgres
+                new Case("CAST(c AS VARCHAR(5)) || '|'", "ab|"),
                 new Case("COALESCE(c, 'x') || '|'", padded ? "ab   |" : "ab|"),
-                new Case("CASE WHEN n < 0 THEN c ELSE s END || '|'", padded ? "ab   |" : "ab|"),
+                new Case("CASE WHEN n < 0 THEN c ELSE s END || '|'", "ab|"),
                 new Case("TRIM(c) || '|'", "ab|"),
                 new Case("CASE WHEN c = 'ab' THEN 1 ELSE 0 END", 1)));
         if (hasCharLength()) {

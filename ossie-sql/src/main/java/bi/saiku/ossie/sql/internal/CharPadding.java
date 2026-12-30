@@ -94,7 +94,8 @@ final class CharPadding {
     static RexNode prepare(RexNode rex) {
         if (rex.getClass() != RexCall.class) return rex;
         RexCall call = (RexCall) rex;
-        if (call.getOperator() == RPAD || KEEP_OPERANDS.contains(call.getKind())) return rex;
+        if (call.getOperator() == RPAD || call.getOperator() == CharComparison.RTRIM) return rex;
+        if (KEEP_OPERANDS.contains(call.getKind())) return rex;
         List<RexNode> operands = new ArrayList<>(call.getOperands());
         boolean changed = false;
         for (int i = 0; i < operands.size(); i++) {

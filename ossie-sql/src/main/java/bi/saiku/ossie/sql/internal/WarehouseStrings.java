@@ -42,6 +42,6 @@ final class WarehouseStrings {
 
     /** The dialect's {@code prepareUnparse} step for {@code engine}: {@code rex} as it is to be written. */
     static RexNode prepare(RexNode rex, TargetEngine engine) {
-        return engine == TargetEngine.OTHER ? rex : CharPadding.prepare(rex);
+        return engine == TargetEngine.OTHER ? rex : CharPadding.prepare(CharComparison.prepare(rex));
     }
 }
