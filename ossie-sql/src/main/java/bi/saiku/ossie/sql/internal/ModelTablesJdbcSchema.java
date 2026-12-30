@@ -35,6 +35,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
     private final Set<String> modelTables;
     private final boolean requiresOssieTypeSystem;
     private final boolean charAsVarchar;
+    private final boolean castsClampDecimals;
     private final Lookup<Table> tables = new ModelTablesLookup();
 
     private ModelTablesJdbcSchema(
@@ -43,11 +44,13 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             JdbcConvention convention,
             Set<String> modelTables,
             boolean requiresOssieTypeSystem,
-            boolean charAsVarchar) {
+            boolean charAsVarchar,
+            boolean castsClampDecimals) {
         super(dataSource, dialect, convention, null, null);
         this.modelTables = modelTables;
         this.requiresOssieTypeSystem = requiresOssieTypeSystem;
         this.charAsVarchar = charAsVarchar;
+        this.castsClampDecimals = castsClampDecimals;
     }
 
     /**
@@ -77,7 +80,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
                 convention,
                 sourceTables(model),
                 PortableExpressions.usesOssieSemantics(documentVersion),
-                WarehouseTable.exposesCharAsVarchar(engine));
+                WarehouseTable.exposesCharAsVarchar(engine),
+                WarehouseTable.castsClampDecimals(engine));
     }
 
     /** The lower-cased source table names of the model's datasets. */
@@ -108,7 +112,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             if (!isModelTable(name)) return null;
             Table table = ModelTablesJdbcSchema.super.tables().get(name);
             return table instanceof TranslatableTable jdbcTable
-                    ? new WarehouseTable(jdbcTable, requiresOssieTypeSystem, charAsVarchar)
+                    ? new WarehouseTable(jdbcTable, requiresOssieTypeSystem, charAsVarchar, castsClampDecimals)
                     : table;
         }
 

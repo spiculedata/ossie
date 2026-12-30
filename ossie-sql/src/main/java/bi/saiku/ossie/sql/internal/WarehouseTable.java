@@ -5,6 +5,7 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import org.apache.calcite.adapter.jdbc.JdbcTable;
 import org.apache.calcite.config.CalciteConnectionConfig;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.rel.RelNode;
@@ -41,23 +42,39 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * trailing spaces, as MySQL returns them. Other warehouses keep {@code CHAR}, whose padded
  * literals they compare as {@code CHAR}: Postgres and H2 ignore trailing spaces there, and H2
  * would not match an IN list of unpadded values with a {@code CHAR} column at all.
+ *
+ * <p>DECIMAL columns keep the precision the warehouse declares, up to the connection's limit
+ * ({@link WarehouseDecimals}).
  */
 final class WarehouseTable implements TranslatableTable, Wrapper {
 
     private final TranslatableTable table;
     private final boolean requiresOssieTypeSystem;
     private final boolean charAsVarchar;
+    private final boolean castsClampDecimals;
 
     /**
      * @param table the warehouse's JDBC table
      * @param requiresOssieTypeSystem whether the document needs {@link OssieTypeSystem} on the
      *     connection ({@code 0.3.0.dev0})
      * @param charAsVarchar whether {@code CHAR(n)} columns are exposed as {@code VARCHAR(n)}
+     * @param castsClampDecimals whether the warehouse's {@code CAST} to a narrower DECIMAL clamps
+     *     the value instead of failing ({@link #castsClampDecimals(TargetEngine)})
      */
-    WarehouseTable(TranslatableTable table, boolean requiresOssieTypeSystem, boolean charAsVarchar) {
+    WarehouseTable(
+            TranslatableTable table,
+            boolean requiresOssieTypeSystem,
+            boolean charAsVarchar,
+            boolean castsClampDecimals) {
         this.table = table;
         this.requiresOssieTypeSystem = requiresOssieTypeSystem;
         this.charAsVarchar = charAsVarchar;
+        this.castsClampDecimals = castsClampDecimals;
+    }
+
+    /** Whether {@code engine}'s {@code CAST} to a narrower DECIMAL clamps instead of failing (MySQL). */
+    static boolean castsClampDecimals(TargetEngine engine) {
+        return engine == TargetEngine.MYSQL;
     }
 
     /** Whether tables of {@code engine} expose {@code CHAR(n)} columns as {@code VARCHAR(n)}. */
@@ -73,7 +90,17 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
                     + " (see OssieSchemaFactory.connectionProperties); without it AVG and DECIMAL results would"
                     + " differ from OssieEngine's");
         }
-        RelDataType rowType = table.getRowType(typeFactory);
+        RelDataType rowType;
+        try {
+            rowType = table.getRowType(typeFactory);
+        } catch (RuntimeException e) {
+            // Calcite 1.41 itself rejects a DECIMAL column without a precision
+            if (table instanceof JdbcTable jdbcTable) throw WarehouseDecimals.explain(e, jdbcTable, typeFactory);
+            throw e;
+        }
+        if (table instanceof JdbcTable jdbcTable) {
+            rowType = WarehouseDecimals.exact(rowType, jdbcTable, typeFactory, castsClampDecimals);
+        }
         return charAsVarchar ? withCharAsVarchar(rowType, typeFactory) : rowType;
     }
 
