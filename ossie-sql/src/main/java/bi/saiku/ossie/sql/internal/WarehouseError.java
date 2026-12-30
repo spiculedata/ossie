@@ -1,0 +1,128 @@
+/*
+ *   Copyright 2026 Spicule Ltd
+ *   Apache License, Version 2.0.
+ */
+package bi.saiku.ossie.sql.internal;
+
+import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import org.apache.calcite.sql.SqlBasicTypeNameSpec;
+import org.apache.calcite.sql.SqlCall;
+import org.apache.calcite.sql.SqlDataTypeSpec;
+import org.apache.calcite.sql.SqlFunction;
+import org.apache.calcite.sql.SqlFunctionCategory;
+import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.SqlLiteral;
+import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlWriter;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.sql.parser.SqlParserPos;
+import org.apache.calcite.sql.type.OperandTypes;
+import org.apache.calcite.sql.type.ReturnTypes;
+import org.apache.calcite.sql.type.SqlTypeName;
+
+/**
+ * An expression that makes the warehouse fail the statement, with a message, when it is evaluated:
+ * the pushed-down form of an operation whose Calcite (standard SQL) result is an error but which the
+ * warehouse would answer with a value.
+ *
+ * <p>Operands: the message (a character literal) and a value appended to it. The value must be
+ * non-NULL wherever the expression is evaluated (NULL would make the message, and the expression,
+ * NULL); it also keeps the expression from being constant, so a warehouse that folds constants while
+ * planning does not fail a statement whose branch is never taken.
+ *
+ * <ul>
+ *   <li>MySQL has no function that raises an error. {@code (-9223372036854775807 -
+ *       CHAR_LENGTH(CONCAT(message, value)))} overflows BIGINT, and MySQL's error quotes the
+ *       expression, message included.
+ *   <li>DuckDB: {@code error(message || CAST(value AS VARCHAR))}.
+ *   <li>H2 has no such function either: {@code CAST(message || CAST(value AS VARCHAR) AS INTEGER)}
+ *       fails with a conversion error that quotes the message.
+ * </ul>
+ */
+final class WarehouseError {
+
+    private static final SqlParserPos POS = SqlParserPos.ZERO;
+
+    private static final SqlFunction MYSQL = new ErrorFunction() {
+        @Override
+        public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+            SqlWriter.Frame difference = writer.startList("(", ")");
+            writer.literal("-9223372036854775807");
+            writer.sep("-");
+            SqlWriter.Frame length = writer.startFunCall("CHAR_LENGTH");
+            SqlWriter.Frame concat = writer.startFunCall("CONCAT");
+            call.operand(0).unparse(writer, 0, 0);
+            writer.sep(",", true);
+            call.operand(1).unparse(writer, 0, 0);
+            writer.endFunCall(concat);
+            writer.endFunCall(length);
+            writer.endList(difference);
+        }
+    };
+
+    private static final SqlFunction DUCKDB = new ErrorFunction() {
+        @Override
+        public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+            SqlWriter.Frame error = writer.startFunCall("ERROR");
+            message(call).unparse(writer, 0, 0);
+            writer.endFunCall(error);
+        }
+    };
+
+    private static final SqlFunction H2 = new ErrorFunction() {
+        @Override
+        public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+            cast(message(call), SqlTypeName.INTEGER).unparse(writer, leftPrec, rightPrec);
+        }
+    };
+
+    private WarehouseError() {}
+
+    /**
+     * The expression that fails on {@code engine} with {@code message} followed by {@code value}.
+     *
+     * @throws IllegalArgumentException for an engine without one (Postgres reports these errors
+     *     itself; other warehouses are not rewritten)
+     */
+    static SqlCall call(TargetEngine engine, String message, SqlNode value) {
+        return function(engine).createCall(POS, SqlLiteral.createCharString(message, POS), value);
+    }
+
+    /** The error function for {@code engine}, for use in a RexCall or a SqlCall. */
+    static SqlFunction function(TargetEngine engine) {
+        return switch (engine) {
+            case MYSQL -> MYSQL;
+            case DUCKDB -> DUCKDB;
+            case H2 -> H2;
+            default -> throw new IllegalArgumentException("No error expression for " + engine);
+        };
+    }
+
+    /** {@code message || CAST(value AS VARCHAR)}. */
+    private static SqlNode message(SqlCall call) {
+        return SqlStdOperatorTable.CONCAT.createCall(POS, call.operand(0), cast(call.operand(1), SqlTypeName.VARCHAR));
+    }
+
+    private static SqlNode cast(SqlNode value, SqlTypeName type) {
+        SqlDataTypeSpec spec = new SqlDataTypeSpec(new SqlBasicTypeNameSpec(type, POS), POS);
+        return SqlStdOperatorTable.CAST.createCall(POS, value, spec);
+    }
+
+    /** A function that has no result of its own: it is never evaluated by Calcite, only unparsed. */
+    private abstract static class ErrorFunction extends SqlFunction {
+        ErrorFunction() {
+            super(
+                    "OSSIE_WAREHOUSE_ERROR",
+                    SqlKind.OTHER_FUNCTION,
+                    ReturnTypes.ARG1_NULLABLE,
+                    null,
+                    OperandTypes.ANY_ANY,
+                    SqlFunctionCategory.SYSTEM);
+        }
+
+        @Override
+        public boolean isDeterministic() {
+            return false;
+        }
+    }
+}

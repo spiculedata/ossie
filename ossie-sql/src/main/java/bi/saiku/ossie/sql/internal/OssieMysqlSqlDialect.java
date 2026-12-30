@@ -4,6 +4,7 @@
  */
 package bi.saiku.ossie.sql.internal;
 
+import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
@@ -51,6 +52,9 @@ import org.slf4j.LoggerFactory;
  * ({@link LikeEscapeUnparse}): MySQL's default {@code LIKE} escape is a backslash. With {@code
  * NO_BACKSLASH_ESCAPES} it has none (and rejects {@code ESCAPE ''}), so the {@code LIKE} is left as
  * is.
+ *
+ * <p>String operations whose MySQL result differs from Calcite's, such as {@code SUBSTRING} with a
+ * start of zero or less, are written by {@link WarehouseStrings}.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -111,6 +115,7 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
                     .unparse(writer, leftPrec, rightPrec);
             return;
         }
+        if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.MYSQL)) return;
         if (backslashEscapes && LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
         super.unparseCall(writer, call, leftPrec, rightPrec);
     }

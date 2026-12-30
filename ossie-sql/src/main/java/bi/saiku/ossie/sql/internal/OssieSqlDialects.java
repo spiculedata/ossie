@@ -63,13 +63,17 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * <p>The other dialects are used for {@code 0.3.0.dev0} documents only ({@link
  * PortableExpressions#usesOssieSemantics}), where every expression is OSSIE_SQL_2026. A legacy
  * document of any version keeps the dialects it had before (Calcite's Postgres dialect for DuckDB,
- * Calcite's auto-detection otherwise) and its SQL pushes down unchanged, MySQL's string literals
- * and {@code LIKE} apart.
+ * Calcite's auto-detection otherwise) and its SQL pushes down unchanged, MySQL's string literals,
+ * {@code LIKE} and the string operations of {@link WarehouseStrings} apart.
  *
  * <p>On Postgres, H2 and MySQL, for documents of every version, a {@code LIKE} without {@code
  * ESCAPE} is written with {@code ESCAPE ''} ({@link LikeEscapeUnparse}): those warehouses read a
  * backslash in the pattern as an escape by default, where Calcite's {@code LIKE} has no escape
  * character. DuckDB has none by default either.
+ *
+ * <p>On H2, DuckDB and MySQL, for documents of every version, string operations whose native result
+ * differs from Calcite's are written so that the warehouse returns Calcite's value or fails ({@link
+ * WarehouseStrings}).
  */
 public final class OssieSqlDialects {
 
@@ -90,7 +94,25 @@ public final class OssieSqlDialects {
                 public RexNode prepareUnparse(RexNode rex) {
                     return DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex));
                 }
+
+                @Override
+                public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                    if (!WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB))
+                        super.unparseCall(writer, call, leftPrec, rightPrec);
+                }
             };
+
+    /**
+     * DuckDB for legacy documents: Calcite's Postgres dialect, as before, with the string semantics
+     * of {@link WarehouseStrings}.
+     */
+    static final SqlDialect LEGACY_DUCKDB = new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT) {
+        @Override
+        public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+            if (!WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB))
+                super.unparseCall(writer, call, leftPrec, rightPrec);
+        }
+    };
 
     /**
      * H2 with its default DEFAULT_NULL_ORDERING=LOW; {@code FLOOR(d TO unit)} as H2's DATE_TRUNC; a
@@ -103,6 +125,7 @@ public final class OssieSqlDialects {
                 @Override
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                     if (DatetimeFloorUnparse.h2(writer, call)) return;
+                    if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.H2)) return;
                     if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
                     super.unparseCall(writer, castSelectedParameter(call), leftPrec, rightPrec);
                 }
@@ -118,7 +141,7 @@ public final class OssieSqlDialects {
         TargetEngine engine = TargetEngine.fromJdbcUrl(jdbcUrl);
         if (!PortableExpressions.usesOssieSemantics(documentVersion)) {
             return switch (engine) {
-                case DUCKDB -> metaData -> PostgresqlSqlDialect.DEFAULT;
+                case DUCKDB -> metaData -> LEGACY_DUCKDB;
                 case MYSQL -> OssieMysqlSqlDialect::create;
                 case POSTGRES -> OssieSqlDialects::legacyPostgres;
                 case H2 -> OssieSqlDialects::legacyH2;
@@ -202,6 +225,7 @@ public final class OssieSqlDialects {
         return new H2SqlDialect(SqlDialects.createContext(metaData)) {
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.H2)) return;
                 if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))
                     super.unparseCall(writer, call, leftPrec, rightPrec);
             }
