@@ -5,17 +5,15 @@
 package bi.saiku.ossie.sql.pushdown;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import bi.saiku.ossie.sql.internal.OssieSchemaFactory;
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.Properties;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -37,11 +35,11 @@ class DuckDbWideDecimalTest extends WideDecimalContract {
     }
 
     /**
-     * A column whose scale exceeds a connection's 19 digits fails with an error that names its type
-     * once ({@code DECIMAL(38,30)}: DuckDB's type name already carries the precision and scale).
+     * A column whose scale exceeds Calcite's default 19 digits is read exactly: every Ossie connection
+     * allows 38 (#35).
      */
     @Test
-    void scaleBeyondTheConnectionFailsNamingTheTypeOnce() throws Exception {
+    void aScaleOfThirtyDigitsIsReadExactly() throws Exception {
         execute(
                 "DROP TABLE IF EXISTS wds",
                 "CREATE TABLE wds (id INT, s DECIMAL(38, 30))",
@@ -58,12 +56,13 @@ class DuckDbWideDecimalTest extends WideDecimalContract {
                     - name: id
                       expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
                 """;
-        try (Connection c = DriverManager.getConnection(factoryUrl(doc), new Properties());
+        try (Connection c = DriverManager.getConnection(
+                        factoryUrl(doc), OssieSchemaFactory.connectionProperties("0.2.0.dev0"));
                 Statement st = c.createStatement()) {
-            SQLException e = assertThrows(SQLException.class, () -> st.executeQuery("SELECT \"s\" FROM \"wds\""));
-            String message = rootMessage(e);
-            assertTrue(message.contains("Column s of warehouse table wds is DECIMAL(38,30), which"), message);
-            assertFalse(message.contains("(38, 30)"), message);
+            try (ResultSet rs = st.executeQuery("SELECT \"s\" FROM \"wds\"")) {
+                assertTrue(rs.next());
+                assertEquals(0, new BigDecimal("0.5").compareTo(rs.getBigDecimal(1)));
+            }
             try (ResultSet rs = st.executeQuery("SELECT \"id\" FROM \"wds\"")) {
                 assertTrue(rs.next());
                 assertEquals(1, rs.getInt(1));

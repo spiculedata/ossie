@@ -184,7 +184,7 @@ class PostgresWideDecimalTest extends WideDecimalContract {
 
     /**
      * Connections for {@code doc}: the engine's, and factory connections with the properties for
-     * {@code version} and, for a legacy document, with and without the Ossie type system.
+     * {@code version} and, for a legacy document, with the Ossie type system set by hand.
      */
     private List<Connection> connections(OssieEngine engine, String doc, String version) throws Exception {
         List<Connection> connections = new ArrayList<>();
@@ -194,7 +194,6 @@ class PostgresWideDecimalTest extends WideDecimalContract {
             Properties withTypeSystem = new Properties();
             withTypeSystem.setProperty(OssieSchemaFactory.TYPE_SYSTEM_PROPERTY, OssieSchemaFactory.TYPE_SYSTEM);
             connections.add(DriverManager.getConnection(factoryUrl(doc), withTypeSystem));
-            connections.add(DriverManager.getConnection(factoryUrl(doc), new Properties()));
         }
         return connections;
     }
