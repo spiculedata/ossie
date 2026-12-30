@@ -327,10 +327,11 @@ public abstract class ExactDecimalComparisonContract {
 
     /**
      * Windowed STDDEV and VAR, alone and beside AVG, of an INT, a DECIMAL(19, 2) and a DECIMAL(38, 2)
-     * are within one unit at their declared scale (at least six places on 0.3) and must run on a
-     * 0.3 connection. (H2's windows run in Calcite, whose casts truncate, and DuckDB truncates a
-     * DECIMAL cast: each can be one unit low; #43 makes both round.) Calcite expands a windowed variance into sums and counts cast to the variance's type,
-     * which is not a common type that drops places.
+     * are within one unit at their declared scale (at least six places on 0.3) or fail with the clear
+     * "would drop decimal places" error. Calcite writes a windowed variance as sums and counts cast
+     * to fewer places, and no check of the plan can tell those casts from a common type a user's
+     * expression needs ({@link #windowedValuesInACommonTypeFail}), so today they fail on both
+     * versions.
      */
     @ParameterizedTest
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
@@ -384,7 +385,7 @@ public abstract class ExactDecimalComparisonContract {
                             } catch (SQLException | RuntimeException e) {
                                 String m = messages(e);
                                 boolean clear = m.contains("decimal places") || m.contains("cannot type exactly");
-                                if (!legacy || !clear) wrong.add(path + " LOUD " + sql + " -> " + m.split("\n")[0]);
+                                if (!clear) wrong.add(path + " LOUD " + sql + " -> " + m.split("\n")[0]);
                             }
                         }
                     }
@@ -395,14 +396,16 @@ public abstract class ExactDecimalComparisonContract {
     }
 
     /**
-     * Windowed quotients given the common type of a CASE or COALESCE with a DECIMAL(38, 0): no
+     * Windowed quotients and other values with places, given the common type of a CASE or COALESCE
+     * with a DECIMAL(38, 0): no
      * DECIMAL holds both, so each fails with a clear error on every path, as any other quotient
      * does, rather than giving the quotient rounded to a whole number (row 7's mean -0.25 as 0,
-     * -1.5 as -2). Only Calcite's own expansion of a windowed STDDEV or VAR is exempt.
+     * -1.5 as -2), and so do a windowed STDDEV, a DOUBLE cast to a DECIMAL, or a user's quotient
+     * inside a hand-written copy of Calcite's variance, each given that common type.
      */
     @ParameterizedTest
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
-    void windowedQuotientsInACommonTypeFail(String version) throws Exception {
+    void windowedValuesInACommonTypeFail(String version) throws Exception {
         boolean legacy = !version.equals("0.3.0.dev0");
         String doc = legacy ? LEGACY_DOC : CURRENT_DOC;
         List<String> queries = List.of(
@@ -410,7 +413,13 @@ public abstract class ExactDecimalComparisonContract {
                 "SELECT id, COALESCE(k, AVG(s) OVER ()) FROM xc ORDER BY id",
                 "SELECT id, CASE WHEN id > 4 THEN k ELSE s / COUNT(*) OVER () END FROM xc ORDER BY id",
                 "SELECT id, CASE WHEN id > 4 THEN k ELSE s / (COUNT(*) OVER () - 5) END FROM xc ORDER BY id",
-                "SELECT id, CASE WHEN id > 4 THEN k ELSE s / (1 + 0 * COUNT(*) OVER ()) END FROM xc ORDER BY id");
+                "SELECT id, CASE WHEN id > 4 THEN k ELSE s / (1 + 0 * COUNT(*) OVER ()) END FROM xc ORDER BY id",
+                "SELECT id, COALESCE(k, STDDEV_POP(s) OVER () * 2) FROM xc ORDER BY id",
+                "SELECT id, COALESCE(k, STDDEV_POP(s) OVER () * 1) FROM xc ORDER BY id",
+                "SELECT id, COALESCE(k, CAST(SQRT(ABS(s)) AS DECIMAL(10,4)) * 1) FROM xc ORDER BY id",
+                "SELECT id, (CAST(SUM(s * s) OVER () AS DECIMAL(38,8))"
+                        + " - CASE WHEN id > 4 THEN k ELSE s END / COUNT(*) OVER ()) / COUNT(*) OVER ()"
+                        + " FROM xc ORDER BY id");
         List<String> wrong = new ArrayList<>();
         try (OssieEngine engine = OssieEngine.builder()
                         .semanticModelYaml(doc)

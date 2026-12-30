@@ -696,8 +696,9 @@ raw `executeSql` included:
   32 integer digits then fails with the warehouse's overflow error. MySQL and MariaDB are the
   exception: their `CAST` would clamp such a value, so it is sent as `DECIMAL(65, s)`, their
   widest, and the mean comes back exact even though it does not fit the declared type.
-  Windowed `STDDEV` and `VAR` run as their grouped forms do: Calcite writes them as windowed sums
-  and counts cast to the result's type, which is not a common type that drops places.
+  Windowed `STDDEV` and `VAR` (`STDDEV_POP(x) OVER (...)`) fail with the "would drop decimal
+  places" error: Calcite writes them as windowed sums and counts cast to fewer places, and those
+  casts cannot be told from a common type that drops places. The grouped forms run.
   Warehouse DECIMAL columns keep their declared precision, up to the connection's limit. A column
   the connection cannot type exactly (no declared precision, as Postgres `numeric` and H2
   `NUMERIC`; more digits than the limit; a scale above it) fails, naming the column, in any query
