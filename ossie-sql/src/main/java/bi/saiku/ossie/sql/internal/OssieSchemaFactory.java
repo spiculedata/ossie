@@ -77,6 +77,7 @@ public class OssieSchemaFactory implements SchemaFactory {
         // already installed by the time the first query needs it.
         OssieAutoJoinRule.installPlannerHook();
         ReadOnlyTables.install();
+        UntypedColumnUses.install();
         InListConversion.install();
     }
 

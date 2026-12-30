@@ -42,6 +42,11 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * trailing spaces, as MySQL returns them. Other warehouses keep {@code CHAR}, whose padded
  * literals they compare as {@code CHAR}: Postgres and H2 ignore trailing spaces there, and H2
  * would not match an IN list of unpadded values with a {@code CHAR} column at all.
+ *
+ * <p>A column the JDBC adapter types as {@code ANY} is given its type where it is known exactly
+ * ({@link UntypedColumns}): MySQL's {@code TEXT} as {@code VARCHAR}, MySQL's
+ * {@code DECIMAL UNSIGNED} as {@code DECIMAL}. The uses of a column that stays {@code ANY} are
+ * checked by {@link UntypedColumnUses}.
  */
 final class WarehouseTable implements TranslatableTable, Wrapper {
 
@@ -49,6 +54,7 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
     private final boolean requiresOssieTypeSystem;
     private final boolean charAsVarchar;
     private final Map<String, SqlTypeName> columnTypes;
+    private final UntypedColumns untypedColumns;
 
     /**
      * @param table the warehouse's JDBC table
@@ -57,16 +63,20 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
      * @param charAsVarchar whether {@code CHAR(n)} columns are exposed as {@code VARCHAR(n)}
      * @param columnTypes the type of each column (by name) that the JDBC table reads as {@code ANY}
      *     but whose type is known ({@link DuckDbUnsignedColumns})
+     * @param untypedColumns the known types of the columns the JDBC table types as {@code ANY},
+     *     and the warehouse's names of its column types
      */
     WarehouseTable(
             TranslatableTable table,
             boolean requiresOssieTypeSystem,
             boolean charAsVarchar,
-            Map<String, SqlTypeName> columnTypes) {
+            Map<String, SqlTypeName> columnTypes,
+            UntypedColumns untypedColumns) {
         this.table = table;
         this.requiresOssieTypeSystem = requiresOssieTypeSystem;
         this.charAsVarchar = charAsVarchar;
         this.columnTypes = columnTypes;
+        this.untypedColumns = untypedColumns;
     }
 
     /** Whether tables of {@code engine} expose {@code CHAR(n)} columns as {@code VARCHAR(n)}. */
@@ -82,7 +92,7 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
                     + " (see OssieSchemaFactory.connectionProperties); without it AVG and DECIMAL results would"
                     + " differ from OssieEngine's");
         }
-        RelDataType rowType = withColumnTypes(table.getRowType(typeFactory), typeFactory);
+        RelDataType rowType = withKnownTypes(withColumnTypes(table.getRowType(typeFactory), typeFactory), typeFactory);
         return charAsVarchar ? withCharAsVarchar(rowType, typeFactory) : rowType;
     }
 
@@ -99,6 +109,26 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
             builder.add(field.getName(), type);
         }
         return builder.build();
+    }
+
+    /** {@code rowType} with each {@code ANY} column whose type is known given it. */
+    private RelDataType withKnownTypes(RelDataType rowType, RelDataTypeFactory typeFactory) {
+        if (!untypedColumns.hasKnownTypes()) return rowType;
+        RelDataTypeFactory.Builder builder = typeFactory.builder();
+        for (RelDataTypeField field : rowType.getFieldList()) {
+            RelDataType type = field.getType();
+            RelDataType known = type.getSqlTypeName() == SqlTypeName.ANY
+                    ? untypedColumns.typeOf(field.getName(), type, typeFactory)
+                    : null;
+            builder.add(field.getName(), known != null ? known : type);
+        }
+        return builder.build();
+    }
+
+    /** The warehouse's name for {@code column}'s type, or null when it is not known. */
+    @Nullable
+    String warehouseTypeName(String column) {
+        return untypedColumns.typeName(column);
     }
 
     private static RelDataType withCharAsVarchar(RelDataType rowType, RelDataTypeFactory typeFactory) {

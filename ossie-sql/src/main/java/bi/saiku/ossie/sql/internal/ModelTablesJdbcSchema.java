@@ -41,6 +41,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
     private final boolean charAsVarchar;
     private final boolean typesUnsignedColumns;
     private final Map<String, Map<String, SqlTypeName>> unsignedColumns = new ConcurrentHashMap<>();
+    private final TargetEngine engine;
+    private final Map<String, UntypedColumns> untypedColumns = new ConcurrentHashMap<>();
     private final Lookup<Table> tables = new ModelTablesLookup();
 
     private ModelTablesJdbcSchema(
@@ -50,12 +52,14 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             Set<String> modelTables,
             boolean requiresOssieTypeSystem,
             boolean charAsVarchar,
-            boolean typesUnsignedColumns) {
+            boolean typesUnsignedColumns,
+            TargetEngine engine) {
         super(dataSource, dialect, convention, null, null);
         this.modelTables = modelTables;
         this.requiresOssieTypeSystem = requiresOssieTypeSystem;
         this.charAsVarchar = charAsVarchar;
         this.typesUnsignedColumns = typesUnsignedColumns;
+        this.engine = engine;
     }
 
     /**
@@ -67,8 +71,9 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
      * @param documentVersion the Ossie document's {@code version}; a {@code 0.3.0.dev0} document's
      *     tables are read only on connections with {@link OssieTypeSystem}
      * @param engine the warehouse, which decides how {@code CHAR} columns are exposed ({@link
-     *     WarehouseTable#exposesCharAsVarchar}) and, on DuckDB, the types of unsigned columns
-     *     ({@link DuckDbUnsignedColumns})
+     *     WarehouseTable#exposesCharAsVarchar}), on DuckDB the types of unsigned columns ({@link
+     *     DuckDbUnsignedColumns}), and whether the types of columns the JDBC adapter types as {@code
+     *     ANY} are read ({@link UntypedColumns})
      */
     public static ModelTablesJdbcSchema create(
             SchemaPlus parentSchema,
@@ -87,7 +92,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
                 sourceTables(model),
                 PortableExpressions.usesOssieSemantics(documentVersion),
                 WarehouseTable.exposesCharAsVarchar(engine),
-                engine == TargetEngine.DUCKDB);
+                engine == TargetEngine.DUCKDB,
+                engine);
     }
 
     /** The lower-cased source table names of the model's datasets. */
@@ -106,6 +112,15 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
         return name != null && modelTables.contains(fold(name));
     }
 
+    /** The {@link UntypedColumns} of {@code table}, read once per table. */
+    private UntypedColumns untypedColumns(TranslatableTable table) {
+        if (!UntypedColumns.typesColumnsOf(engine) || !(table instanceof JdbcTable jdbcTable)) {
+            return UntypedColumns.NONE;
+        }
+        String key = jdbcTable.jdbcCatalogName + "." + jdbcTable.jdbcSchemaName + "." + jdbcTable.jdbcTableName;
+        return untypedColumns.computeIfAbsent(key, k -> UntypedColumns.of(getDataSource(), jdbcTable, engine));
+    }
+
     @Override
     public Lookup<Table> tables() {
         return tables;
@@ -122,7 +137,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
                     ? unsignedColumns.computeIfAbsent(
                             fold(t.jdbcTableName), k -> DuckDbUnsignedColumns.of(getDataSource(), t))
                     : Map.of();
-            return new WarehouseTable(jdbcTable, requiresOssieTypeSystem, charAsVarchar, columnTypes);
+            return new WarehouseTable(
+                    jdbcTable, requiresOssieTypeSystem, charAsVarchar, columnTypes, untypedColumns(jdbcTable));
         }
 
         @Override
