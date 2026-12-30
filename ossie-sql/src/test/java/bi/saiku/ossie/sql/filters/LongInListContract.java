@@ -225,6 +225,73 @@ public abstract class LongInListContract {
         }
     }
 
+    /** Lists in the expression of a model metric, read through its view (sizes at and past Calcite's threshold). */
+    private static final List<Integer> VIEW_SIZES = List.of(20, 500);
+
+    /**
+     * Model metrics with IN and NOT IN lists in their expressions, read with raw SQL through their
+     * metric views on an engine connection and on a model-URL factory connection, against the same
+     * expression run directly on the warehouse.
+     */
+    @ParameterizedTest
+    @MethodSource("versions")
+    void longInListsInMetricViewsMatchTheWarehouse(String version) throws Exception {
+        Map<String, String> metrics = viewMetrics();
+        String doc = withMetrics(version, metrics);
+        try (OssieEngine engine = OssieEngine.builder()
+                        .semanticModelYaml(doc)
+                        .jdbcUrl(jdbcUrl())
+                        .credentials(user(), password())
+                        .build();
+                Connection engineConnection = engine.openConnection();
+                Connection factory = modelUrlConnection(version, doc)) {
+            List<String> mismatches = new ArrayList<>();
+            for (Map.Entry<String, String> m : metrics.entrySet()) {
+                List<String> expected =
+                        direct("SELECT COUNT(CASE WHEN " + oracle(m.getValue()) + " THEN 1 END) FROM " + TABLE);
+                String sql = "SELECT * FROM \"" + m.getKey() + "\"";
+                check(mismatches, "engine view " + m.getKey(), expected, () -> rows(engineConnection, sql));
+                check(mismatches, "factory view " + m.getKey(), expected, () -> rows(factory, sql));
+            }
+            assertEquals(List.of(), mismatches);
+        }
+    }
+
+    /** Metric name to its predicate on {@code c} or {@code v}. */
+    private static Map<String, String> viewMetrics() {
+        Map<String, String> metrics = new java.util.LinkedHashMap<>();
+        for (String col : List.of("c", "v")) {
+            for (int size : VIEW_SIZES) {
+                for (boolean withNull : List.of(false, true)) {
+                    for (String op : List.of("IN", "NOT IN")) {
+                        String name = "m_" + col + "_" + op.replace(" ", "").toLowerCase(java.util.Locale.ROOT) + "_"
+                                + size + (withNull ? "_null" : "");
+                        metrics.put(name, col + " " + op + " (" + literals(values(size, withNull)) + ")");
+                    }
+                }
+            }
+        }
+        return metrics;
+    }
+
+    /** The document of {@code version} with a model metric counting the rows each predicate keeps. */
+    private static String withMetrics(String version, Map<String, String> metrics) {
+        boolean current = version.equals("0.3.0.dev0");
+        StringBuilder doc = new StringBuilder(doc(version));
+        if (current) doc.append("metrics:\n");
+        for (Map.Entry<String, String> m : metrics.entrySet()) {
+            String expression = "COUNT(CASE WHEN t." + m.getValue() + " THEN 1 END)";
+            String yaml = json(expression);
+            doc.append(
+                    current
+                            ? "- {name: " + m.getKey() + ", expression: {sql: " + yaml + "}}\n"
+                            : "  - name: " + m.getKey()
+                                    + "\n    expression: {dialects: [{dialect: ANSI_SQL, expression: " + yaml
+                                    + "}]}\n");
+        }
+        return doc.toString();
+    }
+
     /**
      * Runs one case on a thread with {@link #SMALL_STACK} bytes of stack, recording it in {@code
      * mismatches} when it differs from {@code expected}.
@@ -263,8 +330,12 @@ public abstract class LongInListContract {
 
     /** The connection form a client builds from a model file: model URL, case-insensitive. */
     private Connection modelUrlConnection(String version) throws SQLException, IOException {
+        return modelUrlConnection(version, doc(version));
+    }
+
+    private Connection modelUrlConnection(String version, String doc) throws SQLException, IOException {
         Map<String, String> operand = new java.util.LinkedHashMap<>();
-        operand.put(OssieSchemaFactory.OP_OSSIE_YAML_INLINE, doc(version));
+        operand.put(OssieSchemaFactory.OP_OSSIE_YAML_INLINE, doc);
         operand.put(OssieSchemaFactory.OP_JDBC_URL, jdbcUrl());
         if (user() != null) operand.put(OssieSchemaFactory.OP_JDBC_USER, user());
         if (password() != null) operand.put(OssieSchemaFactory.OP_JDBC_PASSWORD, password());
