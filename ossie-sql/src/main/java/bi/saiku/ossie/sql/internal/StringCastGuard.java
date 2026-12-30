@@ -9,6 +9,7 @@ import java.math.BigDecimal;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
@@ -63,6 +64,29 @@ final class StringCastGuard {
 
     private static final String NUMBER_PATTERN =
             "^[[:space:]]*[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?[[:space:]]*$";
+
+    /**
+     * MySQL and MariaDB: the characters a cast skips before an integer (space and tab: MySQL 8.4
+     * reads 0 for an integer after a newline, VT, FF or CR) and around any number (ASCII
+     * whitespace). Each character is written as itself: {@code [[:space:]]} also matches NBSP and
+     * other Unicode spaces, which the cast does not skip ({@code CAST(NBSP || '12' AS SIGNED)} is 0),
+     * and {@code \v} is not VT in ICU. Every one is a character Calcite trims too.
+     */
+    private static final String MYSQL_INTEGER_LEAD = "[ \t]*";
+
+    private static final String MYSQL_SPACE = "[ \t\n\u000b\f\r]*";
+
+    /**
+     * The end of the string: {@code \z}, not {@code $}, which in MySQL's ICU regular expressions also
+     * matches before a final line terminator such as U+2028 or U+0085.
+     */
+    private static final String MYSQL_END = "\\z";
+
+    private static final String MYSQL_INTEGER_PATTERN =
+            "^" + MYSQL_INTEGER_LEAD + "[-+]?0*[0-9]{1,19}" + MYSQL_SPACE + MYSQL_END;
+
+    private static final String MYSQL_NUMBER_PATTERN =
+            "^" + MYSQL_SPACE + "[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?" + MYSQL_SPACE + MYSQL_END;
 
     /** Precision of the DECIMAL an integer string is range-checked as; holds any 19-digit value. */
     private static final int RANGE_PRECISION = 38;
@@ -141,7 +165,7 @@ final class StringCastGuard {
         RexNode cast = REX.makeCall(target, GUARDED_CAST, List.of(value));
         RexNode valid = check == Check.NOT_NULL
                 ? REX.makeCall(SqlStdOperatorTable.IS_NOT_NULL, cast)
-                : REX.makeCall(bool(), regexp(engine), List.of(value, REX.makeLiteral(check.pattern)));
+                : REX.makeCall(bool(), regexp(engine), List.of(value, REX.makeLiteral(check.pattern(engine))));
         String message =
                 String.format(Locale.ROOT, MESSAGE, target.getSqlTypeName().getName());
         RexNode error =
@@ -213,6 +237,12 @@ final class StringCastGuard {
 
         Check(@Nullable String pattern) {
             this.pattern = pattern;
+        }
+
+        /** The pattern a valid string matches on {@code engine}; DuckDB's RE2 {@code [[:space:]]} is ASCII. */
+        String pattern(TargetEngine engine) {
+            if (engine != TargetEngine.MYSQL) return Objects.requireNonNull(pattern);
+            return this == INTEGER ? MYSQL_INTEGER_PATTERN : MYSQL_NUMBER_PATTERN;
         }
     }
 }
