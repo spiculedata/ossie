@@ -59,6 +59,7 @@ public final class OssieConnections implements AutoCloseable {
         UntypedGuard.install();
         ExactComparisons.install();
         UntypedColumnUses.install();
+        ParameterFit.install();
         InListConversion.install();
         LiteralTimeTruncation.install();
     }

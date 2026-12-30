@@ -82,6 +82,7 @@ public class OssieSchemaFactory implements SchemaFactory {
         UntypedGuard.install();
         ExactComparisons.install();
         UntypedColumnUses.install();
+        ParameterFit.install();
         InListConversion.install();
         LiteralTimeTruncation.install();
     }
