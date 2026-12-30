@@ -63,6 +63,8 @@ public final class OssieConnections implements AutoCloseable {
         InListConversion.install();
         LiteralTimeTruncation.install();
         SubMillisecondLiterals.install();
+        RowValueInRewrite.install();
+        SubQueryFilters.install();
     }
 
     /**

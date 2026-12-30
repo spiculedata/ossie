@@ -86,6 +86,8 @@ public class OssieSchemaFactory implements SchemaFactory {
         InListConversion.install();
         LiteralTimeTruncation.install();
         SubMillisecondLiterals.install();
+        RowValueInRewrite.install();
+        SubQueryFilters.install();
     }
 
     public static final String OP_OSSIE_YAML = "ossieYaml";

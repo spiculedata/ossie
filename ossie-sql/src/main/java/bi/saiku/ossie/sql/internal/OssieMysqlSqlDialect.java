@@ -16,6 +16,7 @@ import java.util.Locale;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.sql.SqlAbstractDateTimeLiteral;
 import org.apache.calcite.sql.SqlAlienSystemTypeNameSpec;
 import org.apache.calcite.sql.SqlBasicTypeNameSpec;
@@ -163,13 +164,34 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
      */
     @Override
     public RexNode prepareUnparse(RexNode rex) {
-        return ArithmeticUnparse.prepare(
+        return withoutBooleanCasts(ArithmeticUnparse.prepare(
                 MysqlIntegerCasts.prepare(WarehouseStrings.prepare(
                         WeekStart.prepare(
                                 TargetEngine.MYSQL,
                                 MillisecondTruncation.prepare(TargetEngine.MYSQL, super.prepareUnparse(rex))),
                         TargetEngine.MYSQL)),
-                ArithmeticUnparse.Style.MYSQL);
+                ArithmeticUnparse.Style.MYSQL));
+    }
+
+    /**
+     * {@code rex} with a cast of a BOOLEAN to BOOLEAN (Calcite writes one when it simplifies a boolean
+     * expression that only changes nullability) as its operand: MySQL and MariaDB do not parse {@code
+     * CAST(x AS BOOLEAN)}.
+     */
+    private static RexNode withoutBooleanCasts(RexNode rex) {
+        return rex.accept(new RexShuttle() {
+            @Override
+            public RexNode visitCall(RexCall call) {
+                RexNode visited = super.visitCall(call);
+                if (visited instanceof RexCall cast
+                        && cast.getKind() == SqlKind.CAST
+                        && cast.getType().getSqlTypeName() == SqlTypeName.BOOLEAN
+                        && cast.getOperands().get(0).getType().getSqlTypeName() == SqlTypeName.BOOLEAN) {
+                    return cast.getOperands().get(0);
+                }
+                return visited;
+            }
+        });
     }
 
     @Override
@@ -227,12 +249,14 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
         if (LikeEscapeUnparse.withBangEscape(writer, call, leftPrec, rightPrec)) return;
         if (call.getKind() == SqlKind.IS_NOT_DISTINCT_FROM || call.getKind() == SqlKind.IS_DISTINCT_FROM) {
             // MySQL and MariaDB have no IS [NOT] DISTINCT FROM; <=> is their NULL-safe equality
+            SqlWriter.Frame outer = writer.startList("(", ")");
             if (call.getKind() == SqlKind.IS_DISTINCT_FROM) writer.keyword("NOT");
             SqlWriter.Frame frame = writer.startList("(", ")");
             call.operand(0).unparse(writer, 0, 0);
             writer.keyword("<=>");
             call.operand(1).unparse(writer, 0, 0);
             writer.endList(frame);
+            writer.endList(outer);
             return;
         }
         super.unparseCall(writer, timeInListAtMicroseconds(call), leftPrec, rightPrec);
