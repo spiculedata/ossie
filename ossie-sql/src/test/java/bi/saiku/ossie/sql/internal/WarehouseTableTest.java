@@ -67,9 +67,9 @@ class WarehouseTableTest {
     };
 
     @Test
-    void duckDbVarcharColumnsHaveNoLength() {
-        // DuckDB keeps strings longer than a declared VARCHAR length, so no length is trusted
-        assertEquals("VARCHAR, CHAR(5), INTEGER", columnTypes(TargetEngine.DUCKDB));
+    void duckDbVarcharColumnsHaveTheLongestLength() {
+        // DuckDB keeps strings longer than a declared VARCHAR length, so no reported length is trusted
+        assertEquals("VARCHAR(65536), CHAR(5), INTEGER", columnTypes(TargetEngine.DUCKDB));
     }
 
     @Test

@@ -35,8 +35,10 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * {@code SUBSTRING(s FROM 1 FOR n)}, of type {@code VARCHAR(n)}; for {@code CHAR(n)} on H2 and MySQL
  * it is cast to {@code CHAR(n)} too. A cast to {@code CHAR(n)} on DuckDB is written with {@code
  * RPAD}, which truncates ({@link CharPadding}). A cast to a type at least as long as the value's is
- * left alone; DuckDB columns are typed with no length ({@link WarehouseTable}), as DuckDB keeps
- * longer strings than a declared length. Comparisons, IN lists and LIKE of the column itself have
+ * left alone; DuckDB columns are typed with the longest length ({@link WarehouseTable}), as DuckDB
+ * keeps longer strings than a declared length. On DuckDB a cast of a number, date or other
+ * non-character value to {@code VARCHAR(n)} is written {@code SUBSTRING(CAST(x AS VARCHAR) FROM 1 FOR
+ * n)} too ({@code CAST(-1 AS VARCHAR(1))} is {@code '-'}). Comparisons, IN lists and LIKE of the column itself have
  * no cast and still compare the whole value.
  */
 final class VarcharLength {
@@ -71,8 +73,8 @@ final class VarcharLength {
         RexNode value = call.getOperands().get(0);
         RelDataType target = call.getType();
         SqlTypeName name = target.getSqlTypeName();
-        if (!SqlTypeUtil.isCharacter(value.getType())) return null;
         if (name != SqlTypeName.VARCHAR && name != SqlTypeName.CHAR) return null;
+        if (!SqlTypeUtil.isCharacter(value.getType())) return duckDbTextOf(call, engine);
         if (name == SqlTypeName.CHAR && engine == TargetEngine.DUCKDB) return null;
         int length = target.getPrecision();
         if (length == RelDataType.PRECISION_NOT_SPECIFIED || !isLongerThan(value.getType(), length)) return null;
@@ -81,6 +83,27 @@ final class VarcharLength {
                 SqlStdOperatorTable.SUBSTRING,
                 List.of(value, REX.makeExactLiteral(BigDecimal.ONE), REX.makeExactLiteral(BigDecimal.valueOf(length))));
         return name == SqlTypeName.VARCHAR ? substring : REX.makeAbstractCast(target, substring, false);
+    }
+
+    /**
+     * {@code CAST(x AS VARCHAR(n))} of a non-character {@code x} as {@code SUBSTRING(CAST(x AS VARCHAR)
+     * FROM 1 FOR n)} on DuckDB, which ignores the length ({@code CAST(-1 AS VARCHAR(1))} is {@code
+     * '-'}); null elsewhere and for other casts. DuckDB's CAST to CHAR(n) is written with {@code RPAD}
+     * ({@link CharPadding}), which truncates.
+     */
+    private static @Nullable RexNode duckDbTextOf(RexCall call, TargetEngine engine) {
+        RelDataType target = call.getType();
+        int length = target.getPrecision();
+        if (engine != TargetEngine.DUCKDB || target.getSqlTypeName() != SqlTypeName.VARCHAR) return null;
+        if (length == RelDataType.PRECISION_NOT_SPECIFIED) return null;
+        RelDataTypeFactory types = REX.getTypeFactory();
+        RelDataType text =
+                types.createTypeWithNullability(types.createSqlType(SqlTypeName.VARCHAR), target.isNullable());
+        RexNode value = REX.makeAbstractCast(text, call.getOperands().get(0), false);
+        return REX.makeCall(
+                varchar(target, length),
+                SqlStdOperatorTable.SUBSTRING,
+                List.of(value, REX.makeExactLiteral(BigDecimal.ONE), REX.makeExactLiteral(BigDecimal.valueOf(length))));
     }
 
     private static boolean isLongerThan(RelDataType type, int length) {

@@ -42,12 +42,15 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * literals they compare as {@code CHAR}: Postgres and H2 ignore trailing spaces there, and H2
  * would not match an IN list of unpadded values with a {@code CHAR} column at all.
  *
- * <p>On DuckDB a {@code VARCHAR} column is exposed as {@code VARCHAR} of no length, whatever length
- * the driver reports. DuckDB has no VARCHAR lengths: a column declared {@code VARCHAR(3)} keeps
- * {@code 'abcd'}. With a length, Calcite would take the column's values to be no longer than it, so
- * {@code CAST(s AS VARCHAR(3))} would look like no change and not be truncated ({@link
- * VarcharLength}), and Calcite could rely on that length elsewhere. (The DuckDB driver reports
- * length 0, which Calcite already reads as no length.)
+ * <p>On DuckDB a {@code VARCHAR} column is exposed as {@code VARCHAR} of the type system's longest
+ * length, whatever length the driver reports. DuckDB has no VARCHAR lengths (a column declared
+ * {@code VARCHAR(3)} keeps {@code 'abcd'}) and its driver reports 0, which Calcite read as {@code
+ * VARCHAR(0)}: it then compared the column with a literal of length n as {@code CAST(col AS
+ * VARCHAR(n))}, a cast that a truncating cast ({@link VarcharLength}) would turn into a wrong
+ * answer, and an explicit {@code CAST(col AS VARCHAR(n))} looked like no truncation. With no length
+ * at all, Calcite types the literals of a range as padded {@code CHAR} ({@code v >= 'a '}) and
+ * drops a shortening cast nested in another. With the longest length, literals stay as written and
+ * no cast is added to compare the column.
  */
 final class WarehouseTable implements TranslatableTable, Wrapper {
 
@@ -87,25 +90,24 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
 
     /**
      * Whether a column of {@code type} is exposed as another {@code VARCHAR}: a {@code CHAR(n)}
-     * column on MySQL, any {@code VARCHAR} column on DuckDB.
+     * column on MySQL, a {@code VARCHAR} column on DuckDB.
      */
     private boolean isRetyped(RelDataType type) {
         return switch (engine) {
             case MYSQL -> type.getSqlTypeName() == SqlTypeName.CHAR;
-            case DUCKDB ->
-                type.getSqlTypeName() == SqlTypeName.VARCHAR
-                        && type.getPrecision() != RelDataType.PRECISION_NOT_SPECIFIED;
+            case DUCKDB -> type.getSqlTypeName() == SqlTypeName.VARCHAR;
             default -> false;
         };
     }
 
     /**
      * {@code VARCHAR} of the same character set, collation and nullability as {@code type}: of the
-     * same length on MySQL, of no length on DuckDB.
+     * same length on MySQL, of the longest length on DuckDB.
      */
     private RelDataType varchar(RelDataType type, RelDataTypeFactory typeFactory) {
         RelDataType varchar = engine == TargetEngine.DUCKDB
-                ? typeFactory.createSqlType(SqlTypeName.VARCHAR)
+                ? typeFactory.createSqlType(
+                        SqlTypeName.VARCHAR, typeFactory.getTypeSystem().getMaxPrecision(SqlTypeName.VARCHAR))
                 : typeFactory.createSqlType(SqlTypeName.VARCHAR, type.getPrecision());
         if (type.getCharset() != null && type.getCollation() != null) {
             varchar = typeFactory.createTypeWithCharsetAndCollation(varchar, type.getCharset(), type.getCollation());
