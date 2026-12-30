@@ -25,12 +25,13 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * exposes it: the warehouse's JDBC table, which every dataset, metric view, relationship view and
  * raw SQL query over the model reads.
  *
- * <p>For a {@code 0.3.0.dev0} document the table is read only on a connection whose type system
- * derives types as {@link OssieTypeSystem} does. {@link bi.saiku.ossie.sql.OssieEngine} connections
- * always have it; a connection opened over {@link OssieSchemaFactory} has it only when opened with
- * {@link OssieSchemaFactory#connectionProperties}. Without it, {@code AVG} of an integer column
- * would be truncated or rounded to an integer depending on the warehouse, so such a query fails
- * with a message naming the property instead.
+ * <p>The table is read only on a connection whose type system derives types as {@link
+ * OssieTypeSystem} does, whatever the document's version. {@link bi.saiku.ossie.sql.OssieEngine}
+ * connections always have it; a connection opened over {@link OssieSchemaFactory} has it only when
+ * opened with {@link OssieSchemaFactory#connectionProperties}. Without it, {@code AVG} of an integer
+ * column would be truncated or rounded to an integer depending on the warehouse (Postgres and H2
+ * truncate, MySQL and DuckDB round), so such a query fails with a message naming the property
+ * instead.
  *
  * <p>On MySQL and MariaDB ({@link #exposesCharAsVarchar}) a fixed-width {@code CHAR(n)} column is
  * exposed as {@code VARCHAR(n)}. Calcite compares a {@code CHAR(n)} column with string literals
@@ -45,18 +46,14 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 final class WarehouseTable implements TranslatableTable, Wrapper {
 
     private final TranslatableTable table;
-    private final boolean requiresOssieTypeSystem;
     private final boolean charAsVarchar;
 
     /**
      * @param table the warehouse's JDBC table
-     * @param requiresOssieTypeSystem whether the document needs {@link OssieTypeSystem} on the
-     *     connection ({@code 0.3.0.dev0})
      * @param charAsVarchar whether {@code CHAR(n)} columns are exposed as {@code VARCHAR(n)}
      */
-    WarehouseTable(TranslatableTable table, boolean requiresOssieTypeSystem, boolean charAsVarchar) {
+    WarehouseTable(TranslatableTable table, boolean charAsVarchar) {
         this.table = table;
-        this.requiresOssieTypeSystem = requiresOssieTypeSystem;
         this.charAsVarchar = charAsVarchar;
     }
 
@@ -67,8 +64,8 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
 
     @Override
     public RelDataType getRowType(RelDataTypeFactory typeFactory) {
-        if (requiresOssieTypeSystem && !OssieTypeSystem.derivesTypesOf(typeFactory)) {
-            throw new IllegalStateException("This Ossie 0.3.0.dev0 document needs the Calcite connection property "
+        if (!OssieTypeSystem.derivesTypesOf(typeFactory)) {
+            throw new IllegalStateException("An Ossie document needs the Calcite connection property "
                     + OssieSchemaFactory.TYPE_SYSTEM_PROPERTY + "=" + OssieSchemaFactory.TYPE_SYSTEM
                     + " (see OssieSchemaFactory.connectionProperties); without it AVG and DECIMAL results would"
                     + " differ from OssieEngine's");

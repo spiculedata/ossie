@@ -56,10 +56,12 @@ import org.apache.calcite.sql.SqlDialectFactory;
  *       queryable virtual tables with no rows — useful only for schema-introspection tests.
  * </ul>
  *
- * <p>Connection properties: for a {@code 0.3.0.dev0} document the Calcite connection must be opened
- * with {@link #connectionProperties} ({@code typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE}),
- * the type system {@link bi.saiku.ossie.sql.OssieEngine#openConnection()} uses; queries that read
- * the model fail without it ({@link WarehouseTable}). Legacy documents need none.
+ * <p>Connection properties: the Calcite connection must be opened with {@link
+ * #connectionProperties} ({@code typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE}),
+ * the type system {@link bi.saiku.ossie.sql.OssieEngine#openConnection()} uses, for a document of
+ * any version (legacy {@code 0.1.x} and {@code 0.2.0.dev0} documents too, so {@code AVG} of an
+ * integer keeps its fraction); queries that read the model fail without it ({@link
+ * WarehouseTable}).
  */
 public class OssieSchemaFactory implements SchemaFactory {
 
@@ -96,13 +98,13 @@ public class OssieSchemaFactory implements SchemaFactory {
     /** Calcite connection property that names the connection's type system. */
     public static final String TYPE_SYSTEM_PROPERTY = "typeSystem";
 
-    /** The {@value #TYPE_SYSTEM_PROPERTY} a connection needs for a {@code 0.3.0.dev0} document. */
+    /** The {@value #TYPE_SYSTEM_PROPERTY} a connection over this factory needs. */
     public static final String TYPE_SYSTEM = "bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE";
 
     /**
      * The Calcite connection properties a connection over this factory needs for a document of
      * {@code documentVersion}, beyond the model: {@value #TYPE_SYSTEM_PROPERTY}={@value
-     * #TYPE_SYSTEM} for a {@code 0.3.0.dev0} document, none for a legacy one. Calcite fixes a
+     * #TYPE_SYSTEM}, for every version (legacy documents too, since 0.2.0). Calcite fixes a
      * connection's type system when it opens the connection, before it reads the model, so the
      * factory cannot set it; pass these with the connect properties or append them to the URL as
      * {@code ;typeSystem=...}.
@@ -111,8 +113,7 @@ public class OssieSchemaFactory implements SchemaFactory {
      */
     public static Properties connectionProperties(String documentVersion) {
         Properties props = new Properties();
-        if (PortableExpressions.usesOssieSemantics(documentVersion))
-            props.setProperty(TYPE_SYSTEM_PROPERTY, TYPE_SYSTEM);
+        props.setProperty(TYPE_SYSTEM_PROPERTY, TYPE_SYSTEM);
         return props;
     }
 

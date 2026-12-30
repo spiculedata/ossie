@@ -9,6 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import bi.saiku.ossie.sql.OssieEngine;
+import bi.saiku.ossie.sql.OssieQuery;
+import bi.saiku.ossie.sql.OssieResult;
 import bi.saiku.ossie.sql.internal.OssieSchemaFactory;
 import java.math.BigDecimal;
 import java.sql.Connection;
@@ -18,9 +20,11 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A Calcite connection opened over {@link OssieSchemaFactory} (a {@code jdbc:calcite:} connection
@@ -96,10 +100,16 @@ public abstract class FactoryPathContract {
         }
     }
 
-    @Test
-    void integerAverageOnFactoryConnectionEqualsEnginePath() throws Exception {
-        List<List<String>> viaFactory = runAll(factoryConnection(CURRENT_MODEL, true));
-        List<List<String>> viaEngine = runAllOnEngine(CURRENT_MODEL);
+    /** The document of {@code version}: the current shape, or the legacy shape. */
+    static String model(String version) {
+        return version.equals("0.3.0.dev0") ? CURRENT_MODEL : LEGACY_MODEL.replace("0.2.0.dev0", version);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0", "0.1.0"})
+    void integerAverageOnFactoryConnectionEqualsEnginePath(String version) throws Exception {
+        List<List<String>> viaFactory = runAll(factoryConnection(model(version), version));
+        List<List<String>> viaEngine = runAllOnEngine(model(version));
         assertEquals(viaEngine, viaFactory);
         assertMean("3.000000", viaFactory.get(0).get(0));
         assertMean("3.000000", viaFactory.get(1).get(0));
@@ -108,25 +118,45 @@ public abstract class FactoryPathContract {
         assertMean("4.000000", viaFactory.get(2).get(1).split("\\|")[1]);
     }
 
-    @Test
-    void currentDocumentOnFactoryConnectionWithoutOssieTypeSystemIsRefused() throws Exception {
-        try (Connection c = factoryConnection(CURRENT_MODEL, false)) {
+    /** The shelf path keeps the fraction of an integer mean too, for every document version. */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0", "0.1.0"})
+    void integerAverageMetricOnTheShelfKeepsItsFraction(String version) throws Exception {
+        try (OssieEngine engine = OssieEngine.builder()
+                .semanticModelYaml(model(version))
+                .jdbcUrl(jdbcUrl())
+                .credentials(user(), password())
+                .build()) {
+            OssieResult result = engine.execute(OssieQuery.builder()
+                    .factDataset("m")
+                    .rows("m", "grp")
+                    .values("avg_qty")
+                    .sortByField("m", "grp", "ASC")
+                    .build());
+            List<Map<String, Object>> records = result.getRecords();
+            assertMean("2.666667", cell(records.get(0).get("avg_qty")));
+            assertMean("4.000000", cell(records.get(1).get("avg_qty")));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0", "0.1.0"})
+    void factoryConnectionWithoutOssieTypeSystemIsRefused(String version) throws Exception {
+        try (Connection c = factoryConnection(model(version), null)) {
             SQLException e = assertThrows(SQLException.class, () -> rows(c, AVERAGE_QUERIES.get(2)));
             assertTrue(rootMessage(e).contains("typeSystem=" + OssieSchemaFactory.TYPE_SYSTEM), rootMessage(e));
         }
     }
 
-    @Test
-    void legacyDocumentOnFactoryConnectionKeepsCalcitesDefaultTypes() throws Exception {
-        assertEquals(runAllOnEngine(LEGACY_MODEL), runAll(factoryConnection(LEGACY_MODEL, false)));
-    }
-
-    /** A Calcite connection over {@link OssieSchemaFactory}, with or without its connection properties. */
-    Connection factoryConnection(String yaml, boolean withOssieProperties) throws SQLException {
+    /**
+     * A Calcite connection over {@link OssieSchemaFactory}, with the connection properties of a
+     * document of {@code version}, or none when it is null.
+     */
+    Connection factoryConnection(String yaml, String version) throws SQLException {
         Properties props = new Properties();
         props.setProperty("model", "inline:" + calciteModel(yaml));
         props.setProperty("caseSensitive", "false");
-        if (withOssieProperties) props.putAll(OssieSchemaFactory.connectionProperties("0.3.0.dev0"));
+        if (version != null) props.putAll(OssieSchemaFactory.connectionProperties(version));
         return DriverManager.getConnection("jdbc:calcite:", props);
     }
 

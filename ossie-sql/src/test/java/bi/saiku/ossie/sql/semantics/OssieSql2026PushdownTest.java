@@ -23,6 +23,7 @@ import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialectFactoryImpl;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
 import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -229,12 +230,13 @@ class OssieSql2026PushdownTest {
                 OssieSqlDialects.H2,
                 OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", "0.3.0.dev0").create(null));
         for (String url : new String[] {"jdbc:duckdb:/x", "jdbc:quack://h"}) {
-            // Legacy documents on DuckDB get Calcite's Postgres dialect with DuckDB's real NULL order
-            SqlDialect legacyDuckDb =
-                    OssieSqlDialects.forJdbcUrl(url, "0.2.0.dev0").create(null);
-            assertEquals(PostgresqlSqlDialect.class, legacyDuckDb.getClass(), url);
+            // Legacy DuckDB: Calcite's Postgres dialect with DuckDB's real NULL order (#53) and
+            // 38-digit DECIMAL casts like the connection (#35)
+            SqlDialect legacyDuckDb = OssieSqlDialects.forJdbcUrl(url, "0.2.0.dev0").create(null);
+            assertSame(OssieSqlDialects.LEGACY_DUCKDB, legacyDuckDb, url);
+            assertTrue(legacyDuckDb instanceof PostgresqlSqlDialect, url);
             assertEquals(NullCollation.LAST, legacyDuckDb.getNullCollation(), url);
-            assertSame(PostgresqlSqlDialect.DEFAULT.getTypeSystem(), legacyDuckDb.getTypeSystem(), url);
+            assertEquals(38, legacyDuckDb.getTypeSystem().getMaxPrecision(SqlTypeName.DECIMAL), url);
         }
         for (String[] legacy : new String[][] {{"jdbc:h2:mem:x", "H2"}, {"jdbc:postgresql://h/db", "PostgreSQL"}}) {
             // Legacy documents keep what Calcite's auto-detection builds; only LIKE is written differently.
@@ -244,7 +246,12 @@ class OssieSql2026PushdownTest {
                     OssieSqlDialects.forJdbcUrl(legacy[0], "0.2.0.dev0").create(metaData);
             assertTrue(stock.getClass().isInstance(dialect), legacy[1]);
             assertEquals(stock.getNullCollation(), dialect.getNullCollation(), legacy[1]);
-            assertSame(stock.getTypeSystem(), dialect.getTypeSystem(), legacy[1]);
+            // DECIMAL casts allow 38 digits, as the legacy connection's type system does
+            assertEquals(38, dialect.getTypeSystem().getMaxPrecision(SqlTypeName.DECIMAL), legacy[1]);
+            assertEquals(
+                    stock.getTypeSystem().getDefaultPrecision(SqlTypeName.DECIMAL),
+                    dialect.getTypeSystem().getDefaultPrecision(SqlTypeName.DECIMAL),
+                    legacy[1]);
         }
         assertTrue(
                 OssieSqlDialects.forJdbcUrl("jdbc:mysql://h/db", "0.3.0.dev0")
