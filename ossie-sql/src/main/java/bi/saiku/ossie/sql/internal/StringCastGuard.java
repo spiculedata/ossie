@@ -5,16 +5,20 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlFunction;
 import org.apache.calcite.sql.SqlFunctionCategory;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.fun.SqlCastFunction;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.OperandTypes;
@@ -39,26 +43,65 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *
  * <p>In the dialects' {@code prepareUnparse}, where types are known, such a cast becomes {@code CASE
  * WHEN s IS NULL THEN NULL WHEN <s is valid> THEN CAST(s AS type) ELSE <error> END}, the error a
- * {@link WarehouseError}. A string is valid for an integer type when it is an optional sign and at
- * most 18 significant digits, for a DECIMAL or floating-point type when it is a decimal number with
- * an optional exponent, each with optional surrounding whitespace, which is what Calcite accepts
- * (Calcite also accepts integers of 19 digits within range and, for DOUBLE, {@code NaN} and
- * {@code Infinity}; those fail here). For a date or time type (MySQL) the cast itself decides: a
- * non-NULL string whose cast is NULL fails.
+ * {@link WarehouseError}. For a DECIMAL or floating-point type a string is valid when it is a
+ * decimal number with an optional exponent and optional surrounding whitespace, which is what
+ * Calcite accepts (Calcite also accepts {@code NaN} and {@code Infinity} for DOUBLE; those fail
+ * here). For a date or time type (MySQL) the cast itself decides: a non-NULL string whose cast is
+ * NULL fails.
+ *
+ * <p>For an integer type the string must be an optional sign and up to 19 significant digits (after
+ * any leading zeros), with optional surrounding whitespace, and its value, compared as a {@code
+ * DECIMAL(38, 0)}, must lie within the type's range: {@code CASE WHEN s IS NULL THEN NULL WHEN NOT
+ * <pattern> THEN <error> WHEN CAST(s AS DECIMAL(38, 0)) BETWEEN <min> AND <max> THEN CAST(s AS
+ * type) ELSE <error> END}. The pattern is tested first, so the DECIMAL cast only sees digits.
  */
 final class StringCastGuard {
 
     private static final RexBuilder REX = new RexBuilder(new JavaTypeFactoryImpl());
 
-    private static final String INTEGER_PATTERN = "^[[:space:]]*[-+]?0*[0-9]{1,18}[[:space:]]*$";
+    private static final String INTEGER_PATTERN = "^[[:space:]]*[-+]?0*[0-9]{1,19}[[:space:]]*$";
 
     private static final String NUMBER_PATTERN =
             "^[[:space:]]*[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?[[:space:]]*$";
+
+    /** Precision of the DECIMAL an integer string is range-checked as; holds any 19-digit value. */
+    private static final int RANGE_PRECISION = 38;
+
+    /** Smallest and largest value of each integer type. */
+    private static final Map<SqlTypeName, BigDecimal[]> INTEGER_BOUNDS = Map.of(
+            SqlTypeName.TINYINT, bounds(Byte.MIN_VALUE, Byte.MAX_VALUE),
+            SqlTypeName.SMALLINT, bounds(Short.MIN_VALUE, Short.MAX_VALUE),
+            SqlTypeName.INTEGER, bounds(Integer.MIN_VALUE, Integer.MAX_VALUE),
+            SqlTypeName.BIGINT, bounds(Long.MIN_VALUE, Long.MAX_VALUE));
 
     private static final String MESSAGE = "Invalid character value for CAST to %s: ";
 
     /** The cast inside the guard; a distinct operator so the guard is not applied to it again. */
     private static final SqlCastFunction GUARDED_CAST = new SqlCastFunction();
+
+    /**
+     * {@code CAST(s AS DECIMAL(38, 0))} for the range check, as a function: Calcite drops a cast of a
+     * string compared with a number when the dialect coerces types implicitly (MySQL), and MySQL
+     * would then compare the string as a DOUBLE, which cannot tell 9223372036854775807 from
+     * 9223372036854775808.
+     */
+    private static final SqlFunction DECIMAL_38 =
+            new SqlFunction(
+                    "CAST",
+                    SqlKind.OTHER_FUNCTION,
+                    ReturnTypes.ARG0,
+                    null,
+                    OperandTypes.ANY,
+                    SqlFunctionCategory.NUMERIC) {
+                @Override
+                public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+                    SqlWriter.Frame frame = writer.startFunCall("CAST");
+                    call.operand(0).unparse(writer, 0, 0);
+                    writer.sep("AS");
+                    writer.keyword("DECIMAL(" + RANGE_PRECISION + ", 0)");
+                    writer.endFunCall(frame);
+                }
+            };
 
     private static final SqlFunction MYSQL_REGEXP_LIKE = booleanFunction("REGEXP_LIKE");
 
@@ -85,15 +128,28 @@ final class StringCastGuard {
         String message =
                 String.format(Locale.ROOT, MESSAGE, target.getSqlTypeName().getName());
         RexNode error = REX.makeCall(target, WarehouseError.function(engine), List.of(REX.makeLiteral(message), value));
+        RexNode isNull = REX.makeCall(SqlStdOperatorTable.IS_NULL, value);
+        RexNode nullValue = REX.makeNullLiteral(target);
+        if (check != Check.INTEGER) {
+            return REX.makeCall(target, SqlStdOperatorTable.CASE, List.of(isNull, nullValue, valid, cast, error));
+        }
+        RexNode invalid = REX.makeCall(SqlStdOperatorTable.NOT, valid);
         return REX.makeCall(
                 target,
                 SqlStdOperatorTable.CASE,
-                List.of(
-                        REX.makeCall(SqlStdOperatorTable.IS_NULL, value),
-                        REX.makeNullLiteral(target),
-                        valid,
-                        cast,
-                        error));
+                List.of(isNull, nullValue, invalid, error, inRange(value, target.getSqlTypeName()), cast, error));
+    }
+
+    /** {@code CAST(value AS DECIMAL(38, 0)) BETWEEN <min> AND <max>} for integer type {@code type}. */
+    private static RexNode inRange(RexNode value, SqlTypeName type) {
+        RelDataType decimal = REX.getTypeFactory().createSqlType(SqlTypeName.DECIMAL, RANGE_PRECISION, 0);
+        RexNode number = REX.makeCall(decimal, DECIMAL_38, List.of(value));
+        BigDecimal[] bounds = INTEGER_BOUNDS.get(type);
+        return REX.makeCall(
+                SqlStdOperatorTable.AND,
+                REX.makeCall(
+                        SqlStdOperatorTable.GREATER_THAN_OR_EQUAL, number, REX.makeExactLiteral(bounds[0], decimal)),
+                REX.makeCall(SqlStdOperatorTable.LESS_THAN_OR_EQUAL, number, REX.makeExactLiteral(bounds[1], decimal)));
     }
 
     /** How a string is checked before it is cast to {@code type} on {@code engine}, or null if not. */
@@ -106,6 +162,10 @@ final class StringCastGuard {
             case DATE, TIME, TIMESTAMP -> mysql ? Check.NOT_NULL : null;
             default -> null;
         };
+    }
+
+    private static BigDecimal[] bounds(long min, long max) {
+        return new BigDecimal[] {BigDecimal.valueOf(min), BigDecimal.valueOf(max)};
     }
 
     private static SqlFunction regexp(TargetEngine engine) {
