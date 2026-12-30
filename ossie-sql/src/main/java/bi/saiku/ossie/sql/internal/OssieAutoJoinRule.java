@@ -161,9 +161,8 @@ public class OssieAutoJoinRule extends RelOptRule {
         int leftFieldCount = leftScanRow.getFieldCount();
         List<RexNode> conjuncts = new ArrayList<>();
         for (int i = 0; i < leftKeyCols.size(); i++) {
-            Integer leftIdx = fieldOrdinal(leftScanRow, leftKeyCols.get(i));
-            Integer rightIdx = fieldOrdinal(rightScanRow, rightKeyCols.get(i));
-            if (leftIdx == null || rightIdx == null) return;
+            int leftIdx = keyOrdinal(relationship, left.datasetName, leftScanRow, leftKeyCols.get(i));
+            int rightIdx = keyOrdinal(relationship, right.datasetName, rightScanRow, rightKeyCols.get(i));
             RelDataTypeField lf = leftScanRow.getFieldList().get(leftIdx);
             RelDataTypeField rf = rightScanRow.getFieldList().get(rightIdx);
             RexNode l = rex.makeInputRef(lf.getType(), leftIdx);
@@ -262,9 +261,8 @@ public class OssieAutoJoinRule extends RelOptRule {
             requirePairedKeys(relationship, linkedCols, nextCols);
             List<RexNode> conjuncts = new ArrayList<>();
             for (int k = 0; k < linkedCols.size(); k++) {
-                Integer li = fieldOrdinal(linkedRow, linkedCols.get(k));
-                Integer ni = fieldOrdinal(nextRow, nextCols.get(k));
-                if (li == null || ni == null) return;
+                int li = keyOrdinal(relationship, linkedName, linkedRow, linkedCols.get(k));
+                int ni = keyOrdinal(relationship, nextName, nextRow, nextCols.get(k));
                 RexNode l = rex.makeInputRef(linkedRow.getFieldList().get(li).getType(), linkedOffset + li);
                 RexNode r = rex.makeInputRef(nextRow.getFieldList().get(ni).getType(), totalFields + ni);
                 conjuncts.add(rex.makeCall(SqlStdOperatorTable.EQUALS, l, r));
@@ -538,6 +536,20 @@ public class OssieAutoJoinRule extends RelOptRule {
                 relationship.getFromColumns().size(),
                 relationship.getToColumns().size());
         RelationshipKeys.requirePaired(relationship, oneSide.size(), otherSide.size());
+    }
+
+    /**
+     * The ordinal of key column {@code columnName} in dataset {@code datasetName}'s row.
+     *
+     * @throws IllegalArgumentException when the dataset's source table has no such column: without
+     *     the key the datasets would stay cross joined, which multiplies every value
+     */
+    private int keyOrdinal(Relationship relationship, String datasetName, RelDataType row, String columnName) {
+        Integer ordinal = fieldOrdinal(row, columnName);
+        if (ordinal != null) return ordinal;
+        throw new IllegalArgumentException("Ossie relationship '" + relationship.getName()
+                + "' cannot be auto-joined: the source table of dataset '" + datasetName + "' has no column '"
+                + columnName + "' (columns: " + row.getFieldNames() + ")");
     }
 
     private Integer fieldOrdinal(RelDataType row, String columnName) {

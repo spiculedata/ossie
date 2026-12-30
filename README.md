@@ -513,7 +513,10 @@ The engine picks one of two modes from the document's `version`:
     auto-join and the `<from>_JOIN_<to>` views join on the source
     column each key field reads. A key field must be a single source
     column: with a computed key the auto-join fails with an error
-    naming the field, and the join view is not registered.
+    naming the field, and the join view is not registered. A key column
+    that the source table does not have also fails, naming the
+    relationship and the column (before 0.2.0 the datasets stayed cross
+    joined, which multiplied every value).
   - Expressions use the portable syntax: double-quoted identifiers,
     standard `CAST(x AS type)`, no subqueries. Postgres `::` casts and
     backtick or bracket identifiers are not accepted. Unquoted niladic
