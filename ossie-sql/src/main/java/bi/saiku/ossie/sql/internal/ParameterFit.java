@@ -4,8 +4,7 @@
  */
 package bi.saiku.ossie.sql.internal;
 
-import java.math.BigDecimal;
-import java.sql.SQLDataException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -24,8 +23,8 @@ import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.RelWriter;
 import org.apache.calcite.rel.SingleRel;
+import org.apache.calcite.rel.core.Sort;
 import org.apache.calcite.rel.core.TableScan;
-import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexDynamicParam;
 import org.apache.calcite.rex.RexNode;
@@ -33,29 +32,24 @@ import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.runtime.Hook;
 import org.apache.calcite.schema.Table;
 import org.apache.calcite.sql.SqlKind;
-import org.apache.calcite.sql.type.SqlTypeName;
-import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.tools.Program;
 import org.apache.calcite.tools.Programs;
 import org.apache.calcite.util.Holder;
 
 /**
- * Refuses a bound parameter value that does not fit the type Calcite gave the parameter. Calcite
- * types {@code ?} from what it meets ({@code b + ?} is BIGINT, {@code COALESCE(d, ?)} is d's
- * DECIMAL) and the generated code then reads the bound value as that type: 1.5 was read as 1, and
- * 3000000000 as an INTEGER wrapped to -1294967296, with no error.
+ * Refuses a bound parameter value that the statement would not use as bound. Calcite types {@code
+ * ?} from what it meets ({@code b + ?} is BIGINT, {@code COALESCE(d, ?)} is d's DECIMAL) and the
+ * generated code then reads the bound value as that type: 1.5 was read as 1, and 3000000000 as an
+ * INTEGER wrapped to -1294967296, with no error.
  *
  * <p>Through the global {@link Hook#PROGRAM}, a statement over an Ossie table gets a check on top
- * of its plan that runs when the statement is executed, before any row is read. It reads each
- * bound value of an exact numeric parameter (integer or DECIMAL) and fails if the value would
- * change in that type. A parameter that is only an operand of a comparison pushed down to the
- * warehouse is not checked: the warehouse receives the value as bound and compares it exactly.
- * Other Calcite connections in the same JVM are unchanged.
+ * of its plan that runs when the statement is executed, before any row is read ({@link
+ * ParameterValues}). A parameter that is only an operand of a comparison pushed down to the
+ * warehouse is not checked for fit: the warehouse receives the value as bound and compares it
+ * exactly. LIMIT and OFFSET pushed down take any BIGINT. Other Calcite connections in the same JVM
+ * are unchanged.
  */
 public final class ParameterFit {
-
-    /** Part of the error message for a value that does not fit. */
-    static final String FIT_ERROR = "does not fit";
 
     private static final AtomicBoolean INSTALLED = new AtomicBoolean();
 
@@ -76,116 +70,52 @@ public final class ParameterFit {
         if (!(rel instanceof EnumerableRel)) return rel;
         Parameters parameters = new Parameters();
         parameters.go(rel);
-        if (!parameters.isOssie || parameters.types.isEmpty()) return rel;
-        return new ParameterCheck(rel.getCluster(), rel.getTraitSet(), rel, spec(parameters.types));
+        if (!parameters.isOssie || parameters.uses.isEmpty()) return rel;
+        String spec = ParameterValues.spec(parameters.uses.values());
+        return new ParameterCheck(rel.getCluster(), rel.getTraitSet(), rel, spec);
     }
 
-    /** {@code index:TYPE:precision:scale} for each parameter, joined by {@code ;}. */
-    private static String spec(Map<Integer, RelDataType> types) {
-        StringBuilder b = new StringBuilder();
-        for (Map.Entry<Integer, RelDataType> e : types.entrySet()) {
-            RelDataType t = e.getValue();
-            if (b.length() > 0) b.append(';');
-            b.append(e.getKey())
-                    .append(':')
-                    .append(t.getSqlTypeName())
-                    .append(':')
-                    .append(t.getPrecision())
-                    .append(':')
-                    .append(t.getScale());
-        }
-        return b.toString();
-    }
-
-    /**
-     * Called by the generated code: fails if a bound value in {@code root} does not fit its
-     * parameter's type in {@code spec}. Unchecked, as the generated code declares no exception;
-     * the driver reports it as an SQLException.
-     */
-    public static void check(DataContext root, String spec) {
-        for (String entry : spec.split(";")) {
-            String[] p = entry.split(":");
-            int index = Integer.parseInt(p[0]);
-            Object value = root.get("?" + index);
-            BigDecimal number = number(value);
-            if (number == null) continue;
-            SqlTypeName type = SqlTypeName.valueOf(p[1]);
-            int precision = Integer.parseInt(p[2]);
-            int scale = Integer.parseInt(p[3]);
-            if (!fits(number, type, precision, scale)) {
-                String typeName =
-                        type == SqlTypeName.DECIMAL ? "DECIMAL(" + precision + ", " + scale + ")" : type.getName();
-                String message = ("Parameter " + (index + 1) + " is " + value + ", which " + FIT_ERROR
-                        + " the type it is given here, " + typeName + ", and would be changed; cast the parameter"
-                        + " to a type that holds the value, for example CAST(? AS DECIMAL(19, 4))");
-                throw new IllegalArgumentException(message, new SQLDataException(message));
-            }
-        }
-    }
-
-    /** {@code value} as a number, or null when it is not one this check reads. */
-    private static BigDecimal number(Object value) {
-        if (value instanceof BigDecimal bd) return bd;
-        if (value instanceof Double || value instanceof Float) {
-            double d = ((Number) value).doubleValue();
-            return Double.isFinite(d) ? BigDecimal.valueOf(d) : null;
-        }
-        if (value instanceof Number n) return new BigDecimal(n.toString());
-        if (value instanceof String s) {
-            try {
-                return new BigDecimal(s.trim());
-            } catch (NumberFormatException e) {
-                return null;
-            }
-        }
-        return null;
-    }
-
-    private static boolean fits(BigDecimal value, SqlTypeName type, int precision, int scale) {
-        BigDecimal stripped = value.stripTrailingZeros();
-        return switch (type) {
-            case TINYINT -> isIntegralWithin(stripped, Byte.MIN_VALUE, Byte.MAX_VALUE);
-            case SMALLINT -> isIntegralWithin(stripped, Short.MIN_VALUE, Short.MAX_VALUE);
-            case INTEGER -> isIntegralWithin(stripped, Integer.MIN_VALUE, Integer.MAX_VALUE);
-            case BIGINT -> isIntegralWithin(stripped, Long.MIN_VALUE, Long.MAX_VALUE);
-            case DECIMAL ->
-                Math.max(stripped.scale(), 0) <= scale && stripped.precision() - stripped.scale() <= precision - scale;
-            default -> true;
-        };
-    }
-
-    private static boolean isIntegralWithin(BigDecimal value, long min, long max) {
-        return value.scale() <= 0
-                && value.compareTo(BigDecimal.valueOf(min)) >= 0
-                && value.compareTo(BigDecimal.valueOf(max)) <= 0;
-    }
-
-    /** Collects the exact numeric parameters to check, and whether an Ossie table is read. */
+    /** Collects the parameters to check, how each is used, and whether an Ossie table is read. */
     private static final class Parameters extends RelVisitor {
-        final Map<Integer, RelDataType> types = new TreeMap<>();
+        final Map<Integer, ParameterValues.Use> uses = new TreeMap<>();
         boolean isOssie;
 
         @Override
         public void visit(RelNode node, int ordinal, RelNode parent) {
             if (node instanceof TableScan scan && isOssieTable(scan)) isOssie = true;
             boolean pushed = node.getConvention() instanceof JdbcConvention;
+            List<RexNode> limits = pushed && node instanceof Sort sort ? limits(sort) : List.of();
             node.accept(new RexShuttle() {
                 @Override
                 public RexNode visitCall(RexCall call) {
                     if (!pushed || !call.isA(SqlKind.COMPARISON)) return super.visitCall(call);
                     for (RexNode operand : call.getOperands()) {
-                        if (!(operand instanceof RexDynamicParam)) operand.accept(this);
+                        if (operand instanceof RexDynamicParam param) add(param, ParameterValues.Role.COMPARED, pushed);
+                        else operand.accept(this);
                     }
                     return call;
                 }
 
                 @Override
                 public RexNode visitDynamicParam(RexDynamicParam param) {
-                    if (SqlTypeUtil.isExactNumeric(param.getType())) types.put(param.getIndex(), param.getType());
+                    boolean isLimit = limits.stream().anyMatch(param::equals);
+                    add(param, isLimit ? ParameterValues.Role.LIMIT : ParameterValues.Role.VALUE, pushed);
                     return param;
                 }
             });
             super.visit(node, ordinal, parent);
+        }
+
+        private void add(RexDynamicParam param, ParameterValues.Role role, boolean pushed) {
+            ParameterValues.Use use = ParameterValues.Use.of(param.getIndex(), param.getType(), role, pushed);
+            if (use != null) uses.merge(use.index(), use, ParameterValues.Use::merge);
+        }
+
+        private static List<RexNode> limits(Sort sort) {
+            List<RexNode> limits = new ArrayList<>(2);
+            if (sort.offset != null) limits.add(sort.offset);
+            if (sort.fetch != null) limits.add(sort.fetch);
+            return limits;
         }
 
         private static boolean isOssieTable(TableScan scan) {
@@ -197,7 +127,7 @@ public final class ParameterFit {
         }
     }
 
-    /** Runs {@link #check} when the statement is executed, then reads its input. */
+    /** Runs {@link ParameterValues#check} when the statement is executed, then reads its input. */
     static final class ParameterCheck extends SingleRel implements EnumerableRel {
         private final String spec;
 
@@ -221,7 +151,7 @@ public final class ParameterFit {
             Result input = implementor.visitChild(this, 0, (EnumerableRel) getInput(), pref);
             BlockBuilder block = new BlockBuilder();
             block.add(Expressions.statement(
-                    Expressions.call(ParameterFit.class, "check", DataContext.ROOT, Expressions.constant(spec))));
+                    Expressions.call(ParameterValues.class, "check", DataContext.ROOT, Expressions.constant(spec))));
             for (Statement statement : input.block.statements) block.add(statement);
             return implementor.result(input.physType, block.toBlock());
         }
