@@ -12,8 +12,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.apache.calcite.jdbc.CalcitePrepare;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelVisitor;
+import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexShuttle;
+import org.apache.calcite.rex.RexSubQuery;
 import org.apache.calcite.runtime.Hook;
+import org.apache.calcite.schema.Table;
 import org.apache.calcite.sql.SqlBasicTypeNameSpec;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDataTypeSpec;
@@ -99,6 +104,11 @@ final class ExactComparisons {
             Statement statement = STATEMENT.get();
             if (statement == null || !(converted instanceof RelNode rel)) return;
             statement.converting = false;
+            if (scansOnlyOtherTables(rel)) {
+                // a statement over other schemas of the connection only (one over no table is checked)
+                STATEMENT.remove();
+                return;
+            }
             Set<RexNode> guarded = Collections.newSetFromMap(new IdentityHashMap<>());
             RelNode rewritten = ExactDecimalRewrite.rewrite(rel, statement.castsToWideDecimal, guarded);
             ExactDecimalResidue.check(rewritten, guarded);
@@ -112,6 +122,16 @@ final class ExactComparisons {
             Statement statement = STATEMENT.get();
             if (statement != null && statement.rewritten != null && trimmed instanceof RelNode rel) {
                 statement.trimmed = rel;
+            }
+        });
+        Hook.PLAN_BEFORE_IMPLEMENTATION.add((Consumer<Object>) root -> {
+            Statement statement = STATEMENT.get();
+            STATEMENT.remove();
+            if (statement != null && statement.rewritten != null) {
+                // another Hook.PROGRAM handler replaced the program that puts the rewritten plan in
+                throw new IllegalStateException("A comparison of DECIMALs in this statement cannot be compared"
+                        + " exactly here, as the statement's planner program was replaced; cast one side to a"
+                        + " DECIMAL that holds both");
             }
         });
         Hook.PROGRAM.add((Consumer<Holder<Program>>) holder -> {
@@ -131,6 +151,43 @@ final class ExactComparisons {
                     + " here; cast one side to a DECIMAL that holds both");
         }
         return statement.rewritten;
+    }
+
+    /**
+     * Whether {@code rel}, with its subqueries, scans tables and none of them is a table of an Ossie
+     * schema.
+     */
+    static boolean scansOnlyOtherTables(RelNode rel) {
+        boolean[] seen = {false, false}; // [an Ossie table, another table]
+        collectScans(rel, seen);
+        return seen[1] && !seen[0];
+    }
+
+    private static void collectScans(RelNode rel, boolean[] seen) {
+        RexShuttle subqueries = new RexShuttle() {
+            @Override
+            public RexNode visitSubQuery(RexSubQuery subQuery) {
+                collectScans(subQuery.rel, seen);
+                return super.visitSubQuery(subQuery);
+            }
+        };
+        new RelVisitor() {
+            @Override
+            public void visit(RelNode node, int ordinal, RelNode parent) {
+                if (node instanceof TableScan scan) {
+                    seen[isOssieTable(scan.getTable().unwrap(Table.class)) ? 0 : 1] = true;
+                }
+                node.accept(subqueries);
+                super.visit(node, ordinal, parent);
+            }
+        }.go(rel);
+    }
+
+    private static boolean isOssieTable(Table table) {
+        return table instanceof WarehouseTable
+                || table instanceof OssieDatasetTable
+                || table instanceof OssieMetricViewTable
+                || table instanceof OssieRelationshipViewTable;
     }
 
     /** Whether {@code tree} has a CAST to a DECIMAL of {@value #WIDE_CAST_DIGITS} or more digits. */

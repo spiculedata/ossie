@@ -143,9 +143,11 @@ class AverageResultTypeTest {
     }
 
     @Test
-    void averageOfAFullWidthDecimalKeepsItsIntegerDigits() throws Exception {
-        // A DECIMAL(38, 0) argument: a scale-6 mean would leave 32 integer digits for the 34-digit sum.
-        assertMean("300000000000000000000000000000001", metric("m.avg_huge", null));
+    void averageOfAFullWidthDecimalKeepsItsPlacesAndFailsWhenItDoesNotFit() {
+        // A DECIMAL(38, 0) argument: the scale-6 mean leaves 32 integer digits, too few for the
+        // 34-digit sum, so the warehouse's overflow error is raised rather than the fraction lost.
+        Exception e = org.junit.jupiter.api.Assertions.assertThrows(Exception.class, () -> metric("m.avg_huge", null));
+        org.junit.jupiter.api.Assertions.assertNotNull(e.getMessage());
     }
 
     @Test
@@ -161,12 +163,13 @@ class AverageResultTypeTest {
     }
 
     @Test
-    void meanScaleNeverTakesIntegerDigitsFromTheArgument() {
+    void meanKeepsSixPlacesEvenWhenThatTakesIntegerDigits() {
         assertEquals("DECIMAL(38, 6)", meanType(SqlTypeName.INTEGER, -1, -1));
         assertEquals("DECIMAL(38, 6)", meanType(SqlTypeName.DECIMAL, 10, 2));
         assertEquals("DECIMAL(38, 10)", meanType(SqlTypeName.DECIMAL, 38, 10));
-        assertEquals("DECIMAL(38, 2)", meanType(SqlTypeName.DECIMAL, 36, 0));
-        assertEquals("DECIMAL(38, 0)", meanType(SqlTypeName.DECIMAL, 38, 0));
+        assertEquals("DECIMAL(38, 6)", meanType(SqlTypeName.DECIMAL, 36, 0));
+        assertEquals("DECIMAL(38, 6)", meanType(SqlTypeName.DECIMAL, 38, 0));
+        assertEquals("DECIMAL(38, 6)", meanType(SqlTypeName.DECIMAL, 38, 2));
         assertEquals("DOUBLE", meanType(SqlTypeName.DOUBLE, -1, -1));
     }
 

@@ -87,6 +87,11 @@ public abstract class ExactDecimalComparisonContract {
             must("SELECT a.id FROM xc a JOIN xc d ON a." + c + " > d.s AND d.id = 2 ORDER BY 1");
             must(ids + "EXISTS (SELECT 1 FROM xc d WHERE d.s = xc." + c + ") ORDER BY id");
             must(ids + c + " IN (SELECT s FROM xc) ORDER BY id");
+            must(ids + "(id, " + c + ") IN (SELECT id, s FROM xc) ORDER BY id");
+            must(ids + "(" + c + ", id) IN (SELECT s, id FROM xc) ORDER BY id");
+            must(ids + "(id, s) IN (SELECT id, " + c + " FROM xc) ORDER BY id");
+            must(ids + "EXISTS (SELECT 1 FROM xc d WHERE xc.s = d." + c + ") ORDER BY id");
+            must(ids + "EXISTS (SELECT 1 FROM xc d WHERE d.s = xc." + c + " AND d.id > 1) ORDER BY id");
             must(ids + c + " NOT IN (SELECT s FROM xc WHERE s IS NOT NULL) ORDER BY id");
             must(ids + c + " NOT IN (SELECT s FROM xc) ORDER BY id");
             must(ids + "s IN (SELECT " + c + " FROM xc) ORDER BY id");
@@ -152,6 +157,10 @@ public abstract class ExactDecimalComparisonContract {
             st.execute("INSERT INTO xc VALUES (5, 1, 1.50, 1.0000, 1)");
             st.execute("INSERT INTO xc VALUES (6, 2, 2.00, 2.5000, 2)");
             st.execute("INSERT INTO xc VALUES (7, NULL, NULL, NULL, NULL)");
+            st.execute("DROP TABLE IF EXISTS xo");
+            st.execute("CREATE TABLE xo (id INT, k DECIMAL(38,0))");
+            st.execute("INSERT INTO xo VALUES (1, 100000000000000000000000000000000001),"
+                    + " (2, 100000000000000000000000000000000002)");
         }
     }
 
@@ -175,9 +184,14 @@ public abstract class ExactDecimalComparisonContract {
                         DriverManager.getConnection(factoryUrl(doc), OssieSchemaFactory.connectionProperties(version));
                 Connection warehouse = DriverManager.getConnection(jdbcUrl(), user(), password())) {
             for (Map.Entry<String, Boolean> q : QUERIES.entrySet()) {
-                String want = exactAnswers().containsKey(q.getKey())
-                        ? exactAnswers().get(q.getKey())
-                        : rows(warehouse, q.getKey());
+                String want;
+                try {
+                    want = exactAnswers().containsKey(q.getKey())
+                            ? exactAnswers().get(q.getKey())
+                            : rows(warehouse, q.getKey());
+                } catch (SQLException e) {
+                    continue; // the warehouse cannot run it (DuckDB: a multi-column IN), so there is no answer
+                }
                 String sql = quote(q.getKey());
                 // a legacy connection types neither k nor w (38 digits): reading them fails clearly
                 boolean mustBeExact = q.getValue() && !(legacy && readsWideColumn(q.getKey()));
@@ -206,6 +220,120 @@ public abstract class ExactDecimalComparisonContract {
             }
         }
         assertEquals(List.of(), wrong, version);
+    }
+
+    /** Column values of {@code xc}, rows 1 to 6 (row 7 is all NULL), for exact aggregates. */
+    private static final Map<String, List<String>> COLUMN_VALUES = Map.of(
+            "k", List.of("-3", "-2", "-1", "0", "1", "2"),
+            "w", List.of("-3.00", "-1.50", "-1.00", "0.00", "1.50", "2.00"),
+            "s", List.of("-3.0000", "-1.5000", "-1.0000", "0.2500", "1.0000", "2.5000"),
+            "b", List.of("-3", "-2", "-1", "0", "1", "2"));
+
+    /** {@code [where, row ids]}: groups of rows the aggregates run over. */
+    private static final Object[][] GROUPS = {
+        {"id IN (5, 6)", List.of(5, 6)},
+        {"id IN (1, 2, 3, 5)", List.of(1, 2, 3, 5)},
+        {"id IN (2, 4, 5)", List.of(2, 4, 5)},
+        {"id < 7", List.of(1, 2, 3, 4, 5, 6)},
+    };
+
+    /**
+     * AVG, STDDEV and VAR of exact columns keep their fraction (to within one unit in the last
+     * place of at least six decimal places) or fail with a clear error: AVG of a DECIMAL(38, 0)
+     * over 1 and 2 is 1.5, not 2. AVG must give a value on a 0.3 connection. Legacy documents keep
+     * Calcite's result type, the argument's, and are compared at its scale.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void meansAndDeviationsKeepTheirFraction(String version) throws Exception {
+        boolean legacy = !version.equals("0.3.0.dev0");
+        String doc = legacy ? LEGACY_DOC : CURRENT_DOC;
+        List<String> wrong = new ArrayList<>();
+        try (OssieEngine engine = OssieEngine.builder()
+                        .semanticModelYaml(doc)
+                        .jdbcUrl(jdbcUrl())
+                        .credentials(user(), password())
+                        .build();
+                Connection viaEngine = engine.openConnection();
+                Connection viaFactory = DriverManager.getConnection(
+                        factoryUrl(doc), OssieSchemaFactory.connectionProperties(version))) {
+            for (String column : List.of("k", "w", "s", "b")) {
+                for (String function : List.of("AVG", "STDDEV_POP", "STDDEV_SAMP", "VAR_POP", "VAR_SAMP")) {
+                    for (Object[] group : GROUPS) {
+                        List<BigDecimal> values = new ArrayList<>();
+                        for (Object id : (List<?>) group[1])
+                            values.add(new BigDecimal(COLUMN_VALUES.get(column).get((Integer) id - 1)));
+                        BigDecimal exact = exactAggregate(function, values);
+                        String sql = quote("SELECT " + function + "(" + column + ") FROM xc WHERE " + group[0]);
+                        boolean mustRun = !legacy && function.equals("AVG");
+                        for (Connection c : List.of(viaEngine, viaFactory)) {
+                            String path = c == viaEngine ? "openConnection" : "factory";
+                            try (Statement st = c.createStatement();
+                                    ResultSet rs = st.executeQuery(sql)) {
+                                rs.next();
+                                Object got = rs.getObject(1);
+                                // legacy documents keep Calcite's type, the argument's, for the result
+                                int places = legacy ? rs.getMetaData().getScale(1) : 6;
+                                if (exact == null ? got != null : !close(got, exact, places)) {
+                                    wrong.add(path + " SILENT " + sql + " -> " + got + " (exact " + exact + ")");
+                                }
+                            } catch (SQLException | RuntimeException e) {
+                                String m = messages(e);
+                                boolean clear = m.contains("decimal places") || m.contains("cannot type exactly");
+                                if (mustRun || !clear) wrong.add(path + " LOUD " + sql + " -> " + m.split("\n")[0]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(List.of(), wrong, version);
+    }
+
+    /**
+     * A mean too large for its six decimal places (36 integer digits) gives the exact mean or fails;
+     * MySQL, whose CAST would clamp it to the largest DECIMAL(38, 6), must not.
+     */
+    @org.junit.jupiter.api.Test
+    void aMeanTooLargeForItsTypeIsExactOrFails() throws Exception {
+        String doc = "version: 0.3.0.dev0\nname: X\ndatasets:\n- name: xo\n  source: xo\n  primary_key: [id]\n"
+                + "  fields:\n  - {name: id, expression: {sql: \"id\"}}\n  - {name: k, expression: {sql: \"k\"}}\n";
+        BigDecimal exact = new BigDecimal("100000000000000000000000000000000001.5");
+        try (OssieEngine engine = OssieEngine.builder()
+                        .semanticModelYaml(doc)
+                        .jdbcUrl(jdbcUrl())
+                        .credentials(user(), password())
+                        .build();
+                Connection c = engine.openConnection();
+                Statement st = c.createStatement();
+                ResultSet rs = st.executeQuery("SELECT AVG(\"k\") FROM \"xo\"")) {
+            rs.next();
+            Object got = rs.getObject(1);
+            org.junit.jupiter.api.Assertions.assertTrue(close(got, exact, 6), "AVG gave " + got);
+        } catch (SQLException e) {
+            // loud: fine
+        }
+    }
+
+    /** Whether {@code got} is within one unit in its last place, of at least {@code places}, of exact. */
+    private static boolean close(Object got, BigDecimal exact, int places) {
+        if (got == null) return false;
+        BigDecimal value = new BigDecimal(got.toString());
+        int scale = Math.max(value.scale(), places);
+        return value.subtract(exact).abs().compareTo(BigDecimal.ONE.movePointLeft(scale)) < 0;
+    }
+
+    private static BigDecimal exactAggregate(String function, List<BigDecimal> values) {
+        java.math.MathContext mc = new java.math.MathContext(50);
+        int n = values.size();
+        BigDecimal sum = values.stream().reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal mean = sum.divide(BigDecimal.valueOf(n), mc);
+        if (function.equals("AVG")) return mean;
+        BigDecimal squares = values.stream().map(v -> v.subtract(mean).pow(2)).reduce(BigDecimal.ZERO, BigDecimal::add);
+        boolean sample = function.endsWith("SAMP");
+        if (sample && n < 2) return null;
+        BigDecimal variance = squares.divide(BigDecimal.valueOf(sample ? n - 1 : n), mc);
+        return function.startsWith("VAR") ? variance : variance.sqrt(mc);
     }
 
     private static final Set<String> WIDE = Set.of("k", "w");

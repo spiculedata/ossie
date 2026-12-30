@@ -690,10 +690,11 @@ raw `executeSql` included:
   expanded `ROUND(a / b, 2)`, therefore push down no `DECIMAL(19, …)` cast that would overflow.
 - *`AVG` keeps its fraction* (`OssieTypeSystem`): the mean of an integer or DECIMAL argument is a
   `DECIMAL(38, max(s, 6))`, so `AVG` of the integers 1, 2 and 5 is `2.666667`, not `2`. Calcite's
-  default types the mean as its argument and casts the warehouse's result back to it. The added
-  places never take integer digits from the argument: for a `DECIMAL(p, s)` that Calcite types
-  with `p` digits (for example through a `CAST`), `DECIMAL(38, 0)` keeps scale 0 and
-  `DECIMAL(36, 0)` gets 2, because Calcite casts the sum to the mean's type before dividing.
+  default types the mean as its argument and casts the warehouse's result back to it. The places
+  are kept even when they take integer digits from the argument: `AVG` of a `DECIMAL(38, 0)` is a
+  `DECIMAL(38, 6)` (1 and 2 give `1.5`). A mean or sum with more than 32 integer digits then fails
+  with the warehouse's overflow error; MySQL, whose `CAST` would clamp it, is sent the cast as
+  `DECIMAL(65, s)`, its widest, and the value comes back exact.
   Warehouse DECIMAL columns keep their declared precision, up to the connection's limit. A column
   the connection cannot type exactly (no declared precision, as Postgres `numeric` and H2
   `NUMERIC`; more digits than the limit; a scale above it) fails, naming the column, in any query
@@ -709,8 +710,10 @@ raw `executeSql` included:
   columns of a `UNION`, `INTERSECT`, `EXCEPT` or `VALUES`, a cast of the full precision with
   fewer places) fails with an error saying it `would drop decimal places`; so does
   `COALESCE(b, 1.5)` on a BIGINT on a legacy connection, whose limit is 19 digits. These checks
-  apply only to statements over an Ossie schema; other Calcite connections in the same JVM are
-  unchanged.
+  apply to statements on a connection that holds an Ossie schema, at any depth, unless the
+  statement reads only tables of other schemas; other Calcite connections in the same JVM are
+  unchanged. A `Hook.PROGRAM` handler of your own that replaces Calcite's program, rather than
+  wrapping the one it is given, makes such a statement fail, as the exact plan would not run.
   `AVG` of a floating-point argument stays floating-point. `STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`
   and `VAR_SAMP`, which Calcite computes from the same mean, keep their fractions too
   (`STDDEV_POP` of 1, 2, 2, 2 is `0.433013`). DuckDB divides the DECIMAL sum by the count in

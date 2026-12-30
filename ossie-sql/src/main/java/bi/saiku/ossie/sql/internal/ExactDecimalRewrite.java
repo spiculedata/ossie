@@ -191,6 +191,7 @@ final class ExactDecimalRewrite {
                 anyNarrows |= narrows(rexBuilder, operands.get(i)) || narrows(rexBuilder, columns.get(i));
             }
             if (!anyNarrows) return subQuery;
+            if (subQuery.getKind() == SqlKind.IN) return in(subQuery, project);
             RexNode outer = operands.get(0);
             RexNode inner = columns.get(0);
             boolean innerNarrows = narrows(rexBuilder, inner);
@@ -222,6 +223,45 @@ final class ExactDecimalRewrite {
             }
             RexNode neighbour = whole(rexBuilder, x, type, ExactDecimalForms.roundsUp(kind.reverse()));
             return RexSubQuery.some(withColumns(project, List.of(inner)), ImmutableList.of(neighbour), op);
+        }
+
+        /**
+         * {@code (a, b, …) IN (SELECT x, y, …)} with each pair whose common type narrows one side
+         * made exact as for a single column: the narrowed side becomes its two whole-number
+         * neighbours and the other side is compared with both.
+         */
+        private RexNode in(RexSubQuery subQuery, Project project) {
+            List<RexNode> operands = subQuery.getOperands();
+            List<RexNode> columns = project.getProjects();
+            List<RexNode> outers = new ArrayList<>();
+            List<RexNode> inners = new ArrayList<>();
+            for (int i = 0; i < operands.size(); i++) {
+                RexNode outer = operands.get(i);
+                RexNode inner = columns.get(i);
+                boolean innerNarrows = narrows(rexBuilder, inner);
+                if (!innerNarrows && !narrows(rexBuilder, outer)) {
+                    outers.add(outer);
+                    inners.add(inner);
+                    continue;
+                }
+                RexNode cast = innerNarrows ? inner : outer;
+                RexNode other = innerNarrows ? outer : inner;
+                if (innerNarrows ? GuardReads.reads(node, outer) : GuardReads.reads(project, inner)) {
+                    guarded.add(cast);
+                    outers.add(outer);
+                    inners.add(inner);
+                    continue;
+                }
+                if (explicitCasts || cast.getType().getScale() != 0) {
+                    throw notExact(other.getType(), operand(cast).getType());
+                }
+                RexNode x = operand(cast);
+                RexNode floor = whole(rexBuilder, x, cast.getType(), false);
+                RexNode ceil = whole(rexBuilder, x, cast.getType(), true);
+                outers.addAll(innerNarrows ? List.of(outer, outer) : List.of(floor, ceil));
+                inners.addAll(innerNarrows ? List.of(floor, ceil) : List.of(inner, inner));
+            }
+            return RexSubQuery.in(withColumns(project, inners), ImmutableList.copyOf(outers));
         }
 
         private static Project withColumns(Project project, List<RexNode> columns) {
