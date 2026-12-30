@@ -292,6 +292,59 @@ public abstract class TimestampPrecisionContract {
     }
 
     /**
+     * {@code CAST(x AS TIMESTAMP(3))} and {@code CAST(x AS TIME(3))} keep milliseconds on the
+     * warehouse, for a column with more digits and for text; a cast without the precision drops them
+     * (MySQL's {@code DATETIME} is whole seconds).
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void millisecondCastsKeepMilliseconds(String version) throws Exception {
+        String[][] cases = {
+            {"CAST(\"ts\" AS TIMESTAMP(3)) = TIMESTAMP '2024-01-01 10:00:00.123'", "[1, 2, 3, 4]"},
+            {"CAST(\"tm\" AS TIME(3)) = TIME '10:00:00.123'", "[4]"},
+            {
+                "\"id\" = 3 AND CAST(CAST(\"ts\" AS VARCHAR(30)) AS TIMESTAMP(3)) = TIMESTAMP '2024-01-01 10:00:00.123'",
+                "[3]"
+            },
+            {
+                "\"id\" = 3 AND CAST('2024-01-01 10:00:00.' || CAST(\"id\" + 120 AS VARCHAR(3)) AS TIMESTAMP(3))"
+                        + " = TIMESTAMP '2024-01-01 10:00:00.123'",
+                "[3]"
+            },
+        };
+        String values = "SELECT CAST(\"ts\" AS TIMESTAMP(3)), CAST(\"tm\" AS TIME(3)),"
+                + " CAST(CAST(\"ts\" AS VARCHAR(30)) AS TIMESTAMP(3)),"
+                + " CAST('2024-01-01 10:00:00.' || CAST(\"id\" + 120 AS VARCHAR(3)) AS TIMESTAMP(3)),"
+                + " CAST('10:00:00.' || CAST(\"id\" + 120 AS VARCHAR(3)) AS TIME(3))"
+                + " FROM \"ts_micros\" WHERE \"id\" IN (3, 4) ORDER BY \"id\"";
+        List<List<String>> expected = List.of(
+                List.of(
+                        "2024-01-01 10:00:00.123",
+                        "00:00:00",
+                        "2024-01-01 10:00:00.123",
+                        "2024-01-01 10:00:00.123",
+                        "10:00:00.123"),
+                List.of(
+                        "2024-01-01 10:00:00.123",
+                        "10:00:00.123",
+                        "2024-01-01 10:00:00.123",
+                        "2024-01-01 10:00:00.124",
+                        "10:00:00.124"));
+        try (OssieEngine engine = engine(doc(version));
+                Connection factory = DriverManager.getConnection(factoryUrl(doc(version)))) {
+            for (String[] c : cases) {
+                String sql = "SELECT \"id\" FROM \"ts_micros\" WHERE " + c[0] + " ORDER BY \"id\"";
+                assertEquals(c[1], ids(engine.executeSql(sql)).toString(), "executeSql " + c[0]);
+                try (java.sql.PreparedStatement ps = factory.prepareStatement(sql)) {
+                    assertEquals(c[1], ids(ps).toString(), "factory " + c[0]);
+                }
+            }
+            assertEquals(expected, rows(engine.executeSql(values)), "executeSql " + values);
+            assertEquals(expected, rows(factory, values), "factory " + values);
+        }
+    }
+
+    /**
      * Dates and timestamps before the Gregorian calendar (15 October 1582), and in the ten days it
      * skipped, bind as the proleptic Gregorian values every warehouse stores, on the engine and the
      * factory path; a year with more than four digits, which no warehouse reads back, is rejected.

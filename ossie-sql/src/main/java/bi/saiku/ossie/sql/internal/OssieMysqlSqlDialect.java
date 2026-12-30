@@ -13,9 +13,12 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlAbstractDateTimeLiteral;
+import org.apache.calcite.sql.SqlAlienSystemTypeNameSpec;
 import org.apache.calcite.sql.SqlCall;
+import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
 import org.apache.calcite.sql.SqlNode;
@@ -25,6 +28,8 @@ import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
 import org.apache.calcite.sql.fun.SqlLibraryOperators;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.sql.parser.SqlParserPos;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -148,6 +153,22 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
         StringBuilder value = new StringBuilder();
         quoteStringLiteral(value, null, literal.toFormattedString());
         writer.literal("CAST(" + value + " AS TIME(6))");
+    }
+
+    /**
+     * {@code TIMESTAMP(p)} with fractional digits as {@code DATETIME(p)}. Calcite's MySQL dialect
+     * writes every {@code TIMESTAMP} cast as {@code DATETIME}, which MySQL reads as whole seconds,
+     * so {@code CAST('… 10:00:00.123' AS TIMESTAMP(3))} returned {@code 10:00:00}.
+     */
+    @Override
+    public @Nullable SqlNode getCastSpec(RelDataType type) {
+        if (type.getSqlTypeName() == SqlTypeName.TIMESTAMP && type.getPrecision() > 0) {
+            return new SqlDataTypeSpec(
+                    new SqlAlienSystemTypeNameSpec(
+                            "DATETIME(" + type.getPrecision() + ")", SqlTypeName.TIMESTAMP, SqlParserPos.ZERO),
+                    SqlParserPos.ZERO);
+        }
+        return super.getCastSpec(type);
     }
 
     @Override
