@@ -56,7 +56,8 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * warehouse. MySQL's stock dialect already allows 65 digits.
  *
  * <p>An unrecognised warehouse ({@link TargetEngine#OTHER}: Snowflake, Redshift, SQL Server,
- * Oracle…) keeps the dialect Calcite's auto-detection picks, rebuilt with a type system that allows
+ * Oracle…) keeps the dialect Calcite's auto-detection picks, with string literals that no engine
+ * can misread ({@link UnrecognisedWarehouse}), rebuilt with a type system that allows
  * 38-digit DECIMALs ({@link #widened}), so the casts of a rewritten {@code ROUND(a / b, 2)} or
  * {@code bigint / b} are not capped at 19 digits and overflow on the warehouse.
  *
@@ -133,7 +134,7 @@ public final class OssieSqlDialects {
                 case MYSQL -> OssieMysqlSqlDialect::create;
                 case POSTGRES -> OssieSqlDialects::legacyPostgres;
                 case H2 -> OssieSqlDialects::legacyH2;
-                case OTHER -> SqlDialectFactoryImpl.INSTANCE;
+                case OTHER -> UnrecognisedWarehouse::dialect;
             };
         }
         return switch (engine) {
@@ -141,7 +142,7 @@ public final class OssieSqlDialects {
             case H2 -> metaData -> H2;
             case POSTGRES -> OssieSqlDialects::postgres;
             case MYSQL -> OssieMysqlSqlDialect::create;
-            case OTHER -> metaData -> widened(SqlDialectFactoryImpl.INSTANCE.create(metaData), metaData);
+            case OTHER -> metaData -> widened(UnrecognisedWarehouse.dialect(metaData), metaData);
         };
     }
 

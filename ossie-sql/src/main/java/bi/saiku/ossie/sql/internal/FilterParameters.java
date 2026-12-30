@@ -30,7 +30,8 @@ import java.util.regex.Pattern;
  * <ul>
  *   <li>A single value compared with a character column stays a bind parameter: Calcite's JDBC
  *       adapter passes it on to the warehouse, so any character (including those outside
- *       ISO-8859-1, which Calcite string literals cannot hold) round-trips.
+ *       ISO-8859-1, which Calcite string literals cannot hold) round-trips. On Postgres it is a
+ *       string literal instead where it can be, so that it compares with ENUM columns too.
  *   <li>An IN list on a character column is written as string literals, which the pushdown
  *       dialects escape for each warehouse and which Calcite plans as one IN/range predicate
  *       whatever the list's length. Values that cannot be a literal (characters outside
@@ -72,8 +73,21 @@ public final class FilterParameters {
      */
     public static PreparedStatement prepare(Connection connection, Function<FilterValueWriter, String> translate)
             throws SQLException {
+        return prepare(connection, translate, false);
+    }
+
+    /**
+     * As {@link #prepare(Connection, Function)}; with {@code untypedLiterals}, a single value on a
+     * character column is written as a string literal, as IN lists are. Postgres needs that for its
+     * ENUM columns, which Calcite sees as VARCHAR: it gives a bare literal the column's type, but has
+     * no comparison between an ENUM and a VARCHAR parameter. Values with a backslash, or that cannot
+     * be a literal, stay bound.
+     */
+    public static PreparedStatement prepare(
+            Connection connection, Function<FilterValueWriter, String> translate, boolean untypedLiterals)
+            throws SQLException {
         try {
-            return prepareOnce(connection, translate);
+            return prepareOnce(connection, translate, untypedLiterals);
         } catch (StackOverflowError e) {
             throw new SQLNonTransientException(
                     "Filter too large to plan: reduce the number of filter values, or run the query on a thread with"
@@ -82,9 +96,10 @@ public final class FilterParameters {
         }
     }
 
-    private static PreparedStatement prepareOnce(Connection connection, Function<FilterValueWriter, String> translate)
+    private static PreparedStatement prepareOnce(
+            Connection connection, Function<FilterValueWriter, String> translate, boolean untypedLiterals)
             throws SQLException {
-        Markers markers = new Markers();
+        Markers markers = new Markers(untypedLiterals);
         String template = translate.apply(markers);
         List<Entry> occurrences = new ArrayList<>();
         String probeSql = markers.substitute(template, (i, entry) -> {
@@ -112,7 +127,7 @@ public final class FilterParameters {
     }
 
     private static boolean onlyCharacterValues(List<Entry> occurrences, List<FilterValueKind> kinds) {
-        return occurrences.stream().allMatch(e -> e instanceof Scalar)
+        return occurrences.stream().allMatch(e -> e instanceof Scalar scalar && !scalar.asLiteral())
                 && kinds.stream().allMatch(k -> k == FilterValueKind.CHARACTER);
     }
 
@@ -151,7 +166,8 @@ public final class FilterParameters {
         String sql(FilterValueKind kind, List<String> bound);
     }
 
-    private record Scalar(String value) implements Entry {
+    /** @param asLiteral whether the value is written as a literal on a character column, not bound */
+    private record Scalar(String value, boolean asLiteral) implements Entry {
         @Override
         public String probeSql() {
             return "?";
@@ -160,6 +176,7 @@ public final class FilterParameters {
         @Override
         public String sql(FilterValueKind kind, List<String> bound) {
             if (kind != FilterValueKind.CHARACTER) return kind.inline(value);
+            if (asLiteral) return OssieShelfSqlTranslator.stringLiteral(value);
             bound.add(value);
             return "?";
         }
@@ -215,10 +232,16 @@ public final class FilterParameters {
         private final String nonce = UUID.randomUUID().toString().replace("-", "");
         private final Pattern marker = Pattern.compile(DELIMITER + nonce + "_(\\d+)" + DELIMITER);
         private final List<Entry> entries = new ArrayList<>();
+        private final boolean untypedLiterals;
+
+        Markers(boolean untypedLiterals) {
+            this.untypedLiterals = untypedLiterals;
+        }
 
         @Override
         public String write(String value) {
-            return add(new Scalar(value));
+            boolean asLiteral = untypedLiterals && value != null && literalSafe(value) && value.indexOf('\\') < 0;
+            return add(new Scalar(value, asLiteral));
         }
 
         @Override

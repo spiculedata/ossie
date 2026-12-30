@@ -157,9 +157,11 @@ public final class OssieEngine implements AutoCloseable {
         String sql = compile(query);
         long start = System.currentTimeMillis();
         try (Connection conn = openConnection();
-                PreparedStatement stmt = FilterParameters.prepare(conn, values -> translator
-                        .withFilterValues(values)
-                        .translate(query, semantic, document.getVersion()));
+                PreparedStatement stmt = FilterParameters.prepare(
+                        conn,
+                        values -> translator.withFilterValues(values).translate(query, semantic, document.getVersion()),
+                        OssieSql2026Rewriter.TargetEngine.fromJdbcUrl(jdbcUrl)
+                                == OssieSql2026Rewriter.TargetEngine.POSTGRES);
                 ResultSet rs = stmt.executeQuery()) {
             return materialise(sql, rs, System.currentTimeMillis() - start, metricKeys(query));
         }

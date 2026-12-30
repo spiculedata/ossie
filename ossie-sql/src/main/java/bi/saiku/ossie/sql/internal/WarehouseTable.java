@@ -5,12 +5,20 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.apache.calcite.adapter.jdbc.JdbcTable;
 import org.apache.calcite.config.CalciteConnectionConfig;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeField;
+import org.apache.calcite.rex.RexBuilder;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.schema.Schema;
 import org.apache.calcite.schema.Statistic;
 import org.apache.calcite.schema.TranslatableTable;
@@ -47,14 +55,17 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
 
     private final TranslatableTable table;
     private final boolean charAsVarchar;
+    private final UndeclaredDecimals undeclaredDecimals;
 
     /**
      * @param table the warehouse's JDBC table
      * @param charAsVarchar whether {@code CHAR(n)} columns are exposed as {@code VARCHAR(n)}
+     * @param undeclaredDecimals finds the DECIMAL columns the warehouse declares no precision for
      */
-    WarehouseTable(TranslatableTable table, boolean charAsVarchar) {
+    WarehouseTable(TranslatableTable table, boolean charAsVarchar, UndeclaredDecimals undeclaredDecimals) {
         this.table = table;
         this.charAsVarchar = charAsVarchar;
+        this.undeclaredDecimals = undeclaredDecimals;
     }
 
     /** Whether tables of {@code engine} expose {@code CHAR(n)} columns as {@code VARCHAR(n)}. */
@@ -97,9 +108,26 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
         return typeFactory.createTypeWithNullability(varchar, type.isNullable());
     }
 
+    /**
+     * The warehouse table's scan, with each DECIMAL column that has no declared precision projected
+     * through {@link UntypedGuard}: a query that reads such a column fails while it is planned, with
+     * an error naming the column, and Calcite trims the projection away from queries that do not.
+     */
     @Override
     public RelNode toRel(RelOptTable.ToRelContext context, RelOptTable relOptTable) {
-        return table.toRel(context, relOptTable);
+        RelNode scan = table.toRel(context, relOptTable);
+        if (!(table instanceof JdbcTable jdbcTable)) return scan;
+        RelDataType rowType = scan.getRowType();
+        Map<String, String> undeclared = undeclaredDecimals.in(rowType, jdbcTable);
+        if (undeclared.isEmpty()) return scan;
+        RexBuilder rexBuilder = scan.getCluster().getRexBuilder();
+        List<RexNode> projects = new ArrayList<>();
+        for (RelDataTypeField field : rowType.getFieldList()) {
+            RexNode column = rexBuilder.makeInputRef(scan, field.getIndex());
+            String failure = undeclared.get(field.getName());
+            projects.add(failure == null ? column : UntypedGuard.guard(rexBuilder, column, failure));
+        }
+        return LogicalProject.create(scan, List.of(), projects, rowType.getFieldNames(), Set.of());
     }
 
     @Override

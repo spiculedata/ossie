@@ -40,14 +40,14 @@ OSI semantic models, this is the smallest thing that will do it.
 
 ### Quick start
 
-Add the dependency (Maven Central release is pending; snapshots are
+Add the dependency (Maven Central release is pending; releases are
 published to GitHub Packages under `spiculedata/ossie` in the meantime):
 
 ```xml
 <dependency>
     <groupId>bi.saiku.ossie</groupId>
     <artifactId>ossie-core</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 ```
 
@@ -292,7 +292,7 @@ relationship declarations, and executed on the underlying warehouse.
 <dependency>
     <groupId>bi.saiku.ossie</groupId>
     <artifactId>ossie-sql</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 ```
 
@@ -727,6 +727,15 @@ placement. Move the document to `0.3.0.dev0` for the full semantics.
   connection rather than pushing down 19-digit casts. A rebuilt dialect that ignores the type
   system it is given (BigQuery's still reports 19 digits) is used as is; BigQuery prints a bare
   `NUMERIC` cast, so this does not cap its casts.
+- A text value with a backslash is refused, with an error, on a warehouse that may read the
+  backslash as an escape and that Ossie has no dialect of its own for (Snowflake, BigQuery,
+  ClickHouse, Redshift, Hive, Spark, Firebolt, ParAccel and databases it does not recognise).
+  MySQL and MariaDB are recognised by product name when another driver's URL is used, and
+  escape it.
+- A `NUMERIC` column without a declared precision (Postgres, H2) cannot be read: a query that
+  uses it fails with an error naming the column, because its values would be rounded to whole
+  numbers. Declare it `NUMERIC(p, s)` or read it through a view that casts it. Other columns of
+  the table are unaffected (with Calcite 1.41, Calcite itself rejects the whole table).
 - `DATE_PART` parts other than year, quarter, month, day, hour, minute, second, dayofyear and
   dayofweek (for example `week`, `millisecond`) are passed through unchanged.
 - NULL placement assumes the warehouse's default session settings (H2 `DEFAULT_NULL_ORDERING`,
