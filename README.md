@@ -498,13 +498,19 @@ The engine picks one of two modes from the document's `version`:
     "RELY"-style opt-in that skips it for keys known to be unique may
     come later.)
   - Cost: every branch that joins another dataset takes `SELECT
-    DISTINCT` over the numbered home rows before aggregating. On a
-    clean star (orders → customers on a unique key, best of three runs,
-    0.2.0 against the previous trusted-key plan), grouping by a customer
-    column took 139 ms instead of 34 ms on H2 (20k orders), 95 instead
-    of 46 on DuckDB (1M), 686 instead of 120 on Postgres (1M) and 746
-    instead of 286 on MySQL (300k), about 2 to 6 times as long; with a
-    filter on customers instead, 1.0 to 3.2 times.
+    DISTINCT` over the numbered home rows before aggregating, which
+    grows with the number of home rows. On a clean star (unique keys,
+    0.2.0 against the previous trusted-key plan), it takes roughly 5 to
+    10 times as long on PostgreSQL at 1 to 2 million home rows (2M
+    orders against 1k customers: 206 ms to 2173 ms grouped by a customer
+    column, 159 ms to 758 ms filtered on one), about 1.4 to 2.7 times on
+    DuckDB, and about 2 to 4 times on H2 and MySQL at smaller sizes.
+    PostgreSQL suffers most because the row numbering
+    (`ROW_NUMBER() OVER ()`) keeps it from planning the query in
+    parallel: it numbers every row in one serial pass and then
+    de-duplicates every joined row in one hash aggregate, where the
+    trusted-key plan aggregated in parallel workers. The ratio therefore
+    grows with the table.
   - Legacy documents (`0.1.x`, `0.2.0.dev0`) do not get this: their
     shelf queries join the datasets plainly (star-join semantics), so a
     "many-to-one" key that matches several rows repeats the rows it
