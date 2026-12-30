@@ -54,7 +54,9 @@ class MySqlWideUnsignedDecimalTest {
             Object value = engine.executeSql("SELECT COALESCE(ok, 0) AS v FROM t")
                     .getRecords()
                     .get(0)
-                    .get("v");
+                    .values()
+                    .iterator()
+                    .next();
             assertEquals(0, new BigDecimal("1234567890123456789012345.67").compareTo(new BigDecimal(value.toString())));
         }
     }

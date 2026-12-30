@@ -6,7 +6,6 @@ package bi.saiku.ossie.sql.pushdown;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
-import bi.saiku.ossie.OssieYamlReader;
 import bi.saiku.ossie.sql.OssieEngine;
 import java.math.BigDecimal;
 import java.nio.file.Files;
@@ -421,10 +420,8 @@ public abstract class ParameterFitContract {
                 + "\"operand\":{\"ossieYaml\":\"" + yaml + "\",\"jdbcUrl\":\"" + jdbcUrl() + "\"" + credentials
                 + "}}]}";
         Path json = Files.writeString(Files.createTempFile(modelDir, "params-", ".json"), model);
-        String typeSystem =
-                "0.3.0.dev0".equals(new OssieYamlReader().readString(doc).getVersion())
-                        ? ";typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE"
-                        : "";
+        // Documents of every version need the type system (#35).
+        String typeSystem = ";typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE";
         return "jdbc:calcite:model=" + json + ";caseSensitive=false" + typeSystem;
     }
 }
