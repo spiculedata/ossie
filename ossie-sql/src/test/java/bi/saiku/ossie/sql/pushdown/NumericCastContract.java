@@ -70,6 +70,21 @@ public abstract class NumericCastContract {
         {"CAST(\"b\" AS DECIMAL(10, 2))", ERR},
         {"CAST(\"i\" AS DECIMAL(5, 2))", ERR},
         {"CAST(\"i\" AS DECIMAL(8, 2))", "123456.00"},
+        // numbers narrowed to an integer type they do not fit
+        {"CAST(\"u\" AS BIGINT)", ERR},
+        {"CAST(\"u\" AS INTEGER)", ERR},
+        {"CAST(\"u\" AS DECIMAL(19, 0))", ERR},
+        {"CAST(\"b\" AS INTEGER)", ERR},
+        {"CAST(\"f\" AS INTEGER)", ERR},
+        {"CAST(\"f\" AS BIGINT)", "10000000000"},
+        {"CAST(\"d\" * 10 AS SMALLINT)", ERR},
+        {"CAST(\"i\" - 111111 AS INTEGER)", "12345"},
+        {"CAST(-\"u\" AS BIGINT)", ERR},
+        // arithmetic narrowed to a DECIMAL it does not fit
+        {"CAST(\"b\" * 10 AS DECIMAL(12, 2))", ERR},
+        {"CAST(\"d\" * \"d\" AS DECIMAL(10, 2))", ERR},
+        {"CAST(\"f\" + 1 AS DECIMAL(10, 2))", ERR},
+        {"CAST(\"d\" + 1 AS DECIMAL(7, 2))", "12346.67"},
         {"\"d\" * \"d\"", "~152415567.7489"},
         {"\"d\" * \"d\" * \"d\" * \"d\"", "~23230505292219525.81345121"},
     };
@@ -92,6 +107,11 @@ public abstract class NumericCastContract {
         return true;
     }
 
+    /** A DECIMAL(20, 0) column holding 2^64 - 1 (MySQL / MariaDB: DECIMAL(20, 0) UNSIGNED). */
+    protected String wideDecimalType() {
+        return "DECIMAL(20, 0)";
+    }
+
     protected String doubleType() {
         return "DOUBLE";
     }
@@ -103,8 +123,9 @@ public abstract class NumericCastContract {
             st.execute("DROP TABLE IF EXISTS edge_vals");
             st.execute("CREATE TABLE edge_vals (id INT, s VARCHAR(40))");
             st.execute("DROP TABLE IF EXISTS num_vals");
-            st.execute("CREATE TABLE num_vals (id INT, d DECIMAL(10, 2), f " + doubleType() + ", b BIGINT, i INT)");
-            st.execute("INSERT INTO num_vals VALUES (1, 12345.67, 1e10, 99999999999, 123456)");
+            st.execute("CREATE TABLE num_vals (id INT, d DECIMAL(10, 2), f " + doubleType() + ", b BIGINT, i INT, u "
+                    + wideDecimalType() + ")");
+            st.execute("INSERT INTO num_vals VALUES (1, 12345.67, 1e10, 99999999999, 123456, 18446744073709551615)");
             try (PreparedStatement ps = c.prepareStatement("INSERT INTO edge_vals VALUES (?, ?)")) {
                 for (int i = 0; i < STRINGS.size(); i++) {
                     ps.setInt(1, i + 1);

@@ -24,4 +24,9 @@ class MySqlNoBackslashEscapesNumericCastTest extends NumericCastContract {
     protected String password() {
         return db.password();
     }
+
+    @Override
+    protected String wideDecimalType() {
+        return "DECIMAL(20, 0) UNSIGNED";
+    }
 }

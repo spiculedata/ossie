@@ -29,4 +29,9 @@ class MariaDbNoBackslashEscapesNumericCastTest extends NumericCastContract {
     protected boolean castsToReal() {
         return false;
     }
+
+    @Override
+    protected String wideDecimalType() {
+        return "DECIMAL(20, 0) UNSIGNED";
+    }
 }
