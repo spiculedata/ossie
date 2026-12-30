@@ -77,6 +77,7 @@ public class OssieSchemaFactory implements SchemaFactory {
         // already installed by the time the first query needs it.
         OssieAutoJoinRule.installPlannerHook();
         ReadOnlyTables.install();
+        InListConversion.install();
     }
 
     public static final String OP_OSSIE_YAML = "ossieYaml";
@@ -188,7 +189,8 @@ public class OssieSchemaFactory implements SchemaFactory {
                     ds,
                     JdbcSchema.createDialect(dialectFactory, ds),
                     chosen,
-                    doc.getVersion());
+                    doc.getVersion(),
+                    TargetEngine.fromJdbcUrl(jdbcUrl));
             parentSchema.add(hiddenName, jdbc);
         }
         OssieSchema schema =

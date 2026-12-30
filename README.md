@@ -561,6 +561,31 @@ dialect with string literals escaped as MySQL reads them (backslashes
 included), for documents of every version; when the server's `sql_mode`
 includes `NO_BACKSLASH_ESCAPES`, only quotes are doubled.
 
+On MySQL / MariaDB, fixed-width `CHAR(n)` columns reach Calcite as
+`VARCHAR(n)`, for documents of every version, through the engine and
+through your own `OssieSchemaFactory` connection alike. Calcite would
+otherwise compare a `CHAR(n)` column with string literals padded to `n`
+characters, which MySQL's default (no-pad) collations never match: filters
+such as `c IN ('EAST', 'WEST')` returned no rows. Literals now reach MySQL
+as written and it applies its own `CHAR` rules, as in SQL run on it
+directly; `CHAR` values come back without trailing spaces, as MySQL
+returns them.
+
+IN lists stay predicates, pushed to the warehouse as `IN (...)`, in shelf
+filters, in raw SQL run on a connection that holds an Ossie schema (engine or
+factory), and in the expressions of metrics read through their views. By
+default Calcite turns an IN list of 20 or more values into a join with
+`VALUES`; on Postgres those values are compared with a `CHAR(n)` column as
+text, so the list matched no rows and NOT IN matched every row. Ossie sets
+Calcite's IN-list threshold through a global Calcite hook that applies only to
+statements on connections with an Ossie schema; other Calcite connections in
+the same JVM keep the default. Calcite expands views without that hook, so a
+metric view's SQL has each long list rewritten as ORs of IN lists (ANDs of NOT
+IN lists) of at most 19 values. This is tested on Postgres, MySQL, DuckDB and
+H2 with lists of up to 3001 values. A pushed-down list is not split for
+warehouses that cap its length: Oracle rejects more than 1000 values in one
+IN list (ORA-01795).
+
 ---
 
 ## OSSIE_SQL_2026 semantics

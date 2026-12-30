@@ -56,6 +56,7 @@ public final class OssieConnections implements AutoCloseable {
     static {
         OssieAutoJoinRule.installPlannerHook();
         ReadOnlyTables.install();
+        InListConversion.install();
     }
 
     /**
@@ -115,8 +116,14 @@ public final class OssieConnections implements AutoCloseable {
         // Calcite only uses the parent to address the sub-schema by name from generated code,
         // relative to each connection's root, so a detached root serves every connection.
         SchemaPlus detachedRoot = CalciteSchema.createRootSchema(false).plus();
-        ModelTablesJdbcSchema warehouse =
-                ModelTablesJdbcSchema.create(detachedRoot, warehouseName, pool, dialect(), model, documentVersion);
+        ModelTablesJdbcSchema warehouse = ModelTablesJdbcSchema.create(
+                detachedRoot,
+                warehouseName,
+                pool,
+                dialect(),
+                model,
+                documentVersion,
+                TargetEngine.fromJdbcUrl(jdbcUrl));
         OssieSchema ossie =
                 new OssieSchema(model, warehouse, warehouseName, documentVersion, TargetEngine.fromJdbcUrl(jdbcUrl));
         ossie.bindSchemaName(model.getName());
