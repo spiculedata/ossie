@@ -61,6 +61,9 @@ import org.slf4j.LoggerFactory;
  * <p>{@code ^}, integer division and division by zero are written as {@link ArithmeticUnparse}
  * describes: XOR as a signed {@code ^}, integer division as {@code DIV}, and a divisor that may be
  * zero guarded so that the query fails instead of returning NULL.
+ *
+ * <p>String operations whose MySQL result differs from Calcite's, such as {@code SUBSTRING} with a
+ * start of zero or less, are written by {@link WarehouseStrings}.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -132,6 +135,7 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
                     .unparse(writer, leftPrec, rightPrec);
             return;
         }
+        if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.MYSQL)) return;
         if (DatePartUnparse.mysql(writer, call)) return;
         if (backslashEscapes && LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
         super.unparseCall(writer, call, leftPrec, rightPrec);

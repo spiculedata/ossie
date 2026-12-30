@@ -66,9 +66,10 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * <p>The other dialects are used for {@code 0.3.0.dev0} documents only ({@link
  * PortableExpressions#usesOssieSemantics}), where every expression is OSSIE_SQL_2026. A legacy
  * document of any version keeps the dialects it had before (Calcite's Postgres dialect for DuckDB,
- * Calcite's auto-detection otherwise) and its SQL pushes down unchanged, MySQL's string literals
- * and {@code LIKE} apart, except that their DECIMAL casts allow 38 digits, as the {@link
- * OssieTypeSystem} every connection uses derives them (an AVG is cast to a 38-digit DECIMAL).
+ * Calcite's auto-detection otherwise) and its SQL pushes down unchanged, MySQL's string literals,
+ * {@code LIKE} and the string operations of {@link WarehouseStrings} apart, except that their
+ * DECIMAL casts allow 38 digits, as the {@link OssieTypeSystem} every connection uses derives them
+ * (an AVG is cast to a 38-digit DECIMAL).
  *
  * <p>On Postgres, H2 and MySQL, for documents of every version, a {@code LIKE} without {@code
  * ESCAPE} is written with {@code ESCAPE ''} ({@link LikeEscapeUnparse}): those warehouses read a
@@ -82,6 +83,10 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * <p>On DuckDB, H2, Postgres and MySQL, for documents of every version, {@code ^} (bitwise XOR),
  * integer division and division by zero are written so the warehouse gives Calcite's value or an
  * error ({@link ArithmeticUnparse}), {@link #LEGACY_DUCKDB} included.
+ *
+ * <p>On H2, DuckDB and MySQL, for documents of every version, string operations whose native result
+ * differs from Calcite's are written so that the warehouse returns Calcite's value or fails ({@link
+ * WarehouseStrings}).
  */
 public final class OssieSqlDialects {
 
@@ -99,7 +104,8 @@ public final class OssieSqlDialects {
      * FIRST (#53); {@code EXTRACT(DOW)} written as Calcite's Sunday-first day number ({@link
      * DatePartUnparse}, #36); {@code FLOOR(d TO WEEK)} starting weeks on Sunday as Calcite does
      * ({@link WeekStart}, #49); {@code ^}, integer division and division by zero as {@link
-     * ArithmeticUnparse} writes them, and DuckDB's unsigned types in casts (#44).
+     * ArithmeticUnparse} writes them, and DuckDB's unsigned types in casts (#44); the string
+     * semantics of {@link WarehouseStrings} (#38).
      */
     public static final SqlDialect LEGACY_DUCKDB =
             new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT
@@ -122,6 +128,7 @@ public final class OssieSqlDialects {
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                     if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.DUCKDB)) return;
                     if (DatePartUnparse.postgresOrDuckDb(writer, call)) return;
+                    if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB)) return;
                     super.unparseCall(writer, call, leftPrec, rightPrec);
                 }
             };
@@ -152,6 +159,7 @@ public final class OssieSqlDialects {
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                     if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.DUCKDB)) return;
                     if (DatePartUnparse.postgresOrDuckDb(writer, call)) return;
+                    if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.DUCKDB)) return;
                     super.unparseCall(writer, call, leftPrec, rightPrec);
                 }
             };
@@ -174,6 +182,7 @@ public final class OssieSqlDialects {
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                     if (DatetimeFloorUnparse.h2(writer, call)) return;
                     if (DatePartUnparse.h2(writer, call)) return;
+                    if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.H2)) return;
                     if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
                     if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.H2)) return;
                     super.unparseCall(writer, castSelectedParameter(call), leftPrec, rightPrec);
@@ -280,6 +289,7 @@ public final class OssieSqlDialects {
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                 if (DatePartUnparse.h2(writer, call)) return;
+                if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.H2)) return;
                 if (LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
                 if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, Style.H2)) return;
                 super.unparseCall(writer, call, leftPrec, rightPrec);
