@@ -27,7 +27,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 /**
  * DuckDB's DECIMAL quotients, averages, variances and narrowing casts give the values H2 gives
  * through Ossie (H2 divides DECIMALs exactly, at Calcite's declared scale), for both document
- * versions. These are the review's PX44 and PR44 repros of #44; the fix is owned by #43
+ * versions, except where H2 departs from Calcite ({@link #expected}). These are the review's PX44 and PR44 repros of #44; the fix is owned by #43
  * (NumericUnparse), so on a branch without it these tests fail.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -125,7 +125,20 @@ class DuckDbExactDivisionReproTest {
     @ParameterizedTest(name = "{0}: {1}")
     @MethodSource("cases")
     void duckDbGivesTheValuesH2Gives(String version, String sql) throws Exception {
-        assertEquals(rows(h2Url(), version, sql), rows(duckDbUrl(), version, sql), sql);
+        assertEquals(expected(version, sql), rows(duckDbUrl(), version, sql), sql);
+    }
+
+    /**
+     * H2's rows for {@code sql}, except where H2 departs from Calcite: in a legacy document, AVG of
+     * a BIGINT column is a BIGINT, which Calcite truncates (the integer mean of group a is
+     * 27670116110564327408 / 3 = 9223372036854775802.67, so 9223372036854775802, as on MySQL and
+     * MariaDB) while H2's cast to BIGINT rounds it to ...803.
+     */
+    private List<String> expected(String version, String sql) throws Exception {
+        if (version.equals("0.2.0.dev0") && sql.contains("AVG(\"b\")")) {
+            return List.of("a:9223372036854775802", "b:3000000001");
+        }
+        return rows(h2Url(), version, sql);
     }
 
     private List<String> rows(String url, String version, String sql) throws Exception {
