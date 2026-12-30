@@ -745,8 +745,12 @@ raw `executeSql` included:
 
 **Full OSSIE_SQL_2026 guarantees are for `0.3.0.dev0` documents.** Legacy documents (any version)
 keep the previous dialects and Calcite's default type system, so ANSI_SQL expressions and sorts
-push down exactly as before; that includes `AVG` of an integer or DECIMAL column, which Calcite
-returns in the column's type (an integer mean is truncated). In a `0.2.0.dev0` document a portable-only expression gets the text
+push down as before, except for the integer-division and division-by-zero changes listed in the
+release notes. `AVG` of an integer or DECIMAL column is still returned in the column's type, and an
+integer mean is truncated toward zero. On DuckDB and MySQL the division in Calcite's `AVG` and
+`STDDEV` / `VAR` expansions used to be exact and is now an integer division, so these results
+change for small values too: `AVG` of {1, -2, 3} is `0` (it was `1`), and these engines now agree
+with H2, PostgreSQL and Calcite. In a `0.2.0.dev0` document a portable-only expression gets the text
 rewrites under that legacy type system: its sorts use the warehouse's native NULL placement, and
 DECIMAL casts Calcite pushes down stay capped at 19 digits, so true division of values from about
 10^18, and the expanded `ROUND` of a quotient from about 10^10, can overflow (known gap). Move the
