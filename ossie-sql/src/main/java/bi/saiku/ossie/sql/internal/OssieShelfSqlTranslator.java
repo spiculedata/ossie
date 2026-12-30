@@ -151,7 +151,7 @@ public final class OssieShelfSqlTranslator {
         dimensions.addAll(query.getColumns());
         for (OssieQuery.FieldRef f : dimensions) {
             String qref = qualifiedField(f, expressions);
-            selectCols.add(qref + " AS " + quoteAlias(f.getDataset() + "." + f.getField()));
+            selectCols.add(qref + " AS " + quoteAlias(OutputNames.of(f)));
             groupByCols.add(qref);
         }
         for (NamedMetric m : metrics) selectCols.add(metricColumn(m));
@@ -176,7 +176,9 @@ public final class OssieShelfSqlTranslator {
             sql.append(" GROUP BY ").append(String.join(", ", groupByCols));
         }
 
-        return sql.append(orderByAndLimit(query, expressions)).toString();
+        String text = sql.append(orderByAndLimit(query, expressions)).toString();
+        OutputNames.requireUnique(query);
+        return text;
     }
 
     private String orderByAndLimit(OssieQuery query, ShelfExpressions expressions) {
