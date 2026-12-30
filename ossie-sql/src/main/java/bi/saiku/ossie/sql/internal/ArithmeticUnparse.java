@@ -59,6 +59,7 @@ final class ArithmeticUnparse {
      * DivisionGuard#h2Modulo}); anything else is returned as is.
      */
     static RexNode prepare(RexNode rex, Style style) {
+        if (style == Style.DUCKDB) return DivisionGuard.prepare(DuckDbDecimalCasts.rounded(rex), false);
         if (style.dividesExactly()) return DivisionGuard.prepare(rex, style == Style.MYSQL);
         return style == Style.H2 ? DivisionGuard.h2Modulo(rex) : rex;
     }

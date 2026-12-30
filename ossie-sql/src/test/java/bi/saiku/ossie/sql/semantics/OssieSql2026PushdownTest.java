@@ -85,20 +85,14 @@ class OssieSql2026PushdownTest {
         assertEquals("SELECT CAST(\"A\" AS DECIMAL(12, 1)) / \"B\" AS \"R\" FROM \"T\"", pushed("A / B", POSTGRES, PG));
         // MySQL: a scale-6 dividend, for its div_precision_increment (EngineFunctionRewriteTest).
         assertEquals("SELECT CAST(`A` AS DECIMAL(17, 6)) / `B` AS `R` FROM `T`", pushed("A / B", MYSQL, MY));
-        // DuckDB divides by zero without an error, so the divisor is guarded (ArithmeticUnparse)
-        assertEquals(
-                "SELECT COALESCE((CAST(\"A\" AS DECIMAL(12, 1))) / NULLIF((\"B\"), 0), CASE WHEN (\"A\") IS NOT NULL"
-                        + " AND (\"B\") IS NOT NULL THEN error('Division by zero') END) AS \"R\" FROM \"T\"",
-                pushed("A / B", DUCKDB, DUCK));
+        // DuckDB divides by zero without an error and divides DECIMALs in DOUBLE (ArithmeticUnparse)
+        assertEquals(duckDbQuotient("CAST(\"A\" AS DECIMAL(12, 1))", "\"A\""), pushed("A / B", DUCKDB, DUCK));
     }
 
     @Test
     void bigintDividendWidensWithoutOverflowUnderTheEngineTypeSystem() {
         String expected = "SELECT CAST(\"BI\" AS DECIMAL(21, 1)) / \"B\" AS \"R\" FROM \"T\"";
-        assertEquals(
-                "SELECT COALESCE((CAST(\"BI\" AS DECIMAL(21, 1))) / NULLIF((\"B\"), 0), CASE WHEN (\"BI\") IS NOT NULL"
-                        + " AND (\"B\") IS NOT NULL THEN error('Division by zero') END) AS \"R\" FROM \"T\"",
-                pushed("BI / B", DUCKDB, DUCK));
+        assertEquals(duckDbQuotient("CAST(\"BI\" AS DECIMAL(21, 1))", "\"BI\""), pushed("BI / B", DUCKDB, DUCK));
         assertEquals(expected, pushed("BI / B", POSTGRES, OssieSqlDialects.postgres(PostgresMetaData.create())));
         assertEquals(expected, pushed("BI / B", H2, OssieSqlDialects.H2));
     }
@@ -276,5 +270,18 @@ class OssieSql2026PushdownTest {
         assertEquals(H2, TargetEngine.fromJdbcUrl("jdbc:h2:mem:x"));
         assertEquals(TargetEngine.OTHER, TargetEngine.fromJdbcUrl("jdbc:snowflake://x"));
         assertEquals(TargetEngine.OTHER, TargetEngine.fromJdbcUrl(null));
+    }
+
+    /**
+     * DuckDB's exact quotient of {@code dividend} (a DECIMAL(p, 1)) by {@code "B"}, to scale 12, guarded
+     * against a zero divisor (DuckDbExactDivision): DuckDB divides DECIMALs in DOUBLE.
+     */
+    private static String duckDbQuotient(String dividend, String leaf) {
+        String n = "CAST(replace(CAST(CAST((" + dividend + ") AS DECIMAL(38, 1)) AS VARCHAR), '.', '') AS HUGEINT)"
+                + " * CAST(100000000000 AS HUGEINT)";
+        String t = "((2 * " + n + ") // NULLIF(CAST((\"B\") AS HUGEINT), 0)) ";
+        return "SELECT COALESCE(CAST(CAST((" + t + "+ SIGN(" + t + ")) // 2 AS DECIMAL(38, 0)) * 0.000000000001"
+                + " AS DECIMAL(38, 12)), CASE WHEN (" + leaf + ") IS NOT NULL AND (\"B\") IS NOT NULL THEN"
+                + " error('Division by zero') END) AS \"R\" FROM \"T\"";
     }
 }

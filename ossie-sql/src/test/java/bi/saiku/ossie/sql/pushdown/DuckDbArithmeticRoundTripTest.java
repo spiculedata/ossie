@@ -7,7 +7,10 @@ package bi.saiku.ossie.sql.pushdown;
 import java.nio.file.Path;
 import org.junit.jupiter.api.io.TempDir;
 
-/** {@link ArithmeticRoundTripContract} on an embedded DuckDB database. */
+/**
+ * {@link ArithmeticRoundTripContract} on an embedded DuckDB database. Its unsigned columns are
+ * tested in {@link DuckDbUnsignedRoundTripTest}: a UBIGINT quotient fails there.
+ */
 class DuckDbArithmeticRoundTripTest extends ArithmeticRoundTripContract {
 
     @TempDir
@@ -16,11 +19,6 @@ class DuckDbArithmeticRoundTripTest extends ArithmeticRoundTripContract {
     @Override
     protected String jdbcUrl() {
         return "jdbc:duckdb:" + dir.resolve("arith.duckdb").toAbsolutePath();
-    }
-
-    @Override
-    protected String[] unsignedTypes() {
-        return new String[] {"UBIGINT", "UINTEGER"};
     }
 
     @Override
