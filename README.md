@@ -600,6 +600,44 @@ as written and it applies its own `CHAR` rules, as in SQL run on it
 directly; `CHAR` values come back without trailing spaces, as MySQL
 returns them.
 
+`CHAR(n)` values follow Postgres's model on every warehouse, for documents
+of every version:
+
+- A `CHAR(n)` value keeps its pad inside expressions: concatenation,
+  `CHAR_LENGTH`, `POSITION`, `SUBSTRING` and the value returned
+  (`c || '|'` is `'ab   |'` for a `CHAR(5)` column holding `'ab'`, on
+  warehouses that store the pad: H2 and Postgres).
+- A cast or conversion of a `CHAR(n)` value to `VARCHAR`, written in the
+  query or added by Calcite (as when a `CHAR` value is compared with a
+  `VARCHAR` one, or combined with one in `COALESCE`, `CASE` or `UNION`),
+  drops the pad, as Postgres converts `bpchar` to `text`:
+  `CAST(c AS VARCHAR(5)) || '|'` is `'ab|'`. A cast to a shorter
+  `VARCHAR(m)` keeps the pad up to `m` characters.
+- In comparisons the `CHAR` side's pad never counts, so a `CHAR(5)` key
+  joins a `VARCHAR(5)` key holding the same text, and `UPPER(c) = 'AB'`
+  is true. Trailing spaces in a `VARCHAR` value do count: `c = v` is false
+  when `v` holds `'ab '`, as on Postgres, MySQL and DuckDB.
+
+MySQL strips the pad when it reads a `CHAR` column and DuckDB has no `CHAR`
+type, so there `c || '|'` is `'ab|'`. Value changes for existing 0.1 / 0.2
+documents and raw SQL (`c` a `CHAR(5)` column holding `'ab'`, `v` and `s`
+`VARCHAR` columns):
+
+- Postgres: `CHAR_LENGTH(c)` is 5 (was 2), so a filter such as
+  `CHAR_LENGTH(c) = 2` keeps no rows (it kept the row); `c || s` keeps the
+  pad (`'ab   abc'`, was `'ababc'`); `UPPER(c) = 'AB'`,
+  `LOWER(c) IN ('ab', 'cd')` and `c || '' = 'ab'` are true (were false).
+- H2: a `CHAR` key joined to a `VARCHAR` key now matches (it matched no
+  rows); `c = v` and `UPPER(c) = UPPER(v)` are true for equal text; values
+  converted to `VARCHAR` lose the pad, so `COALESCE(c, v) || '|'` and
+  `CASE WHEN ... THEN c ELSE v END || '|'` are `'ab|'` (were `'ab   |'`), a
+  `UNION` of `c` and `v` no longer keeps `'ab   '` and `'ab'` as two
+  values, and `GROUP BY CASE WHEN ... THEN c ELSE v END` puts them in one
+  group; `c LIKE 'ab'` is false (was true).
+- MySQL, Postgres and DuckDB: `CAST(s AS CHAR(5)) || '|'` is padded
+  (`'abc  |'`), `CHAR_LENGTH(CAST(s AS CHAR(5)))` is 5, and on DuckDB
+  `CAST(s AS CHAR(2))` truncates to `'ab'`.
+
 IN lists stay predicates, pushed to the warehouse as `IN (...)`, in shelf
 filters, in raw SQL run on a connection that holds an Ossie schema (engine or
 factory), and in the expressions of metrics read through their views. By
