@@ -4,15 +4,28 @@
  */
 package bi.saiku.ossie.sql.internal;
 
+import bi.saiku.ossie.model.Dataset;
 import bi.saiku.ossie.model.SemanticModel;
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Collectors;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import javax.sql.DataSource;
 import org.apache.calcite.adapter.jdbc.JdbcConvention;
 import org.apache.calcite.adapter.jdbc.JdbcSchema;
+import org.apache.calcite.adapter.jdbc.JdbcTable;
 import org.apache.calcite.linq4j.tree.Expression;
 import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.schema.Schemas;
@@ -22,6 +35,7 @@ import org.apache.calcite.schema.lookup.IgnoreCaseLookup;
 import org.apache.calcite.schema.lookup.LikePattern;
 import org.apache.calcite.schema.lookup.Lookup;
 import org.apache.calcite.sql.SqlDialect;
+import org.apache.calcite.sql.type.SqlTypeName;
 
 /**
  * The hidden warehouse sub-schema ({@code __<model>_jdbc}) the Ossie datasets read from,
@@ -29,26 +43,47 @@ import org.apache.calcite.sql.SqlDialect;
  * views only ever read their own sources, so they work unchanged; raw SQL over a connection
  * reaches the warehouse only through the model's tables, never other tables of the same
  * catalog and schema. Names match ignoring case, as dataset sources do.
+ *
+ * <p>A dataset source with a schema qualifier ({@code schema.table}, {@code catalog.schema.table},
+ * or a structured identifier) is read from that schema: its table comes from a {@link JdbcSchema}
+ * of that catalog and schema, whose tables Calcite names fully qualified in the SQL it pushes down.
+ * On MySQL and MariaDB, whose schemas are databases (JDBC catalogs), a single qualifier names the
+ * catalog. The qualifier matches the warehouse's catalog and schema names ignoring case; when it
+ * matches none the table is missing ({@link MissingSourceTable}), never read from the default
+ * schema. One table name read from two schemas is rejected, as the hidden schema names tables by
+ * their table name alone.
  */
 public final class ModelTablesJdbcSchema extends JdbcSchema {
 
-    private final Set<String> modelTables;
+    /** Lower-cased source table name to its schema qualifier (empty for the default schema). */
+    private final Map<String, List<String>> modelTables;
+
+    private final JdbcConvention convention;
+    private final boolean qualifierNamesCatalog;
+    private final ConcurrentMap<List<String>, Optional<JdbcSchema>> qualifiedSchemas = new ConcurrentHashMap<>();
     private final boolean charAsVarchar;
 
     /** Finds the DECIMAL columns the warehouse declares no precision for, read once per table. */
     final UndeclaredDecimals undeclaredDecimals = new UndeclaredDecimals();
 
+    private final boolean typesUnsignedColumns;
+    private final Map<List<String>, Map<String, SqlTypeName>> unsignedColumns = new ConcurrentHashMap<>();
     private final Lookup<Table> tables = new ModelTablesLookup();
 
     private ModelTablesJdbcSchema(
             DataSource dataSource,
             SqlDialect dialect,
             JdbcConvention convention,
-            Set<String> modelTables,
-            boolean charAsVarchar) {
+            Map<String, List<String>> modelTables,
+            boolean qualifierNamesCatalog,
+            boolean charAsVarchar,
+            boolean typesUnsignedColumns) {
         super(dataSource, dialect, convention, null, null);
         this.modelTables = modelTables;
+        this.convention = convention;
+        this.qualifierNamesCatalog = qualifierNamesCatalog;
         this.charAsVarchar = charAsVarchar;
+        this.typesUnsignedColumns = typesUnsignedColumns;
     }
 
     /**
@@ -60,7 +95,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
      * @param documentVersion the Ossie document's {@code version} (the tables of every version are
      *     read only on connections with {@link OssieTypeSystem}, see {@link WarehouseTable})
      * @param engine the warehouse, which decides how {@code CHAR} columns are exposed ({@link
-     *     WarehouseTable#exposesCharAsVarchar})
+     *     WarehouseTable#exposesCharAsVarchar}) and, on DuckDB, the types of unsigned columns
+     *     ({@link DuckDbUnsignedColumns})
      */
     public static ModelTablesJdbcSchema create(
             SchemaPlus parentSchema,
@@ -73,15 +109,107 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
         Expression expression = Schemas.subSchemaExpression(parentSchema, name, JdbcSchema.class);
         JdbcConvention convention = JdbcConvention.of(dialect, expression, name);
         return new ModelTablesJdbcSchema(
-                dataSource, dialect, convention, sourceTables(model), WarehouseTable.exposesCharAsVarchar(engine));
+                dataSource,
+                dialect,
+                convention,
+                sourceTables(model),
+                engine == TargetEngine.MYSQL,
+                WarehouseTable.exposesCharAsVarchar(engine),
+                engine == TargetEngine.DUCKDB);
     }
 
-    /** The lower-cased source table names of the model's datasets. */
-    private static Set<String> sourceTables(SemanticModel model) {
-        return model.getDatasets().stream()
-                .map(DatasetSources::tableName)
+    /**
+     * The lower-cased source table names of the model's datasets, each with its schema qualifier.
+     *
+     * @throws IllegalArgumentException when two datasets read tables of one name from different
+     *     schemas
+     */
+    private static Map<String, List<String>> sourceTables(SemanticModel model) {
+        Map<String, List<String>> tables = new LinkedHashMap<>();
+        Map<String, String> readers = new LinkedHashMap<>();
+        for (Dataset dataset : model.getDatasets()) {
+            String table = fold(DatasetSources.tableName(dataset));
+            List<String> qualifier = DatasetSources.qualifier(dataset);
+            List<String> earlier = tables.putIfAbsent(table, qualifier);
+            readers.putIfAbsent(table, dataset.getName());
+            if (earlier != null && !sameQualifier(earlier, qualifier)) {
+                throw new IllegalArgumentException("Ossie datasets '" + readers.get(table) + "' and '"
+                        + dataset.getName() + "' read tables named '" + DatasetSources.tableName(dataset)
+                        + "' from different schemas (" + display(earlier) + " and " + display(qualifier)
+                        + "); ossie-sql reads one table of a name per model");
+            }
+        }
+        return Collections.unmodifiableMap(tables);
+    }
+
+    private static boolean sameQualifier(List<String> a, List<String> b) {
+        return a.stream()
                 .map(ModelTablesJdbcSchema::fold)
-                .collect(Collectors.toCollection(LinkedHashSet::new));
+                .toList()
+                .equals(b.stream().map(ModelTablesJdbcSchema::fold).toList());
+    }
+
+    private static String display(List<String> qualifier) {
+        return qualifier.isEmpty() ? "the default schema" : "'" + String.join(".", qualifier) + "'";
+    }
+
+    /** The warehouse schema a source qualifier names, or empty when the warehouse has none. */
+    private Optional<JdbcSchema> qualifiedSchema(List<String> qualifier) {
+        return qualifiedSchemas.computeIfAbsent(qualifier, this::resolveQualifier);
+    }
+
+    private Optional<JdbcSchema> resolveQualifier(List<String> qualifier) {
+        try (Connection c = getDataSource().getConnection()) {
+            DatabaseMetaData md = c.getMetaData();
+            String catalog = null;
+            String schema = null;
+            if (qualifier.size() == 1 && qualifierNamesCatalog) {
+                catalog = match(md.getCatalogs(), "TABLE_CAT", qualifier.get(0));
+                if (catalog == null) return Optional.empty();
+            } else if (qualifier.size() == 1) {
+                schema = match(md.getSchemas(), "TABLE_SCHEM", qualifier.get(0));
+                if (schema == null) return Optional.empty();
+            } else if (qualifier.size() == 2) {
+                catalog = match(md.getCatalogs(), "TABLE_CAT", qualifier.get(0));
+                schema = catalog == null ? null : match(md.getSchemas(catalog, null), "TABLE_SCHEM", qualifier.get(1));
+                if (schema == null) return Optional.empty();
+            } else {
+                return Optional.empty();
+            }
+            return Optional.of(new JdbcSchema(getDataSource(), dialect, convention, catalog, schema));
+        } catch (SQLException e) {
+            throw new IllegalStateException(
+                    "Failed to look up warehouse schema '" + String.join(".", qualifier) + "': " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * The value of {@code column} in {@code rows} equal to {@code name}, else the one equal to it
+     * ignoring case, else null.
+     *
+     * @throws IllegalStateException when there is no exact match and several match ignoring case
+     *     (schemas {@code s2} and {@code "S2"} for {@code S2x}): reading either would be a guess
+     */
+    private static String match(ResultSet rows, String column, String name) throws SQLException {
+        List<String> ignoringCase = new ArrayList<>();
+        try (rows) {
+            while (rows.next()) {
+                String value = rows.getString(column);
+                if (name.equals(value)) return value;
+                if (name.equalsIgnoreCase(value) && !ignoringCase.contains(value)) ignoringCase.add(value);
+            }
+        }
+        if (ignoringCase.size() > 1) {
+            throw new IllegalStateException("Ossie source qualifier '" + name + "' matches the warehouse schemas "
+                    + ignoringCase + " ignoring case and none exactly; write the schema name with its exact case");
+        }
+        return ignoringCase.isEmpty() ? null : ignoringCase.get(0);
+    }
+
+    /** The tables of the schema that the model reads {@code qualifier}'s tables from; null if none. */
+    private Lookup<Table> warehouseTables(List<String> qualifier) {
+        if (qualifier.isEmpty()) return ModelTablesJdbcSchema.super.tables();
+        return qualifiedSchema(qualifier).map(JdbcSchema::tables).orElse(null);
     }
 
     private static String fold(String name) {
@@ -89,7 +217,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
     }
 
     private boolean isModelTable(String name) {
-        return name != null && modelTables.contains(fold(name));
+        return name != null && modelTables.containsKey(fold(name));
     }
 
     @Override
@@ -102,15 +230,28 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
         @Override
         public Table get(String name) {
             if (!isModelTable(name)) return null;
-            Table table = ModelTablesJdbcSchema.super.tables().get(name);
-            return table instanceof TranslatableTable jdbcTable ? new WarehouseTable(jdbcTable, charAsVarchar) : table;
+            Lookup<Table> warehouse = warehouseTables(modelTables.get(fold(name)));
+            Table table = warehouse == null ? null : warehouse.get(name);
+            if (!(table instanceof TranslatableTable jdbcTable)) return table;
+            Map<String, SqlTypeName> columnTypes = typesUnsignedColumns && table instanceof JdbcTable t
+                    ? unsignedColumns.computeIfAbsent(
+                            java.util.Arrays.asList(t.jdbcCatalogName, t.jdbcSchemaName, fold(t.jdbcTableName)),
+                            k -> DuckDbUnsignedColumns.of(getDataSource(), t))
+                    : Map.of();
+            return new WarehouseTable(jdbcTable, charAsVarchar, columnTypes);
         }
 
         @Override
         public Set<String> getNames(LikePattern pattern) {
-            return ModelTablesJdbcSchema.super.tables().getNames(pattern).stream()
-                    .filter(ModelTablesJdbcSchema.this::isModelTable)
-                    .collect(Collectors.toUnmodifiableSet());
+            Set<String> names = new LinkedHashSet<>();
+            for (List<String> qualifier : new LinkedHashSet<>(modelTables.values())) {
+                Lookup<Table> warehouse = warehouseTables(qualifier);
+                if (warehouse == null) continue;
+                for (String name : warehouse.getNames(pattern)) {
+                    if (isModelTable(name) && sameQualifier(modelTables.get(fold(name)), qualifier)) names.add(name);
+                }
+            }
+            return Collections.unmodifiableSet(names);
         }
     }
 }

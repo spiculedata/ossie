@@ -54,9 +54,8 @@ final class MissingSourceTable extends AbstractTable implements TranslatableTabl
 
     String message() {
         return "Ossie dataset '" + dataset.getName() + "' reads source '" + declaredSource()
-                + "', but the warehouse has no table '" + sourceTable + "'" + qualifierNote()
-                + " (matched ignoring case in the connection's default catalog and schema); check the dataset's"
-                + " source";
+                + "', but the warehouse has no table '" + sourceTable + "' in " + schemaNote()
+                + " (matched ignoring case); check the dataset's source";
     }
 
     private String declaredSource() {
@@ -65,8 +64,11 @@ final class MissingSourceTable extends AbstractTable implements TranslatableTabl
         return text == null || text.isBlank() ? sourceTable : text;
     }
 
-    private String qualifierNote() {
-        return declaredSource().equals(sourceTable) ? "" : "; the schema qualifier is ignored";
+    private String schemaNote() {
+        List<String> qualifier = DatasetSources.qualifier(dataset);
+        return qualifier.isEmpty()
+                ? "the connection's default catalog and schema"
+                : "schema '" + String.join(".", qualifier) + "'";
     }
 
     @Override

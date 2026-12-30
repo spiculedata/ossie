@@ -136,7 +136,7 @@ class CurrentDocumentSqlSurfaceTest {
                     .build();
             OssieResult r = engine.execute(query);
             assertEquals(3, r.getRowCount(), r.getGeneratedSql());
-            assertTrue(r.getGeneratedSql().contains("FROM \"orders\" LEFT JOIN \"customers\""), r.getGeneratedSql());
+            assertTrue(r.getGeneratedSql().contains("AS \"orders\" LEFT JOIN \"customers\""), r.getGeneratedSql());
         }
     }
 

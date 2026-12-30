@@ -365,8 +365,40 @@ try (var engine = OssieEngine.builder()
 ```
 
 `customers` and `orders` are Ossie datasets, not warehouse tables.
-Calcite's auto-join rule wires the join between them from the
-`relationships` block in the YAML — you don't write the ON clause.
+Ossie's auto-join wires the join between them from the
+`relationships` block in the YAML — you don't write the ON clause. It
+rewrites the query before Calcite plans it, so it reads the query as
+written: datasets in a comma join are joined on their relationships in
+any order of `FROM` (`FROM orders, regions, customers` joins orders to
+customers and customers to regions), while a join you write with
+`JOIN ... ON` (inner or outer) keeps your condition, and only the comma
+joins around it get relationship keys. An inner join is joined through:
+`FROM regions, orders JOIN customers ON ...`, which Calcite reads as
+`(regions, orders) JOIN customers ON ...`, joins regions to customers
+on their relationship. When it cannot pick one join, the query fails
+rather than run as a cross join: two relationships between one pair of
+comma-joined datasets, or relationships that link a dataset to more
+than one of the others (a cycle), are errors; so is a relationship key
+column that the source table lacks, and a comma join no relationship
+links while one links it to a dataset the same query block reads
+through an outer join (`FROM a, b LEFT JOIN c ON ...`) and no positive
+equality (`=` or `IS NOT DISTINCT FROM`) in that block's `WHERE` or
+inner joins relates the two (the outer join's own `ON`, another
+`UNION` branch or a subquery does not count), and a relationship to a
+dataset the comma join reads more than once (`FROM orders o1, orders
+o2, customers c`). Write every join with `JOIN ... ON` in those cases.
+Two reads of one dataset are never joined on a relationship, so
+`FROM orders o1, orders o2` stays a cross join.
+If a `Hook.PROGRAM` handler added after Ossie's replaces Calcite's
+program instead of wrapping it, a query with a comma join fails rather
+than skip the auto-join. Datasets that no relationship links are left
+as written, so a
+comma join of them is a cross join; the auto-join does not add
+datasets the query does not name, so `FROM orders, regions` stays a
+cross join even when customers would link them. Before 0.2.0 the
+auto-join was a planner rule: it replaced a `JOIN ... ON` next to a
+comma join with the relationship's condition, and some orders of
+`FROM` with four datasets ran as a cross join.
 
 Besides the datasets, each connection carries a hidden schema
 `__<model>_jdbc` with the warehouse source tables the model's datasets
@@ -379,13 +411,30 @@ holds up to 8 warehouse connections; a query waits at most 30 seconds
 for a free one before failing, and connections idle for 5 minutes are
 closed.
 
+A dataset `source` may name its schema: `sales.orders` (or
+`catalog.schema.table`, or a `{kind: table, identifier: [...]}` source)
+reads `orders` from schema `sales`; on MySQL, where schemas are
+databases, `sales` names the database. Schema and table names match
+ignoring case; when two schemas differ only in case (`s2` and `"S2"`),
+the qualifier must spell one exactly, or the query fails. The same goes
+for two tables of one schema (`tq` and `"TQ"`): the source must spell
+one exactly; before 0.2.0 one of them was read without an error. A qualified
+source is read with the warehouse login's privileges, so it can only
+reach schemas that login can read. A schema the warehouse does not have makes the dataset
+missing (queries reading it fail naming the source); before 0.2.0 the
+qualifier was ignored and the table was read from the default schema.
+Two datasets may not read tables of one name from different schemas.
+
 ### Your own Calcite connection (`OssieSchemaFactory`)
 
 An application that opens its own `jdbc:calcite:` connection with a
 Calcite model naming `bi.saiku.ossie.sql.internal.OssieSchemaFactory`
 (operands `ossieYaml` or `ossieDocumentInline`, `modelName`, `jdbcUrl`,
 `jdbcUser`, `jdbcPassword`) gets the same schema, pushdown dialects and
-planner rules as `openConnection()`. Calcite fixes a connection's type
+planner rules as `openConnection()`. It has no operand for warehouse
+driver properties (`OssieEngine.Builder#jdbcProperties` on the engine):
+put driver settings, such as a default schema or SSL options, in
+`jdbcUrl`. Calcite fixes a connection's type
 system before it reads the model, so the factory cannot set it: for a
 document of any version (`0.3.0.dev0`, and since 0.2.0 legacy `0.1.x` and
 `0.2.0.dev0` documents too), open the connection with the properties
@@ -486,24 +535,34 @@ The engine picks one of two modes from the document's `version`:
     come from the metrics and the anchor from the dimensions.
   - When the data violates a relationship's declared cardinality (a
     "many-to-one" key that matches several rows), a branch still counts
-    each home row once per group if its home dataset declares a
-    `primary_key`: it aggregates the distinct home rows of each group.
-    A branch whose joins all match the joined dataset's `primary_key`
-    skips this, as no home row can repeat. Known limit: a home dataset
-    without a `primary_key` (or with a computed one) counts a home row
-    once per matching row.
-  - A declared `primary_key` is trusted to be unique, in the spirit of
-    the specification's "RELY" constraints (Appendix A.1); it is not
-    checked against the data. If it is not unique:
-    - a joined dataset whose `primary_key` has duplicates matches a home
-      row more than once, and since the join is on that key the
-      `DISTINCT` above is skipped, so values can be inflated (e.g.
-      `order_lines` → `orders` → `customers` with a customer duplicated
-      counts that customer's lines twice: 4 instead of 2);
-    - a home dataset with exact duplicate rows under its `primary_key`
-      counts such a row once in each group (the `DISTINCT` collapses
-      it) but twice in a query without dimensions, so the groups do not
-      add up to the total.
+    each home row once per group: it aggregates the distinct home rows
+    of each group, identified by a row number synthesized over the home
+    dataset (`ROW_NUMBER() OVER ()`, the "row numbering" of the Layer 2
+    reference evaluation, Section 9). A declared `primary_key` is not
+    trusted to be unique: the result is the Layer 2 one whether or not
+    the data satisfies it, so a joined dataset whose key repeats does
+    not repeat home rows, and home rows that repeat one key value still
+    each count. Only a branch that joins nothing skips this. (A trusted,
+    "RELY"-style opt-in that skips it for keys known to be unique may
+    come later.)
+  - Cost: every branch that joins another dataset takes `SELECT
+    DISTINCT` over the numbered home rows before aggregating, which
+    grows with the number of home rows. On a clean star (unique keys,
+    0.2.0 against the previous trusted-key plan), it takes roughly 5 to
+    10 times as long on PostgreSQL at 1 to 2 million home rows (2M
+    orders against 1k customers: 206 ms to 2173 ms grouped by a customer
+    column, 159 ms to 758 ms filtered on one), about 1.4 to 2.7 times on
+    DuckDB, and about 2 to 4 times on H2 and MySQL at smaller sizes.
+    PostgreSQL suffers most because the row numbering
+    (`ROW_NUMBER() OVER ()`) keeps it from planning the query in
+    parallel: it numbers every row in one serial pass and then
+    de-duplicates every joined row in one hash aggregate, where the
+    trusted-key plan aggregated in parallel workers. The ratio therefore
+    grows with the table.
+  - Legacy documents (`0.1.x`, `0.2.0.dev0`) do not get this: their
+    shelf queries join the datasets plainly (star-join semantics), so a
+    "many-to-one" key that matches several rows repeats the rows it
+    matches. Move the document to `0.3.0.dev0` to count each row once.
   - Known limit: several branches are combined with `MAX`, which
     Postgres does not define for `BOOLEAN`, so a boolean-valued
     component (e.g. `BOOL_AND(x)`) fails on Postgres when combined with
@@ -512,7 +571,10 @@ The engine picks one of two modes from the document's `version`:
     auto-join and the `<from>_JOIN_<to>` views join on the source
     column each key field reads. A key field must be a single source
     column: with a computed key the auto-join fails with an error
-    naming the field, and the join view is not registered.
+    naming the field, and the join view is not registered. A key column
+    that the source table does not have also fails, naming the
+    relationship and the column (before 0.2.0 the datasets stayed cross
+    joined, which multiplied every value).
   - Expressions use the portable syntax: double-quoted identifiers,
     standard `CAST(x AS type)`, no subqueries. Postgres `::` casts and
     backtick or bracket identifiers are not accepted. Unquoted niladic
@@ -531,15 +593,14 @@ The engine picks one of two modes from the document's `version`:
 - **`0.1.x` / `0.2.0.dev0` — legacy.** A field's
   `expression.dialects.ANSI_SQL` entry is the raw warehouse column (the
   field name when absent), a metric's `ANSI_SQL` text is emitted
-  verbatim, and relationship columns are warehouse columns. Shelf
-  queries keep their previous behaviour: datasets with no relationship
-  path between them are **not** rejected, so they still run as a cross
-  join (wrong totals), and datasets with several join paths are not
-  rejected either; ossie-sql logs a `WARN` from
-  `OssieShelfSqlTranslator` naming the datasets. Add the missing
-  relationship, or move the document to `0.3.0.dev0` to have such
-  queries rejected. Intermediate datasets are not added for legacy
-  documents.
+  verbatim, and relationship columns are warehouse columns. A shelf
+  query whose datasets no chain of relationships joins, or that several
+  equally short join paths could join, fails with `E_NO_PATH` or
+  `E_AMBIGUOUS_PATH` (before 0.2.0 it ran as a cross join that repeated
+  every row; only a `WARN` was logged). Datasets on the relationship
+  path between the ones a shelf query names are joined in (rows by
+  `regions.label` on an `orders` fact read through `customers`); before
+  0.2.0 they were left out and the named datasets were cross joined.
 
 ### What's supported
 
@@ -599,6 +660,28 @@ as written and it applies its own `CHAR` rules, as in SQL run on it
 directly; `CHAR` values come back without trailing spaces, as MySQL
 returns them.
 
+On MySQL / MariaDB, unsigned integer columns are given signed types so
+that Calcite never handles a value as unsigned (it handed a `BIGINT
+UNSIGNED` value of 2^63 or more that it held itself to the result as a
+negative number, and a NULL `INT UNSIGNED` as 0). `TINYINT`, `SMALLINT`
+and `INT UNSIGNED` become `SMALLINT`, `INTEGER` and `BIGINT`. `BIGINT
+UNSIGNED` becomes `DECIMAL(20, 0)`, so all of its values are exact, in
+documents of every version (all of them use the Ossie type system's
+38-digit `DECIMAL`).
+
+A cast of a column to a narrower integer type (`CAST(u AS BIGINT)`,
+`CAST(ui AS INTEGER)`, `CAST(us AS SMALLINT)`, `CAST(ut AS TINYINT)`)
+is range-checked on MySQL / MariaDB. MySQL's `CAST(x AS SIGNED)`
+reinterprets the bits of an unsigned value (2^64 - 1 came back as -1),
+and Calcite wrote casts to `SMALLINT` / `TINYINT`, which MySQL does not
+parse. A value that does not fit now raises an error that says so. This
+applies to integer and scale-0 `DECIMAL` operands. MySQL still clamps a
+narrowing cast to a `DECIMAL` type, such as `CAST(u AS DECIMAL(19, 0))`,
+and the general DECIMAL cast check is to fix that.
+
+DuckDB's unsigned and `HUGEINT` columns reach Calcite untyped, and their
+values pass through as the driver returns them.
+
 IN lists stay predicates, pushed to the warehouse as `IN (...)`, in shelf
 filters, in raw SQL run on a connection that holds an Ossie schema (engine or
 factory), and in the expressions of metrics read through their views. By
@@ -615,10 +698,69 @@ warehouses that cap its length: Oracle rejects more than 1000 values in one
 IN list (ORA-01795).
 
 A `LIKE` without `ESCAPE` has no escape character (only `%` and `_` are
-special). On Postgres, H2 and MySQL / MariaDB, which read a backslash in
-a pattern as an escape by default, it is pushed down as
-`LIKE pattern ESCAPE ''`, for documents of every version (on MySQL with
-`NO_BACKSLASH_ESCAPES`, which has no default escape, it is left as is).
+special). On Postgres and H2, which read a backslash in a pattern as an
+escape by default, it is pushed down as `LIKE pattern ESCAPE ''`, for
+documents of every version. MariaDB still reads a backslash as the escape
+with `ESCAPE ''`, and under `NO_BACKSLASH_ESCAPES` too, so on MySQL and
+MariaDB, in either sql_mode, the pattern is written with `!` as its escape
+and each `!` in it doubled (`LIKE 'a\\_b!!' ESCAPE '!'` for
+`LIKE 'a\_b!'`; `REPLACE(pattern, '!', '!!')` when the pattern is not a
+literal). This does not depend on what the server reports itself as, so a
+proxy that rewrites the server version does not change it.
+
+`SIMILAR TO` has no escape character either unless `ESCAPE` names one,
+and `.` is any character, as in Calcite. On Postgres (which reads a
+backslash as an escape and `.` as itself) and DuckDB (which reads the
+pattern as a regular expression) a literal pattern is translated to a
+regular expression with that meaning, matched with `~ '^(?:...)$'` on
+Postgres and `regexp_full_match` on DuckDB. A pattern that is not a
+literal, or one using `[:class:]`, a backslash or `&` in brackets, or
+`(?`, fails with an error on these two warehouses, as does one Calcite
+rejects (`| * % _ ( ) + ? { }` in brackets). H2 and MySQL / MariaDB
+do not run `SIMILAR TO`.
+
+Date parts keep Calcite's numbering on Postgres, MySQL / MariaDB, DuckDB
+and H2, for documents of every version: `EXTRACT(DOW FROM d)` and
+`DAYOFWEEK(d)` in raw SQL and legacy expressions count Sunday as 1 and
+Saturday as 7, and `EXTRACT(WEEK FROM d)` / `WEEK(d)` is the ISO 8601 week
+number. Postgres and DuckDB count `DOW` from Sunday as 0, H2's `DOW` and
+`WEEK` follow the JVM's locale, and MySQL's `EXTRACT(WEEK)` starts weeks on
+Sunday from 0, so these are pushed down as `MOD(EXTRACT(ISODOW FROM d), 7) + 1`,
+`ISO_WEEK(d)` (H2) and `WEEK(d, 3)` (MySQL). In a `0.3.0.dev0` field or
+metric, `DAYOFWEEK` is the ISO day number (Monday 1), as the spec defines it.
+
+Arithmetic follows Calcite (standard SQL) on every warehouse, for documents
+of every version, the shelf, raw SQL and `OssieSchemaFactory` connections:
+
+- `x / 0` and `MOD(x, 0)` raise an error, for integer, DECIMAL and DOUBLE
+  `x` alike (a NULL operand still gives NULL). Postgres and H2 do this
+  natively; on MySQL, MariaDB and DuckDB, which return NULL (or Infinity),
+  Ossie writes the division as `COALESCE(a / NULLIF(b, 0), <error>)`. DuckDB
+  reports `Invalid Input Error: Division by zero`. MySQL and MariaDB have no
+  function that raises an error in a query, so the error is an overflow whose
+  message quotes the text: `Data truncation: BIGINT UNSIGNED value is out of
+  range in '(~(0) + char_length('Division by zero'))'`. To keep the error out
+  of rows that a condition excludes, the dividing operands of `AND` and `OR`
+  are written last, and an aggregate whose `CASE` or `FILTER` guards a
+  division keeps the guard around it. On MySQL / MariaDB this makes
+  `WHERE i / z > 4 OR z = 0` return rows where Postgres, which does not
+  reorder `OR`, raises the error.
+- Dividing an integer by an integer truncates toward zero (`-7 / 2` is
+  `-3`), unsigned integers included. DuckDB's unsigned columns, which its
+  JDBC driver reports untyped, are typed from their type names: `UTINYINT`,
+  `USMALLINT` and `UINTEGER` as the signed type that holds every value.
+  `UBIGINT` (and `HUGEINT`) have no such type and stay untyped, so a
+  division with one raises an error asking for a cast first, to `BIGINT`
+  or `DECIMAL(38, 0)`; comparisons, joins and plain reads of them are exact.
+  `OSSIE_SQL_2026` expressions in 0.3 documents use true division instead
+  (below).
+- `CAST(x AS TINYINT)` is a `TINYINT` cast on DuckDB (the Postgres dialect
+  writes `SMALLINT`, which read 255 back as -1), so a value out of range
+  raises DuckDB's error.
+- `MOD` keeps the sign of the dividend and the fraction of a DECIMAL or
+  DOUBLE dividend (`MOD(-7.50, 2)` is `-1.50`, also on H2).
+- `^` is bitwise XOR, as in Calcite, not POWER (`2 ^ 3` is `1`); use
+  `POWER(a, b)` for powers.
 
 ---
 
@@ -643,7 +785,16 @@ the dividend, so its dividend gets six places (Calcite pushes `CAST(x AS DECIMAL
 `1 / 3` is `0.3333333333` rather than `0.33333`. `DATE_TRUNC` takes the parts `year`, `quarter`,
 `month`, `week`, `day`, `hour`, `minute` and `second` as a string literal; any other part is
 rejected. It is rewritten to Calcite's `FLOOR(d TO unit)`, which each pushdown dialect prints as
-the warehouse's truncation.
+the warehouse's truncation; `week` is rewritten to `FLOOR((d - INTERVAL '1' DAY) TO WEEK) +
+INTERVAL '1' DAY`, the Monday, and printed as the warehouse's week truncation.
+
+Calcite's own `FLOOR(d TO WEEK)`, in raw SQL and in documents of every version, starts weeks on
+Sunday (`FLOOR(DATE '2024-01-31' TO WEEK)` is 2024-01-28), and is pushed down so on Postgres,
+DuckDB, MySQL / MariaDB and H2: the warehouse's Monday truncation of the next day, minus a day
+(`DATE_TRUNC('WEEK', d + INTERVAL '1' DAY) - INTERVAL '1' DAY`), or on DuckDB a 7-day
+`time_bucket` from a Sunday. On H2, legacy documents keep Calcite's stock dialect, which writes
+`FLOOR(d TO WEEK)`, and H2 rejects it. `CEIL(d TO WEEK)` is not pushed down on any of them: the
+warehouse rejects the statement.
 
 DuckDB's own `date_trunc` turns the date parts of a TIMESTAMP into a DATE and the clock parts of a
 DATE into a TIMESTAMP, so the DuckDB pushdown picks its form by the operand's type:
@@ -656,6 +807,15 @@ DATE into a TIMESTAMP, so the DuckDB pushdown picks its form by the operand's ty
 
 Adding the zero interval `d - d` turns a DATE result back into a TIMESTAMP and leaves a TIMESTAMPTZ
 (and NULL) as it is. `time_bucket` would truncate a TIMESTAMPTZ in UTC, not the session zone.
+
+A DuckDB `TIMESTAMPTZ` value comes back as an `OffsetDateTime` for the instant DuckDB stores, on
+every path (shelf queries, `executeSql`, `openConnection` and `OssieSchemaFactory` connections over
+`jdbc:duckdb:`). DuckDB's JDBC driver in versions after 1.1.3 (seen with 2.0.1) converts the value to the
+JVM's default time zone and takes the offset at the wrong instant, so near a daylight-saving
+transition it returns another instant (Europe/London: `2024-10-27 00:30Z` read as `01:30Z`). Ossie
+computes the value from the stored microseconds instead and keeps the offset the driver gives
+(UTC from older drivers; the JVM zone's offset at that instant from newer ones). Over the Quack
+driver (`jdbc:quack:`) values are read as that driver returns them.
 
 Which expressions are portable, and how far the semantics reach, depends on the document
 `version` (this builds on the name resolution in "How field and metric names are resolved"):
@@ -709,7 +869,8 @@ raw `executeSql` included:
   fail rather than return different numbers.
 
 **Full OSSIE_SQL_2026 guarantees are for `0.3.0.dev0` documents.** Legacy documents (any version)
-keep the previous pushdown dialects, so ANSI_SQL expressions and sorts push down as before, but
+keep the previous pushdown dialects, so ANSI_SQL expressions and sorts push down as before (except
+for the integer-division and division-by-zero changes listed in the release notes), but
 since 0.2.0 they share the Ossie type system: `AVG` of an integer or DECIMAL column keeps its
 fraction (`AVG` of 5 and 6 is `5.5`; before 0.2.0 it was `5` on Postgres and H2 and `6` on MySQL
 and DuckDB). The previous dialects push down DECIMAL casts of up to 38 digits, as that type system

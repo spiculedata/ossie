@@ -4,6 +4,7 @@
  */
 package bi.saiku.ossie.sql.internal;
 
+import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
@@ -12,6 +13,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
@@ -47,10 +49,23 @@ import org.slf4j.LoggerFactory;
  * {@code ANSI}), so the query would return 0 or 1; {@code CONCAT} concatenates in every sql_mode
  * and, like standard {@code ||}, returns NULL when any operand is NULL.
  *
- * <p>For the same reason a {@code LIKE} without {@code ESCAPE} is written with {@code ESCAPE ''}
- * ({@link LikeEscapeUnparse}): MySQL's default {@code LIKE} escape is a backslash. With {@code
- * NO_BACKSLASH_ESCAPES} it has none (and rejects {@code ESCAPE ''}), so the {@code LIKE} is left as
- * is.
+ * <p>A {@code LIKE} without {@code ESCAPE} has no escape character in Calcite. MySQL's default
+ * escape is a backslash, and MariaDB, which uses this dialect too, reads a backslash as the escape
+ * even with {@code ESCAPE ''} and under {@code NO_BACKSLASH_ESCAPES}. So, in either sql_mode and
+ * whatever the server reports itself as (a proxy may rewrite its version), such a {@code LIKE} is
+ * written with {@code ESCAPE '!'} and each {@code !} in the pattern doubled ({@link
+ * LikeEscapeUnparse#withBangEscape}).
+ *
+ * <p>{@code EXTRACT(WEEK FROM d)} is written as {@code WEEK(d, 3)}, the ISO 8601 week number
+ * Calcite computes; MySQL's own {@code EXTRACT(WEEK)} starts weeks on Sunday and counts from 0
+ * ({@link DatePartUnparse}).
+ *
+ * <p>{@code ^}, integer division and division by zero are written as {@link ArithmeticUnparse}
+ * describes: XOR as a signed {@code ^}, integer division as {@code DIV}, and a divisor that may be
+ * zero guarded so that the query fails instead of returning NULL.
+ *
+ * <p>String operations whose MySQL result differs from Calcite's, such as {@code SUBSTRING} with a
+ * start of zero or less, are written by {@link WarehouseStrings}.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -103,15 +118,30 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
         }
     }
 
+    /**
+     * {@code FLOOR(d TO WEEK)} starts weeks on Sunday, as Calcite's does ({@link WeekStart}); {@code
+     * ^}, integer division and division by zero as {@link ArithmeticUnparse} writes them; narrowing
+     * integer casts range-checked ({@link MysqlIntegerCasts}).
+     */
+    @Override
+    public RexNode prepareUnparse(RexNode rex) {
+        return ArithmeticUnparse.prepare(
+                MysqlIntegerCasts.prepare(WeekStart.prepare(TargetEngine.MYSQL, super.prepareUnparse(rex))),
+                ArithmeticUnparse.Style.MYSQL);
+    }
+
     @Override
     public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+        if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, ArithmeticUnparse.Style.MYSQL)) return;
         if (call.getOperator() == SqlStdOperatorTable.CONCAT) {
             SqlLibraryOperators.CONCAT_FUNCTION
                     .createCall(call.getParserPosition(), concatOperands(call))
                     .unparse(writer, leftPrec, rightPrec);
             return;
         }
-        if (backslashEscapes && LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
+        if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.MYSQL)) return;
+        if (DatePartUnparse.mysql(writer, call)) return;
+        if (LikeEscapeUnparse.withBangEscape(writer, call, leftPrec, rightPrec)) return;
         super.unparseCall(writer, call, leftPrec, rightPrec);
     }
 

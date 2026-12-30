@@ -6,6 +6,7 @@ package bi.saiku.ossie.sql;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -307,7 +308,7 @@ class OssieEngineTest {
     }
 
     @Test
-    void legacyDocumentsWithoutAJoinPathKeepTheirShelfBehaviour() throws Exception {
+    void legacyDocumentsWithoutAJoinPathAreRejectedOnTheShelf() throws Exception {
         String yaml = ORDERS_YAML.substring(0, ORDERS_YAML.indexOf("  relationships:"));
         try (var engine = OssieEngine.builder()
                 .semanticModelYaml(yaml)
@@ -315,19 +316,20 @@ class OssieEngineTest {
                 .jdbcUrl(jdbcUrl)
                 .credentials("sa", "")
                 .build()) {
-            String sql = engine.compile(OssieQuery.builder()
+            OssieQuery query = OssieQuery.builder()
                     .model("Orders")
                     .factDataset("orders")
                     .rows("customers", "customer_country")
                     .values("total_revenue")
-                    .build());
-            // Not rejected (only a WARN is logged), so existing legacy users are not broken.
-            assertTrue(sql.contains("FROM \"orders\", \"customers\""), sql);
+                    .build();
+            // Running it would cross join orders and customers and repeat every row.
+            OssieJoinPathException e = assertThrows(OssieJoinPathException.class, () -> engine.compile(query));
+            assertTrue(e.getMessage().contains("customers"), e.getMessage());
         }
     }
 
     @Test
-    void legacyDocumentsWithSeveralJoinPathsKeepTheirShelfBehaviour() throws Exception {
+    void legacyDocumentsWithACycleOfRelationshipsAreRejected() throws Exception {
         String yaml = ORDERS_YAML
                 .replace(
                         "  metrics:\n  - name: total_revenue",
@@ -366,9 +368,13 @@ class OssieEngineTest {
                     .rows("countries", "country_name")
                     .values("total_revenue")
                     .build();
-            // A triangle of relationships: not rejected for legacy documents (only a WARN).
-            assertTrue(engine.compile(query).contains("\"countries\""));
-            assertTrue(engine.execute(query).getRowCount() > 0);
+            // A triangle of relationships: no single join path, so the query is rejected rather
+            // than run with a cross join.
+            OssieJoinPathException e = assertThrows(OssieJoinPathException.class, () -> engine.execute(query));
+            assertTrue(
+                    e.getMessage().contains("E_AMBIGUOUS_PATH")
+                            && e.getMessage().contains("countries"),
+                    e.getMessage());
         }
     }
 }

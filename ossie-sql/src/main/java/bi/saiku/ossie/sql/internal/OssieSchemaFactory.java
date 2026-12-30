@@ -52,7 +52,10 @@ import org.apache.calcite.sql.SqlDialectFactory;
  *   <li>{@code modelName} (optional) — which {@code semantic_model[]} entry to expose when the
  *       document carries multiple; defaults to the first one.
  *   <li>{@code jdbcUrl} / {@code jdbcUser} / {@code jdbcPassword} (optional but strongly
- *       encouraged) — where the actual data lives. Without them, the Ossie datasets surface as
+ *       encouraged) — where the actual data lives. There is no operand for warehouse driver
+ *       properties (the counterpart of {@link bi.saiku.ossie.sql.OssieEngine.Builder#jdbcProperties}):
+ *       put driver settings, such as a default schema or SSL options, in {@code jdbcUrl}.
+ *       Without them, the Ossie datasets surface as
  *       queryable virtual tables with no rows — useful only for schema-introspection tests.
  * </ul>
  *
@@ -66,17 +69,14 @@ import org.apache.calcite.sql.SqlDialectFactory;
 public class OssieSchemaFactory implements SchemaFactory {
 
     static {
-        // Register OssieAutoJoinRule GLOBALLY with every Calcite planner. Fires each time
-        // Calcite instantiates a query planner (typically once per JDBC statement); our rule
-        // becomes part of the standard rule set from then on. The rule's onMatch method has
-        // enough guards (Ossie-schema check + Cartesian-condition check + relationship lookup)
-        // that it's a no-op for any query touching non-Ossie tables — safe to register
-        // globally.
+        // Install the auto-join GLOBALLY ahead of every Calcite statement's program
+        // (OssieAutoJoinRule.installPlannerHook). It leaves queries that read no Ossie dataset
+        // unchanged, so it is safe to install globally.
         //
         // Timing: this static block runs when Calcite first loads OssieSchemaFactory (via
         // Class.forName reflection driven by the connect model's "factory" operand), which
-        // happens BEFORE the planner for the first query is instantiated. So the hook is
-        // already installed by the time the first query needs it.
+        // happens BEFORE the first query is prepared. So the hook is already installed by the
+        // time the first query needs it.
         OssieAutoJoinRule.installPlannerHook();
         ReadOnlyTables.install();
         UntypedGuard.install();
@@ -166,7 +166,8 @@ public class OssieSchemaFactory implements SchemaFactory {
         JdbcSchema jdbc = null;
         String hiddenName = null;
         if (jdbcUrl != null && !jdbcUrl.isBlank()) {
-            DataSource ds = JdbcSchema.dataSource(jdbcUrl, null, jdbcUser, jdbcPassword);
+            DataSource ds = DuckDbTimestampTzReads.wrapIfDuckDb(
+                    JdbcSchema.dataSource(jdbcUrl, null, jdbcUser, jdbcPassword), jdbcUrl);
             hiddenName = OssieConnections.warehouseSchemaName(name);
             // Pick the pushdown SQL dialect. Calcite's default factory can't identify DuckDB
             // (reached here via the Quack wire driver, jdbc:quack:), so it falls back to a dialect
@@ -175,10 +176,10 @@ public class OssieSchemaFactory implements SchemaFactory {
             // text-column filter fails at execution. DuckDB is Postgres-compatible on the wire and
             // Calcite's Postgres dialect omits the charset, so force it for quack/duckdb URLs and
             // leave every other warehouse on the default auto-detection.
-            // OssieSqlDialects keeps that and, for a 0.3.0.dev0 document (all OSSIE_SQL_2026),
-            // also describes DuckDB's and H2's native NULL ordering so Calcite emits explicit
-            // NULLS FIRST/LAST where Ossie's default placement differs, and allows the 38-digit
-            // DECIMAL casts that true division needs.
+            // OssieSqlDialects keeps that and describes DuckDB's native NULL ordering (and, for a
+            // 0.3.0.dev0 document, H2's) so Calcite emits explicit NULLS FIRST/LAST where Ossie's
+            // default placement differs; for a 0.3.0.dev0 document (all OSSIE_SQL_2026) it also
+            // allows the 38-digit DECIMAL casts that true division needs.
             SqlDialectFactory dialectFactory = OssieSqlDialects.forJdbcUrl(jdbcUrl, doc.getVersion());
             // Register the JdbcSchema directly under the root using SchemaPlus.add so Calcite's
             // planner can find it by name when resolving ViewTable SQL that references it. Note

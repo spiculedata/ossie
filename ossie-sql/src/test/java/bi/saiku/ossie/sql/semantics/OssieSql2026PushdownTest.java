@@ -18,6 +18,7 @@ import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import bi.saiku.ossie.sql.internal.OssieMysqlSqlDialect;
 import bi.saiku.ossie.sql.internal.OssieSqlDialects;
 import java.sql.DatabaseMetaData;
+import org.apache.calcite.config.NullCollation;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialectFactoryImpl;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
@@ -85,13 +86,20 @@ class OssieSql2026PushdownTest {
         assertEquals("SELECT CAST(\"A\" AS DECIMAL(12, 1)) / \"B\" AS \"R\" FROM \"T\"", pushed("A / B", POSTGRES, PG));
         // MySQL: a scale-6 dividend, for its div_precision_increment (EngineFunctionRewriteTest).
         assertEquals("SELECT CAST(`A` AS DECIMAL(17, 6)) / `B` AS `R` FROM `T`", pushed("A / B", MYSQL, MY));
-        assertEquals("SELECT CAST(\"A\" AS DECIMAL(12, 1)) / \"B\" AS \"R\" FROM \"T\"", pushed("A / B", DUCKDB, DUCK));
+        // DuckDB divides by zero without an error, so the divisor is guarded (ArithmeticUnparse)
+        assertEquals(
+                "SELECT COALESCE((CAST(\"A\" AS DECIMAL(12, 1))) / NULLIF((\"B\"), 0), CASE WHEN (\"A\") IS NOT NULL"
+                        + " AND (\"B\") IS NOT NULL THEN error('Division by zero') END) AS \"R\" FROM \"T\"",
+                pushed("A / B", DUCKDB, DUCK));
     }
 
     @Test
     void bigintDividendWidensWithoutOverflowUnderTheEngineTypeSystem() {
         String expected = "SELECT CAST(\"BI\" AS DECIMAL(21, 1)) / \"B\" AS \"R\" FROM \"T\"";
-        assertEquals(expected, pushed("BI / B", DUCKDB, DUCK));
+        assertEquals(
+                "SELECT COALESCE((CAST(\"BI\" AS DECIMAL(21, 1))) / NULLIF((\"B\"), 0), CASE WHEN (\"BI\") IS NOT NULL"
+                        + " AND (\"B\") IS NOT NULL THEN error('Division by zero') END) AS \"R\" FROM \"T\"",
+                pushed("BI / B", DUCKDB, DUCK));
         assertEquals(expected, pushed("BI / B", POSTGRES, OssieSqlDialects.postgres(PostgresMetaData.create())));
         assertEquals(expected, pushed("BI / B", H2, OssieSqlDialects.H2));
     }
@@ -228,15 +236,21 @@ class OssieSql2026PushdownTest {
         assertSame(
                 OssieSqlDialects.H2,
                 OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", "0.3.0.dev0").create(null));
-        // Legacy DuckDB: Calcite's Postgres dialect, with 38-digit DECIMAL casts like the connection
-        SqlDialect legacyDuckDb =
-                OssieSqlDialects.forJdbcUrl("jdbc:duckdb:/x", "0.2.0.dev0").create(null);
-        assertSame(OssieSqlDialects.LEGACY_DUCKDB, legacyDuckDb);
-        assertTrue(legacyDuckDb instanceof PostgresqlSqlDialect);
-        assertEquals(PostgresqlSqlDialect.DEFAULT.getNullCollation(), legacyDuckDb.getNullCollation());
-        assertEquals(38, legacyDuckDb.getTypeSystem().getMaxPrecision(SqlTypeName.DECIMAL));
+        for (String url : new String[] {"jdbc:duckdb:/x", "jdbc:quack://h"}) {
+            // Legacy DuckDB: Calcite's Postgres dialect with DuckDB's real NULL order (#53) and
+            // 38-digit DECIMAL casts like the connection (#35); only EXTRACT(DOW) (#36),
+            // FLOOR(d TO WEEK) (#49), arithmetic (#44), some string operations (#38) and SIMILAR TO
+            // (#52) are written differently
+            SqlDialect legacyDuckDb =
+                    OssieSqlDialects.forJdbcUrl(url, "0.2.0.dev0").create(null);
+            assertSame(OssieSqlDialects.LEGACY_DUCKDB, legacyDuckDb, url);
+            assertTrue(legacyDuckDb instanceof PostgresqlSqlDialect, url);
+            assertEquals(NullCollation.LAST, legacyDuckDb.getNullCollation(), url);
+            assertEquals(38, legacyDuckDb.getTypeSystem().getMaxPrecision(SqlTypeName.DECIMAL), url);
+        }
         for (String[] legacy : new String[][] {{"jdbc:h2:mem:x", "H2"}, {"jdbc:postgresql://h/db", "PostgreSQL"}}) {
-            // Legacy documents keep what Calcite's auto-detection builds; only LIKE is written differently.
+            // Legacy documents keep what Calcite's auto-detection builds; only LIKE, date parts, arithmetic and
+            // some string operations are written differently.
             DatabaseMetaData metaData = PostgresMetaData.forProduct(legacy[1]);
             SqlDialect stock = SqlDialectFactoryImpl.INSTANCE.create(metaData);
             SqlDialect dialect =

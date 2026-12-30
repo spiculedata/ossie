@@ -6,6 +6,7 @@ package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.OssieVersions;
 import bi.saiku.ossie.model.SemanticModel;
+import bi.saiku.ossie.sql.OssieJoinPathException;
 import bi.saiku.ossie.sql.OssieQuery;
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import java.util.ArrayList;
@@ -14,8 +15,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Compile an {@link OssieQuery} to the SQL string the ossie-sql Calcite adapter executes.
@@ -35,8 +34,8 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Datasets are named unqualified in the FROM clause — the Calcite connection's
  * defaultSchema resolves them. For legacy documents cross-dataset joins come from the {@link
- * OssieAutoJoinRule} at plan time, driven by the semantic model's relationships block; the emitted
- * SQL only names the datasets. {@code 0.3.0.dev0} documents are lowered by {@link
+ * OssieAutoJoinRule} before planning, driven by the semantic model's relationships block; the
+ * emitted SQL names the datasets, intermediate ones on the relationship path included. {@code 0.3.0.dev0} documents are lowered by {@link
  * WideTableLowering} instead (the Apache Ossie wide-table semantics): explicit {@code LEFT JOIN}s
  * along directed relationship paths, one aggregate branch per metric home dataset, and errors
  * ({@link bi.saiku.ossie.sql.OssieQueryException}) carrying the specification's codes.
@@ -51,8 +50,6 @@ import org.slf4j.LoggerFactory;
  * dataset-scoped metrics as {@code dataset.metric}.
  */
 public final class OssieShelfSqlTranslator {
-
-    private static final Logger log = LoggerFactory.getLogger(OssieShelfSqlTranslator.class);
 
     private static final Set<String> KNOWN_AGGS = Set.of("SUM", "AVG", "MIN", "MAX", "COUNT");
     private static final Pattern OUTER_AGG = Pattern.compile("^\\s*(SUM|AVG|MIN|MAX|COUNT)\\s*\\((.*)\\)\\s*$");
@@ -203,22 +200,19 @@ public final class OssieShelfSqlTranslator {
     private record NamedMetric(OssieQuery.MetricRef ref, ShelfExpressions.ResolvedSql resolved) {}
 
     /**
-     * The FROM list of a legacy document: the referenced datasets, unchanged. A warning is logged
-     * when they have no join path, as a cross join will run.
+     * The FROM list: for a legacy document, the referenced datasets with the datasets on the
+     * relationship path between them (orders and regions read through customers), each after one it
+     * is related to; the auto-join joins them on their relationships. Listing only the referenced
+     * datasets would leave datasets with no direct relationship cross joined.
+     *
+     * @throws OssieJoinPathException when no chain of relationships joins them (the comma join would
+     *     run as a cross join that repeats every row) or the chain is ambiguous
      */
     private static List<String> fromDatasets(Set<String> datasets, ShelfExpressions expressions) {
-        warnWithoutJoinPath(datasets, expressions);
-        return List.copyOf(datasets);
-    }
-
-    private static void warnWithoutJoinPath(Set<String> datasets, ShelfExpressions expressions) {
-        if (!(expressions instanceof LegacyShelfExpressions legacy)) return;
-        try {
-            new JoinGraph(legacy.model()).joinPlan("query", datasets);
-        } catch (IllegalArgumentException e) {
-            // Legacy shelf behaviour is unchanged: never reject, only warn.
-            log.warn("{} Legacy document: running the query unchanged, which may repeat rows.", e.getMessage());
+        if (expressions instanceof LegacyShelfExpressions legacy) {
+            return new JoinGraph(legacy.model()).joinPlan("query", datasets);
         }
+        return List.copyOf(datasets);
     }
 
     /**
