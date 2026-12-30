@@ -67,6 +67,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
     private final WarehouseDecimals.Cache declaredDecimals = new WarehouseDecimals.Cache();
 
     private final Map<List<String>, Map<String, SqlTypeName>> unsignedColumns = new ConcurrentHashMap<>();
+    private final Map<List<String>, UntypedColumns> untypedColumns = new ConcurrentHashMap<>();
     private final Lookup<Table> tables = new ModelTablesLookup();
 
     private ModelTablesJdbcSchema(
@@ -211,6 +212,16 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
         return name != null && modelTables.containsKey(fold(name));
     }
 
+    /** The {@link UntypedColumns} of {@code table}, read once per table. */
+    private UntypedColumns untypedColumns(TranslatableTable table) {
+        if (!UntypedColumns.typesColumnsOf(engine) || !(table instanceof JdbcTable jdbcTable)) {
+            return UntypedColumns.NONE;
+        }
+        List<String> key =
+                java.util.Arrays.asList(jdbcTable.jdbcCatalogName, jdbcTable.jdbcSchemaName, jdbcTable.jdbcTableName);
+        return untypedColumns.computeIfAbsent(key, k -> UntypedColumns.of(getDataSource(), jdbcTable, engine));
+    }
+
     @Override
     public Lookup<Table> tables() {
         return tables;
@@ -229,7 +240,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
                             java.util.Arrays.asList(t.jdbcCatalogName, t.jdbcSchemaName, fold(t.jdbcTableName)),
                             k -> DuckDbUnsignedColumns.of(getDataSource(), t))
                     : Map.of();
-            return new WarehouseTable(jdbcTable, engine, columnTypes, declaredDecimals);
+            return new WarehouseTable(jdbcTable, engine, columnTypes, declaredDecimals, untypedColumns(jdbcTable));
         }
 
         @Override

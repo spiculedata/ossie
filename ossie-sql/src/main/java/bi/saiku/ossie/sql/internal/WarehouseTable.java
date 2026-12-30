@@ -65,6 +65,11 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * ({@link WarehouseDecimals}). A query that reads a column the connection cannot type exactly fails
  * while it is planned ({@link #toRel}, {@link UntypedGuard}); other queries over the table run as
  * before.
+ *
+ * <p>A column the JDBC adapter types as {@code ANY} is given its type where it is known exactly
+ * ({@link UntypedColumns}): MySQL's {@code TEXT} as {@code VARCHAR}, MySQL's
+ * {@code DECIMAL UNSIGNED} as {@code DECIMAL}. The uses of a column that stays {@code ANY} are
+ * checked by {@link UntypedColumnUses}.
  */
 final class WarehouseTable implements TranslatableTable, Wrapper {
 
@@ -72,6 +77,7 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
     private final TargetEngine engine;
     private final Map<String, SqlTypeName> columnTypes;
     private final WarehouseDecimals.Cache declaredDecimals;
+    private final UntypedColumns untypedColumns;
 
     /**
      * @param table the warehouse's JDBC table
@@ -79,16 +85,20 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
      * @param columnTypes the type of each column (by name) that the JDBC table reads as {@code ANY}
      *     but whose type is known ({@link DuckDbUnsignedColumns})
      * @param declaredDecimals the schema's cache of declared DECIMAL column types
+     * @param untypedColumns the known types of the columns the JDBC table types as {@code ANY},
+     *     and the warehouse's names of its column types
      */
     WarehouseTable(
             TranslatableTable table,
             TargetEngine engine,
             Map<String, SqlTypeName> columnTypes,
-            WarehouseDecimals.Cache declaredDecimals) {
+            WarehouseDecimals.Cache declaredDecimals,
+            UntypedColumns untypedColumns) {
         this.table = table;
         this.engine = engine;
         this.columnTypes = columnTypes;
         this.declaredDecimals = declaredDecimals;
+        this.untypedColumns = untypedColumns;
     }
 
     @Override
@@ -112,7 +122,8 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
         if (table instanceof JdbcTable jdbcTable) {
             rowType = WarehouseDecimals.exact(rowType, jdbcTable, typeFactory, declaredDecimals);
         }
-        rowType = UnsignedColumns.signed(withColumnTypes(rowType, typeFactory), typeFactory);
+        rowType =
+                UnsignedColumns.signed(withKnownTypes(withColumnTypes(rowType, typeFactory), typeFactory), typeFactory);
         return withVarchars(rowType, typeFactory);
     }
 
@@ -129,6 +140,31 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
             builder.add(field.getName(), type);
         }
         return builder.build();
+    }
+
+    /** {@code rowType} with each {@code ANY} column whose type is known given it. */
+    private RelDataType withKnownTypes(RelDataType rowType, RelDataTypeFactory typeFactory) {
+        if (!untypedColumns.hasKnownTypes()) return rowType;
+        RelDataTypeFactory.Builder builder = typeFactory.builder();
+        for (RelDataTypeField field : rowType.getFieldList()) {
+            RelDataType type = field.getType();
+            RelDataType known = type.getSqlTypeName() == SqlTypeName.ANY
+                    ? untypedColumns.typeOf(field.getName(), type, typeFactory)
+                    : null;
+            builder.add(field.getName(), known != null ? known : type);
+        }
+        return builder.build();
+    }
+
+    /** The warehouse's name for {@code column}'s type, or null when it is not known. */
+    @Nullable
+    String warehouseTypeName(String column) {
+        return untypedColumns.typeName(column);
+    }
+
+    /** The warehouse this table is read from, as far as its untyped columns are concerned. */
+    TargetEngine warehouseEngine() {
+        return untypedColumns.engine();
     }
 
     /** {@code rowType} with the character columns {@link #isRetyped} names exposed as {@link #varchar}. */

@@ -81,6 +81,7 @@ public class OssieSchemaFactory implements SchemaFactory {
         ReadOnlyTables.install();
         UntypedGuard.install();
         ExactComparisons.install();
+        UntypedColumnUses.install();
         InListConversion.install();
         LiteralTimeTruncation.install();
     }
