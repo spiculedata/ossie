@@ -644,7 +644,16 @@ the dividend, so its dividend gets six places (Calcite pushes `CAST(x AS DECIMAL
 `1 / 3` is `0.3333333333` rather than `0.33333`. `DATE_TRUNC` takes the parts `year`, `quarter`,
 `month`, `week`, `day`, `hour`, `minute` and `second` as a string literal; any other part is
 rejected. It is rewritten to Calcite's `FLOOR(d TO unit)`, which each pushdown dialect prints as
-the warehouse's truncation.
+the warehouse's truncation; `week` is rewritten to `FLOOR((d - INTERVAL '1' DAY) TO WEEK) +
+INTERVAL '1' DAY`, the Monday, and printed as the warehouse's week truncation.
+
+Calcite's own `FLOOR(d TO WEEK)`, in raw SQL and in documents of every version, starts weeks on
+Sunday (`FLOOR(DATE '2024-01-31' TO WEEK)` is 2024-01-28), and is pushed down so on Postgres,
+DuckDB, MySQL / MariaDB and H2: the warehouse's Monday truncation of the next day, minus a day
+(`DATE_TRUNC('WEEK', d + INTERVAL '1' DAY) - INTERVAL '1' DAY`), or on DuckDB a 7-day
+`time_bucket` from a Sunday. On H2, legacy documents keep Calcite's stock dialect, which writes
+`FLOOR(d TO WEEK)`, and H2 rejects it. `CEIL(d TO WEEK)` is not pushed down on any of them: the
+warehouse rejects the statement.
 
 DuckDB's own `date_trunc` turns the date parts of a TIMESTAMP into a DATE and the clock parts of a
 DATE into a TIMESTAMP, so the DuckDB pushdown picks its form by the operand's type:

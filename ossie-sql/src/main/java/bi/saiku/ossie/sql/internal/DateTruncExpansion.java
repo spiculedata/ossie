@@ -53,6 +53,13 @@ final class DateTruncExpansion {
             + " WHEN " + MONTH + " <= 9 THEN " + YEAR_START + " + INTERVAL '6' MONTH"
             + " ELSE " + YEAR_START + " + INTERVAL '9' MONTH END";
 
+    /**
+     * The Monday a week starts on. Calcite's {@code FLOOR(d TO WEEK)} is the Sunday; the day before
+     * {@code d} has the Sunday before that Monday. {@link WeekStart} writes this form as the
+     * warehouse's own week truncation.
+     */
+    private static final String MONDAY = "FLOOR((({0}) - INTERVAL '1' DAY) TO WEEK) + INTERVAL '1' DAY";
+
     private DateTruncExpansion() {}
 
     /**
@@ -76,8 +83,9 @@ final class DateTruncExpansion {
                     + " and the first day of the week is engine-specific; it is supported on Postgres, DuckDB,"
                     + " MySQL and H2 but the warehouse engine is not recognised from its JDBC URL");
         }
-        String template =
-                engine == TargetEngine.MYSQL && part.equals("quarter") ? MYSQL_QUARTER : "FLOOR(({0}) TO " + unit + ")";
+        String template = engine == TargetEngine.MYSQL && part.equals("quarter")
+                ? MYSQL_QUARTER
+                : part.equals("week") ? MONDAY : "FLOOR(({0}) TO " + unit + ")";
         return Sql2026Shuttle.Templates.build(template, call.operand(1));
     }
 }

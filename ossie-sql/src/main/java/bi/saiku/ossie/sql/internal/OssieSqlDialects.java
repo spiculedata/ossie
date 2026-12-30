@@ -88,9 +88,22 @@ public final class OssieSqlDialects {
                     .withDataTypeSystem(POSTGRES_TYPES)) {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
-                    return DatetimeFloorUnparse.duckDbPrepare(super.prepareUnparse(rex));
+                    return DatetimeFloorUnparse.duckDbPrepare(
+                            WeekStart.prepare(TargetEngine.DUCKDB, super.prepareUnparse(rex)));
                 }
             };
+
+    /**
+     * Legacy documents on DuckDB: Calcite's default Postgres dialect, with {@code FLOOR(d TO WEEK)}
+     * starting weeks on Sunday as Calcite does ({@link WeekStart}).
+     */
+    static final SqlDialect LEGACY_DUCKDB = new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT) {
+        @Override
+        public RexNode prepareUnparse(RexNode rex) {
+            return DatetimeFloorUnparse.duckDbWeekPrepare(
+                    WeekStart.prepare(TargetEngine.DUCKDB, super.prepareUnparse(rex)));
+        }
+    };
 
     /**
      * H2 with its default DEFAULT_NULL_ORDERING=LOW; {@code FLOOR(d TO unit)} as H2's DATE_TRUNC; a
@@ -100,6 +113,11 @@ public final class OssieSqlDialects {
             new H2SqlDialect(H2SqlDialect.DEFAULT_CONTEXT
                     .withNullCollation(NullCollation.LOW)
                     .withDataTypeSystem(OssieTypeSystem.INSTANCE)) {
+                @Override
+                public RexNode prepareUnparse(RexNode rex) {
+                    return WeekStart.prepare(TargetEngine.H2, super.prepareUnparse(rex));
+                }
+
                 @Override
                 public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                     if (DatetimeFloorUnparse.h2(writer, call)) return;
@@ -118,7 +136,7 @@ public final class OssieSqlDialects {
         TargetEngine engine = TargetEngine.fromJdbcUrl(jdbcUrl);
         if (!PortableExpressions.usesOssieSemantics(documentVersion)) {
             return switch (engine) {
-                case DUCKDB -> metaData -> PostgresqlSqlDialect.DEFAULT;
+                case DUCKDB -> metaData -> LEGACY_DUCKDB;
                 case MYSQL -> OssieMysqlSqlDialect::create;
                 case POSTGRES -> OssieSqlDialects::legacyPostgres;
                 case H2 -> OssieSqlDialects::legacyH2;
@@ -210,6 +228,11 @@ public final class OssieSqlDialects {
 
     private static SqlDialect postgresNoLikeEscape(SqlDialect.Context context) {
         return new PostgresqlSqlDialect(context) {
+            @Override
+            public RexNode prepareUnparse(RexNode rex) {
+                return WeekStart.prepare(TargetEngine.POSTGRES, super.prepareUnparse(rex));
+            }
+
             @Override
             public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
                 if (!LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec))
