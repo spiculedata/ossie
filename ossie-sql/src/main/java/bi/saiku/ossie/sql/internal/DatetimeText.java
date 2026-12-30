@@ -33,7 +33,9 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * instead ({@code 10:11:13}).
  *
  * <p>The value is formatted with the warehouse's format function and the result cast to the
- * target type as before, so a {@code VARCHAR(n)} or {@code CHAR(n)} still shortens or pads it:
+ * target type as before, so the target's length applies as it does to any other text (DuckDB does
+ * not shorten to a {@code VARCHAR(n)}; see {@code VarcharLength} in #48). The text is the
+ * wall-clock value whatever the JVM's or the session's time zone:
  *
  * <ul>
  *   <li>Postgres: {@code TO_CHAR(x, 'YYYY-MM-DD HH24:MI:SS')}, {@code TO_CHAR(x, 'HH24:MI:SS')};
@@ -41,8 +43,9 @@ import org.apache.calcite.sql.type.SqlTypeName;
  *       '%H:%i:%s')};
  *   <li>DuckDB: {@code strftime(x, '%Y-%m-%d %H:%M:%S')}, and for a time {@code strftime(DATE
  *       '1970-01-01' + x, '%H:%M:%S')} (DuckDB formats no {@code TIME});
- *   <li>H2: {@code FORMATDATETIME(x, 'yyyy-MM-dd HH:mm:ss')}, {@code FORMATDATETIME(x,
- *       'HH:mm:ss')}.
+ *   <li>H2: {@code FORMATDATETIME(x, 'yyyy-MM-dd HH:mm:ss', 'en', 'UTC')}, {@code
+ *       FORMATDATETIME(x, 'HH:mm:ss', 'en', 'UTC')}; without the zone H2 reads the value in the
+ *       session (JVM) zone and moves a time in a daylight-saving gap.
  * </ul>
  */
 final class DatetimeText {
@@ -108,6 +111,14 @@ final class DatetimeText {
             }
             writer.sep(",", true);
             writer.literal("'" + pattern() + "'");
+            if (engine == TargetEngine.H2) {
+                // Without a zone H2 reads the value as a time in the session (JVM) zone, which moves a
+                // time in a daylight-saving gap (02:30 to 03:30); in UTC every wall-clock time exists.
+                writer.sep(",", true);
+                writer.literal("'en'");
+                writer.sep(",", true);
+                writer.literal("'UTC'");
+            }
             writer.endFunCall(frame);
         }
 
