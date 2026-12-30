@@ -650,8 +650,10 @@ time zone and its daylight-saving changes don't move it. On a connection from
 and `jdbc:calcite:model` connections, a parameter sent to the warehouse is
 rejected if it is text with more than three fractional digits, a `java.time` value
 with more than milliseconds, a value with a time zone or offset (`OffsetDateTime`,
-`ZonedDateTime`, `Instant`; bind a `LocalDateTime`), or text that isn't a date or
-time.
+`ZonedDateTime`, `Instant`; bind a `LocalDateTime`), text that isn't a date or
+time, or a date or timestamp outside years 0001 to 9999. A `java.time` value is
+bound as a proleptic Gregorian date, so dates before 1582 match the rows the
+warehouse stores for them.
 
 Limits:
 
