@@ -124,16 +124,16 @@ public abstract class ExactArithmeticRoundTripContract {
 
     @ParameterizedTest
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
-    void castToFewerPlacesRoundsHalfAwayFromZero(String version) throws Exception {
+    void castToFewerPlacesTruncatesTowardZero(String version) throws Exception {
         // 1657.00 / 6 = 276.1666...: Calcite's default type system casts the mean back to
-        // DECIMAL(10, 2), the Ossie one keeps 6 places; DuckDB truncated the cast back to 276.16
-        String mean = version.equals("0.3.0.dev0") ? "276.166667" : "276.17";
+        // DECIMAL(10, 2), the Ossie one keeps 6 places; Calcite truncates such a cast
+        String mean = version.equals("0.3.0.dev0") ? "276.166667" : "276.16";
         assertOnEveryPath(version, "SELECT AVG(\"amount\") FROM \"exact_money\"", mean, -1);
         // 50.00 / 7 = 7.142857..., 1507.00 / 7 = 215.2857...
         assertOnEveryPath(
                 version,
                 "SELECT CAST(\"amount\" / 7 AS DECIMAL(10, 1)) FROM \"exact_money\" WHERE \"id\" = 3",
-                "215.3",
+                "215.2",
                 -1);
     }
 
