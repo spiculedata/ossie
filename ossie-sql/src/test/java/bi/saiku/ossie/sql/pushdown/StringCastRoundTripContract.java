@@ -507,6 +507,90 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
         }
     }
 
+    /**
+     * Text that reaches a cast through a one-row derived table, a CTE or a VALUES list follows the
+     * column rule too, or the statement fails; Calcite would otherwise fold or evaluate the cast
+     * itself, rounding.
+     */
+    @Test
+    void textFromOneRowRelationsFollowsTheColumnRule() throws Exception {
+        List<String> failures = new java.util.ArrayList<>();
+        for (String version : List.of("0.3.0.dev0", "0.2.0.dev0")) {
+            String doc = version.startsWith("0.3") ? currentDoc() : legacyDoc();
+            try (OssieEngine engine = engine(doc);
+                    Connection open = engine.openConnection();
+                    Connection factory = DriverManager.getConnection(factoryUrl(doc, version))) {
+                for (String[] lit : LITERAL_TRUNCATIONS) {
+                    for (String sql : oneRowRelationCounts(lit)) {
+                        String label = version + " " + sql;
+                        for (Connection c : List.of(open, factory)) {
+                            oneOrRefused(failures, () -> count(c, sql), label);
+                        }
+                        oneOrRefused(
+                                failures,
+                                () -> ((Number) engine.executeSql(sql)
+                                                .getRecords()
+                                                .get(0)
+                                                .values()
+                                                .iterator()
+                                                .next())
+                                        .longValue(),
+                                "executeSql " + label);
+                    }
+                }
+            }
+        }
+        assertEquals(List.of(), failures);
+    }
+
+    /** Counts of 1 where the text from a one-row relation is cut as a column's text is. */
+    private List<String> oneRowRelationCounts(String[] lit) {
+        String t = "\"" + table() + "\"";
+        String cast = "CAST(" + t + ".\"" + lit[0] + "\" AS " + lit[2] + ")";
+        String text = "'" + lit[1] + "'";
+        String varchar = "CAST(" + text + " AS VARCHAR(40))";
+        String castX = "CAST(\"x\" AS " + lit[2] + ")";
+        String other = lit[2].startsWith("TIME(") ? "'00:00:00'" : "'2024-01-02 00:00:00'";
+        return List.of(
+                "SELECT COUNT(*) FROM " + t + ", (SELECT " + text + " AS \"x\") AS \"v\" WHERE " + cast
+                        + " = CAST(\"v\".\"x\" AS " + lit[2] + ")",
+                "WITH \"v\"(\"x\") AS (SELECT " + text + ") SELECT COUNT(*) FROM " + t + " JOIN \"v\" ON " + cast
+                        + " = " + castX,
+                "SELECT COUNT(*) FROM " + t + " WHERE " + cast + " IN (SELECT " + castX + " FROM (VALUES (" + text
+                        + ")) AS \"v\"(\"x\"))",
+                "SELECT COUNT(*) FROM " + t + " WHERE " + cast + " IN (SELECT " + castX + " FROM (VALUES (" + varchar
+                        + ")) AS \"v\"(\"x\"))",
+                "SELECT COUNT(*) FROM " + t + " WHERE " + cast + " = (SELECT " + castX + " FROM (VALUES (" + text
+                        + ")) AS \"v\"(\"x\"))",
+                "SELECT COUNT(*) FROM (SELECT " + castX + " AS \"y\" FROM (VALUES (" + varchar
+                        + ")) AS \"v\"(\"x\")) AS \"z\" WHERE \"y\" = " + lit[3],
+                "SELECT COUNT(*) FROM (SELECT " + castX + " AS \"y\" FROM (VALUES (" + text + "), (" + other
+                        + ")) AS \"v\"(\"x\")) AS \"z\" WHERE \"y\" = " + lit[3]);
+    }
+
+    private interface Count {
+        long get() throws Exception;
+    }
+
+    /** The count is 1, or the statement fails saying Ossie cannot cut the text itself. */
+    private static void oneOrRefused(List<String> failures, Count count, String label) {
+        long value;
+        try {
+            value = count.get();
+        } catch (Exception e) {
+            String message = String.valueOf(rootCause(e).getMessage());
+            if (!message.contains("fractional digits")) failures.add(label + " failed: " + message);
+            return;
+        }
+        if (value != 1L) failures.add(label + " returned " + value);
+    }
+
+    private static Throwable rootCause(Throwable e) {
+        Throwable t = e;
+        while (t.getCause() != null && t.getCause() != t) t = t.getCause();
+        return t;
+    }
+
     private static long count(Connection connection, String sql) throws Exception {
         try (java.sql.Statement st = connection.createStatement();
                 ResultSet rs = st.executeQuery(sql)) {

@@ -9,7 +9,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.apache.calcite.plan.RelOptLattice;
+import org.apache.calcite.plan.RelOptMaterialization;
 import org.apache.calcite.plan.RelOptPlanner;
+import org.apache.calcite.plan.RelTraitSet;
+import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
@@ -28,6 +32,9 @@ import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.tools.Program;
+import org.apache.calcite.tools.Programs;
+import org.apache.calcite.util.Holder;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -42,10 +49,16 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * <ul>
  *   <li>in the parse tree ({@link Hook#PARSE_TREE}), for an explicit {@code CAST} of a string
  *       literal, in VALUES rows and IN lists too;
- *   <li>in the planner's executor ({@link Hook#PLANNER}), which folds the casts Calcite adds itself
- *       when it compares a string literal with a time or timestamp ({@code CAST(s AS TIMESTAMP(2)) =
- *       '...'}), as it simplifies or reduces expressions.
+ *   <li>in the planner's executor, which Calcite folds constant expressions with: the casts it adds
+ *       itself when it compares a string literal with a time or timestamp ({@code CAST(s AS
+ *       TIMESTAMP(2)) = '...'}), and casts of text that becomes a constant while it optimizes (from
+ *       a one-row VALUES, derived table or CTE). The executor is wrapped when the planner is made
+ *       ({@link Hook#PLANNER}) and again as the statement's program starts ({@link Hook#PROGRAM}),
+ *       as Calcite replaces it in between.
  * </ul>
+ *
+ * <p>A cast of text Calcite evaluates itself at run time, rather than pushing it to the warehouse or
+ * folding it, fails ({@link TimeCastsInCalcite}).
  *
  * <p>Both act only on statements prepared on a connection that holds an Ossie schema ({@link
  * InListConversion#preparingOnOssieConnection}); other Calcite connections in the same JVM keep
@@ -74,14 +87,41 @@ final class LiteralTimeTruncation {
                 cutCasts(node);
             }
         });
-        Hook.PLANNER.add((Consumer<RelOptPlanner>) planner -> {
-            RexExecutor executor = planner.getExecutor();
-            if (executor != null
-                    && !(executor instanceof CuttingExecutor)
-                    && InListConversion.preparingOnOssieConnection()) {
-                planner.setExecutor(new CuttingExecutor(executor));
-            }
+        Hook.PLANNER.add((Consumer<RelOptPlanner>) LiteralTimeTruncation::cutInExecutor);
+        Hook.PROGRAM.add((Consumer<Holder<@Nullable Program>>) holder -> {
+            Program program = holder.get();
+            holder.set(new CuttingProgram(program == null ? Programs.standard() : program));
         });
+        TimeCastsInCalcite.install();
+    }
+
+    /** Whether {@code planner}'s executor cuts the literals; wraps it if not (an Ossie statement only). */
+    private static void cutInExecutor(RelOptPlanner planner) {
+        RexExecutor executor = planner.getExecutor();
+        if (executor != null
+                && !(executor instanceof CuttingExecutor)
+                && InListConversion.preparingOnOssieConnection()) {
+            planner.setExecutor(new CuttingExecutor(executor));
+        }
+    }
+
+    /**
+     * The statement's program, run with the cutting executor: Calcite gives the planner a new
+     * executor (one with the statement's data context) after {@link Hook#PLANNER} and before the
+     * program, so a cast it folds while optimizing (a constant from a one-row VALUES, a derived
+     * table or a CTE pulled into a filter) would otherwise be rounded.
+     */
+    private record CuttingProgram(Program program) implements Program {
+        @Override
+        public RelNode run(
+                RelOptPlanner planner,
+                RelNode rel,
+                RelTraitSet requiredOutputTraits,
+                List<RelOptMaterialization> materializations,
+                List<RelOptLattice> lattices) {
+            cutInExecutor(planner);
+            return program.run(planner, rel, requiredOutputTraits, materializations, lattices);
+        }
     }
 
     /** {@code text} cut to {@code digits} fractional digits when it is a time ({@code isTime}) or timestamp. */
@@ -94,7 +134,7 @@ final class LiteralTimeTruncation {
     }
 
     /** The fractional digits a cast to {@code type} keeps when below 3, or -1 when Calcite's rule stands. */
-    private static int truncatedDigits(SqlTypeName type, int precision) {
+    static int truncatedDigits(SqlTypeName type, int precision) {
         if (type != SqlTypeName.TIME && type != SqlTypeName.TIMESTAMP) return -1;
         int digits = Math.max(precision, 0);
         return digits < MILLIS_DIGITS ? digits : -1;
