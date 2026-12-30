@@ -57,6 +57,7 @@ public final class OssieConnections implements AutoCloseable {
         OssieAutoJoinRule.installPlannerHook();
         ReadOnlyTables.install();
         InListConversion.install();
+        LiteralTimeTruncation.install();
     }
 
     /**

@@ -168,7 +168,10 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
                 new Column("ptm1239", "VARCHAR(60)", "'10:00:00.1239'"),
                 new Column("pr123", "VARCHAR(60)", "'2024-01-01 10:00:00.123'"),
                 new Column("pr1", "VARCHAR(60)", "'2024-01-01 10:00:00.1'"),
-                new Column("ptr123", "VARCHAR(60)", "'10:00:00.123'"));
+                new Column("ptr123", "VARCHAR(60)", "'10:00:00.123'"),
+                new Column("pc1295", "VARCHAR(60)", "'2024-01-01 10:00:00.1295'"),
+                new Column("pc1996", "VARCHAR(60)", "'2024-01-01 10:00:00.1996'"),
+                new Column("ptc9995", "VARCHAR(60)", "'23:59:59.9995'"));
     }
 
     private List<Case> precisionCases() {
@@ -259,6 +262,13 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
         cases.add(new Case("CAST(ptr123 AS TIME(0)) = TIME '10:00:00.1'", false));
         cases.add(new Case("CAST(ptr123 AS TIME(0)) = TIME '10:00:00'", true));
         cases.add(new Case("CAST(ptr123 AS TIME) = TIME '10:00:00.1'", false));
+        // A string literal follows the same rule: Calcite folded it rounding to milliseconds first
+        for (String[] lit : LITERAL_TRUNCATIONS) {
+            String literal = "CAST('" + lit[1] + "' AS " + lit[2] + ")";
+            cases.add(new Case("CAST(" + lit[0] + " AS " + lit[2] + ") = " + literal, true));
+            cases.add(new Case("CAST(" + lit[0] + " AS " + lit[2] + ") = '" + lit[1] + "'", true));
+            cases.add(new Case(literal + " = " + lit[3], true));
+        }
         cases.add(new Case(
                 "CAST('2024-01-01 10:00:00.1239' AS TIMESTAMP(3))", Timestamp.valueOf("2024-01-01 10:00:00.124")));
         cases.add(new Case("CAST('2024-01-01 10:00:00.1239' AS TIMESTAMP)", Timestamp.valueOf("2024-01-01 10:00:00")));
@@ -453,6 +463,56 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
         List<Case> all = new ArrayList<>(commonCases());
         all.addAll(more);
         return List.copyOf(all);
+    }
+
+    /** {column holding the text, the text, target type, the truncated value as a typed literal}. */
+    private static final String[][] LITERAL_TRUNCATIONS = {
+        {"pc1295", "2024-01-01 10:00:00.1295", "TIMESTAMP(2)", "TIMESTAMP '2024-01-01 10:00:00.12'"},
+        {"pc1996", "2024-01-01 10:00:00.1996", "TIMESTAMP(1)", "TIMESTAMP '2024-01-01 10:00:00.1'"},
+        {"pms9995", "2024-01-01 10:00:00.9995", "TIMESTAMP(0)", "TIMESTAMP '2024-01-01 10:00:00'"},
+        {"ptc9995", "23:59:59.9995", "TIME(0)", "TIME '23:59:59'"}
+    };
+
+    /** Folded literals in a UNION ALL and an IN list of VALUES agree with the column's text. */
+    @Test
+    void foldedLiteralsInUnionAndValuesFollowTheColumnRule() throws Exception {
+        for (String version : List.of("0.3.0.dev0", "0.2.0.dev0")) {
+            String doc = version.startsWith("0.3") ? currentDoc() : legacyDoc();
+            try (OssieEngine engine = engine(doc);
+                    Connection open = engine.openConnection();
+                    Connection factory = DriverManager.getConnection(factoryUrl(doc, version))) {
+                for (String[] lit : LITERAL_TRUNCATIONS) {
+                    String cast = "CAST(\"" + lit[0] + "\" AS " + lit[2] + ")";
+                    String literal = "CAST('" + lit[1] + "' AS " + lit[2] + ")";
+                    String union = "SELECT COUNT(DISTINCT x) FROM (SELECT " + cast + " AS x FROM \"" + table()
+                            + "\" UNION ALL SELECT " + literal + " FROM (VALUES (1)) AS v(o)) AS u";
+                    String in = "SELECT COUNT(*) FROM \"" + table() + "\" WHERE " + cast + " IN (SELECT " + literal
+                            + " FROM (VALUES (1), (2)) AS v(o))";
+                    for (Connection c : List.of(open, factory)) {
+                        assertEquals(1L, count(c, union), version + " UNION: " + lit[1]);
+                        assertEquals(1L, count(c, in), version + " IN VALUES: " + lit[1]);
+                    }
+                    assertEquals(
+                            1L,
+                            ((Number) engine.executeSql(union)
+                                            .getRecords()
+                                            .get(0)
+                                            .values()
+                                            .iterator()
+                                            .next())
+                                    .longValue(),
+                            version + " executeSql UNION: " + lit[1]);
+                }
+            }
+        }
+    }
+
+    private static long count(Connection connection, String sql) throws Exception {
+        try (java.sql.Statement st = connection.createStatement();
+                ResultSet rs = st.executeQuery(sql)) {
+            rs.next();
+            return rs.getLong(1);
+        }
     }
 
     /** {bound text, condition on the cast of it, rows of the one-row table it keeps}. */

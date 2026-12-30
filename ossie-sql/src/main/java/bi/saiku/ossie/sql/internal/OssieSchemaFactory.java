@@ -78,6 +78,7 @@ public class OssieSchemaFactory implements SchemaFactory {
         OssieAutoJoinRule.installPlannerHook();
         ReadOnlyTables.install();
         InListConversion.install();
+        LiteralTimeTruncation.install();
     }
 
     public static final String OP_OSSIE_YAML = "ossieYaml";

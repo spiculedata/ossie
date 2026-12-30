@@ -176,7 +176,7 @@ public abstract class ExpressionRoundTripContract {
         return doc.toString();
     }
 
-    private String legacyDoc() {
+    protected String legacyDoc() {
         StringBuilder doc =
                 new StringBuilder("version: 0.2.0.dev0\nsemantic_model:\n- name: Exprs\n  datasets:\n  - name: "
                         + table() + "\n    source: " + table() + "\n    primary_key: [id]\n    fields:\n");
