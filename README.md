@@ -365,15 +365,28 @@ try (var engine = OssieEngine.builder()
 ```
 
 `customers` and `orders` are Ossie datasets, not warehouse tables.
-Calcite's auto-join rule wires the join between them from the
-`relationships` block in the YAML — you don't write the ON clause.
-When it cannot pick one join, the query fails rather than run as a
-cross join: two relationships between one pair of datasets, or
-relationships that link a dataset to more than one of the others (a
-cycle), are errors that ask for an explicit `ON`; so is a relationship
-key column that the source table lacks. Write the joins with `JOIN ...
-ON` in those cases. Datasets that no relationship links are left as
-written, so a comma join of them is a cross join.
+Ossie's auto-join wires the join between them from the
+`relationships` block in the YAML — you don't write the ON clause. It
+rewrites the query before Calcite plans it, so it reads the query as
+written: datasets in a comma join are joined on their relationships in
+any order of `FROM` (`FROM orders, regions, customers` joins orders to
+customers and customers to regions), while a join you write with
+`JOIN ... ON` (inner or outer) keeps your condition, and only the comma
+joins around it get relationship keys. When it cannot pick one join,
+the query fails rather than run as a cross join: two relationships
+between one pair of comma-joined datasets, or relationships that link a
+dataset to more than one of the others (a cycle), are errors; so is a
+relationship key column that the source table lacks, and a comma join
+no relationship links while one links it to a dataset that the query
+joins with `JOIN ... ON` (Calcite reads `FROM a, b JOIN c ON ...` as
+`(a, b) JOIN c ON ...`). Write every join with `JOIN ... ON` in those
+cases. Datasets that no relationship links are left as written, so a
+comma join of them is a cross join; the auto-join does not add
+datasets the query does not name, so `FROM orders, regions` stays a
+cross join even when customers would link them. Before 0.2.0 the
+auto-join was a planner rule: it replaced a `JOIN ... ON` next to a
+comma join with the relationship's condition, and some orders of
+`FROM` with four datasets ran as a cross join.
 
 Besides the datasets, each connection carries a hidden schema
 `__<model>_jdbc` with the warehouse source tables the model's datasets
@@ -546,8 +559,10 @@ The engine picks one of two modes from the document's `version`:
   query whose datasets no chain of relationships joins, or that several
   equally short join paths could join, fails with `E_NO_PATH` or
   `E_AMBIGUOUS_PATH` (before 0.2.0 it ran as a cross join that repeated
-  every row; only a `WARN` was logged). Intermediate datasets are not
-  added for legacy documents.
+  every row; only a `WARN` was logged). Datasets on the relationship
+  path between the ones a shelf query names are joined in (rows by
+  `regions.label` on an `orders` fact read through `customers`); before
+  0.2.0 they were left out and the named datasets were cross joined.
 
 ### What's supported
 

@@ -55,9 +55,14 @@ public abstract class AutoJoinKeysContract {
                 source: aj_reg
                 fields:
                 - {name: label, expression: {dialects: [{dialect: ANSI_SQL, expression: label}]}}
+              - name: zones
+                source: aj_zone
+                fields:
+                - {name: label, expression: {dialects: [{dialect: ANSI_SQL, expression: label}]}}
               relationships:
               - {name: o_c, from: orders, to: customers, from_columns: [%s], to_columns: [id]}
               - {name: c_r, from: customers, to: regions, from_columns: [region], to_columns: [code]}
+              - {name: r_z, from: regions, to: zones, from_columns: [zone], to_columns: [code]}
               metrics:
               - name: revenue
                 expression: {dialects: [{dialect: ANSI_SQL, expression: SUM(orders.amount)}]}
@@ -72,23 +77,34 @@ public abstract class AutoJoinKeysContract {
               source: aj_ord
               fields:
               - {name: amount, expression: {sql: amount}}
+              - {name: id, expression: {sql: id}}
               - {name: oid, expression: {sql: id}}
               - {name: cust, expression: {sql: %s}}
+              - {name: cust_id, expression: {sql: cust_id}}
+              - {name: k2, expression: {sql: k2}}
               metrics:
               - {name: revenue, expression: {sql: SUM(amount)}}
             - name: customers
               source: aj_cus
               fields:
               - {name: id, expression: {sql: id}}
+              - {name: k2, expression: {sql: k2}}
               - {name: region, expression: {sql: region}}
             - name: regions
               source: aj_reg
               fields:
               - {name: code, expression: {sql: code}}
               - {name: label, expression: {sql: label}}
+              - {name: zone, expression: {sql: zone}}
+            - name: zones
+              source: aj_zone
+              fields:
+              - {name: code, expression: {sql: code}}
+              - {name: label, expression: {sql: label}}
             relationships:
             - {name: o_c, from: orders, to: customers, from_columns: [cust], to_columns: [id]}
             - {name: c_r, from: customers, to: regions, from_columns: [region], to_columns: [code]}
+            - {name: r_z, from: regions, to: zones, from_columns: [zone], to_columns: [code]}
             """;
 
     private static final String TWO_WAY = "SELECT \"c\".\"region\", SUM(\"o\".\"amount\") AS s"
@@ -123,18 +139,23 @@ public abstract class AutoJoinKeysContract {
     void seed() throws SQLException {
         try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
                 Statement st = c.createStatement()) {
-            for (String t : List.of("aj_ord", "aj_cus", "aj_reg")) st.execute("DROP TABLE IF EXISTS " + t);
-            st.execute("CREATE TABLE aj_ord (id INT, cust_id INT, amount INT)");
-            st.execute("CREATE TABLE aj_cus (id INT, region VARCHAR(8))");
-            st.execute("CREATE TABLE aj_reg (code VARCHAR(8), label VARCHAR(16))");
-            st.execute("INSERT INTO aj_ord VALUES (1, 1, 10), (2, 2, 20)");
-            st.execute("INSERT INTO aj_cus VALUES (1, 'E'), (2, 'W')");
-            st.execute("INSERT INTO aj_reg VALUES ('E', 'East'), ('W', 'West')");
+            for (String t : List.of("aj_ord", "aj_cus", "aj_reg", "aj_zone")) st.execute("DROP TABLE IF EXISTS " + t);
+            // k2 is 1 everywhere: a user join on it matches every order with every customer.
+            st.execute("CREATE TABLE aj_ord (id INT, cust_id INT, k2 INT, amount INT)");
+            st.execute("CREATE TABLE aj_cus (id INT, k2 INT, region VARCHAR(8))");
+            st.execute("CREATE TABLE aj_reg (code VARCHAR(8), label VARCHAR(16), zone VARCHAR(8))");
+            st.execute("CREATE TABLE aj_zone (code VARCHAR(8), label VARCHAR(16))");
+            st.execute("INSERT INTO aj_ord VALUES (1, 1, 1, 10), (2, 2, 1, 20)");
+            st.execute("INSERT INTO aj_cus VALUES (1, 1, 'E'), (2, 1, 'W')");
+            // Region X has no customers: a cross join would give it every order's amount.
+            st.execute("INSERT INTO aj_reg VALUES ('E', 'East', 'N'), ('W', 'West', 'S'), ('X', 'Empty', 'N')");
+            st.execute("INSERT INTO aj_zone VALUES ('N', 'North'), ('S', 'South')");
         }
     }
 
     private static String doc(String version, String orderKey) {
-        return (version.equals("0.3.0.dev0") ? CURRENT : LEGACY).formatted(orderKey);
+        if (version.equals("0.3.0.dev0")) return CURRENT.formatted(orderKey);
+        return LEGACY.formatted(orderKey).replace("version: 0.2.0.dev0", "version: " + version);
     }
 
     /** Control: with the real key column every path joins on it. */
@@ -196,6 +217,114 @@ public abstract class AutoJoinKeysContract {
         }
     }
 
+    /**
+     * A shelf query that reads datasets two and three relationships away from the fact joins
+     * through the datasets in between, for rows and for filters alone, instead of cross joining.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0", "0.1.0"})
+    void aShelfQueryJoinsThroughIntermediateDatasets(String version) throws Exception {
+        String doc = doc(version, "cust_id");
+        assertEquals(List.of("East|10", "West|20"), shelf(doc, version, "regions", null, null));
+        assertEquals(List.of("North|10", "South|20"), shelf(doc, version, "zones", null, null));
+        assertEquals(List.of("10"), shelf(doc, version, null, "regions", "East"));
+        assertEquals(List.of("null"), shelf(doc, version, null, "regions", "Empty"), "no customer in Empty");
+        assertEquals(List.of("10"), shelf(doc, version, null, "zones", "North"));
+        assertEquals(List.of("South|20"), shelf(doc, version, "zones", "regions", "West"));
+    }
+
+    /** Control: four datasets in FROM join on their three relationships whatever their order. */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void everyOrderOfAFourWayJoinJoinsOnTheRelationships(String version) throws Exception {
+        String doc = doc(version, "cust_id");
+        for (Connection c : connections(doc, version)) {
+            try (c) {
+                for (String from : List.of(
+                        "\"orders\" \"o\", \"customers\" \"c\", \"regions\" \"r\", \"zones\" \"z\"",
+                        "\"zones\" \"z\", \"orders\" \"o\", \"regions\" \"r\", \"customers\" \"c\"",
+                        "\"orders\" \"o\", \"zones\" \"z\", \"customers\" \"c\", \"regions\" \"r\"")) {
+                    assertEquals(
+                            List.of("North|10", "South|20"),
+                            rows(
+                                    c,
+                                    "SELECT \"z\".\"label\", SUM(\"o\".\"amount\") FROM " + from
+                                            + " GROUP BY \"z\".\"label\" ORDER BY 1"),
+                            from);
+                }
+            }
+        }
+    }
+
+    /** Queries with a join the user wrote (with its condition) next to a comma join. */
+    private static final String USER_K2 = "\"orders\" \"o\" JOIN \"customers\" \"c\" ON \"o\".\"k2\" = \"c\".\"k2\"";
+
+    private static final String USER_LEFT_K2 =
+            "\"orders\" \"o\" LEFT JOIN \"customers\" \"c\" ON \"o\".\"k2\" = \"c\".\"k2\"";
+    private static final String USER_KEY =
+            "\"orders\" \"o\" JOIN \"customers\" \"c\" ON \"o\".\"cust_id\" = \"c\".\"id\"";
+
+    /**
+     * A join the user wrote keeps its own condition, inner or outer; only the comma join next to it
+     * is joined on a relationship. Joining every order with every customer on k2 puts both orders in
+     * both regions. A comma join that no relationship can join is an error when a relationship
+     * links it to the user's join.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void aJoinTheUserWroteKeepsItsCondition(String version) throws Exception {
+        String doc = doc(version, "cust_id");
+        String regions = "\"regions\" \"r\"";
+        for (Connection c : connections(doc, version)) {
+            try (c) {
+                for (String user : List.of(USER_K2, USER_LEFT_K2)) {
+                    assertEquals(List.of("East|30", "West|30"), rows(c, threeWay(user + ", " + regions, "")), user);
+                    // Calcite reads this as (regions, orders) JOIN customers ON k2: no relationship links
+                    // regions to orders, and c_r cannot join it through the user's join.
+                    Throwable e = assertThrows(Exception.class, () -> rows(c, threeWay(regions + ", " + user, "")));
+                    String text = messages(e);
+                    assertTrue(text.contains("'c_r'") && text.contains("every join"), text);
+                    assertEquals(
+                            List.of("East|30"),
+                            rows(c, threeWay(user + ", " + regions, " WHERE \"r\".\"label\" = 'East'")),
+                            user);
+                }
+                assertEquals(List.of("East|10", "West|20"), rows(c, threeWay(USER_KEY + ", " + regions, "")));
+                assertEquals(
+                        List.of("East|30", "West|30"),
+                        rows(c, threeWay(USER_K2 + " JOIN " + regions + " ON \"c\".\"region\" = \"r\".\"code\"", "")));
+            }
+        }
+    }
+
+    /**
+     * Two relationships between orders and customers: a join the user wrote between them is not
+     * ambiguous, so the comma join to regions next to it runs; a comma join between them is still an
+     * error, whose message asks for every join to be written out.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void aJoinTheUserWroteBetweenAnAmbiguousPairIsKept(String version) throws Exception {
+        String doc = ambiguous(version);
+        String regions = "\"regions\" \"r\"";
+        for (Connection c : connections(doc, version)) {
+            try (c) {
+                assertEquals(List.of("East|10", "West|20"), rows(c, threeWay(USER_KEY + ", " + regions, "")));
+                assertEquals(List.of("East|30", "West|30"), rows(c, threeWay(USER_K2 + ", " + regions, "")));
+                Throwable e = assertThrows(
+                        Exception.class,
+                        () -> rows(
+                                c,
+                                threeWay(
+                                        "\"regions\" \"r\" JOIN \"customers\" \"c\" ON \"c\".\"region\" = \"r\".\"code\", \"orders\" \"o\"",
+                                        "")));
+                String text = messages(e);
+                assertTrue(text.contains("o_c") && text.contains("o_c2") && text.contains("every join"), text);
+                assertTrue(!text.contains("Add an explicit ON clause"), text);
+            }
+        }
+    }
+
     /** A legacy shelf query whose datasets no relationship links fails instead of cross joining. */
     @org.junit.jupiter.api.Test
     void aLegacyShelfQueryWithoutAJoinPathIsAnError() throws Exception {
@@ -247,6 +376,27 @@ public abstract class AutoJoinKeysContract {
                             .build())
                     .getRecords()) {
                 rows.add(r.get("customers.region") + "|" + ((Number) r.get("revenue")).intValue());
+            }
+            return rows;
+        }
+    }
+
+    /**
+     * A shelf query on orders' revenue, by {@code rowsDataset}'s label (none when null), filtered on
+     * {@code filterDataset}'s label equal to {@code filterValue} (none when null).
+     */
+    private List<String> shelf(String doc, String version, String rowsDataset, String filterDataset, String filterValue)
+            throws Exception {
+        String metric = version.equals("0.3.0.dev0") ? "orders.revenue" : "revenue";
+        OssieQuery.Builder query = OssieQuery.builder().factDataset("orders").values(metric);
+        if (rowsDataset != null) query.rows(rowsDataset, "label").sortByField(rowsDataset, "label", "ASC");
+        if (filterDataset != null) query.filter(filterDataset, "label", "EQ", filterValue);
+        try (OssieEngine engine = engine(doc)) {
+            List<String> rows = new ArrayList<>();
+            for (Map<String, Object> r : engine.execute(query.build()).getRecords()) {
+                Number total = (Number) r.get(metric);
+                String value = total == null ? "null" : String.valueOf(total.intValue());
+                rows.add(rowsDataset == null ? value : r.get(rowsDataset + ".label") + "|" + value);
             }
             return rows;
         }
