@@ -327,11 +327,10 @@ public abstract class ExactDecimalComparisonContract {
 
     /**
      * Windowed STDDEV and VAR, alone and beside AVG, of an INT, a DECIMAL(19, 2) and a DECIMAL(38, 2)
-     * are within one unit at their declared scale (at least six places on 0.3) or fail with the clear
-     * "would drop decimal places" error. Calcite writes a windowed variance as sums and counts cast
-     * to fewer places, and no check of the plan can tell those casts from a common type a user's
-     * expression needs ({@link #windowedValuesInACommonTypeFail}), so today they fail on both
-     * versions.
+     * are within one unit at their declared scale (at least six places on 0.3). Calcite writes a
+     * windowed variance as sums and counts cast to fewer places; those casts are known by their
+     * shape ({@code WindowVarianceCasts}), and a common type a user's expression needs still fails
+     * ({@link #windowedValuesInACommonTypeFail}).
      */
     @ParameterizedTest
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
@@ -383,9 +382,8 @@ public abstract class ExactDecimalComparisonContract {
                                     }
                                 }
                             } catch (SQLException | RuntimeException e) {
-                                String m = messages(e);
-                                boolean clear = m.contains("decimal places") || m.contains("cannot type exactly");
-                                if (!clear) wrong.add(path + " LOUD " + sql + " -> " + m.split("\n")[0]);
+                                wrong.add(path + " LOUD " + sql + " -> "
+                                        + messages(e).split("\n")[0]);
                             }
                         }
                     }

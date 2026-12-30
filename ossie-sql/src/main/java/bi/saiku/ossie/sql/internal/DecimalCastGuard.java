@@ -63,6 +63,9 @@ final class DecimalCastGuard {
     /** {@code call} guarded when it is a MySQL cast of a number to a type it may not fit. */
     static RexNode prepare(RexCall call, TargetEngine engine) {
         if (engine != TargetEngine.MYSQL) return call;
+        // written as DECIMAL(65, s), which holds the root of any sum MySQL can hold; and a windowed
+        // one written once for each check would pass MySQL's limit of 127 windows
+        if (StandardDeviation.isDeclaredCast(call)) return call;
         RelDataType target = call.getType();
         SqlTypeName to = target.getSqlTypeName();
         if (to != SqlTypeName.DECIMAL && !INTEGER_DIGITS.containsKey(to)) return call;

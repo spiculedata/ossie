@@ -35,7 +35,8 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
  * {@code TRUNC(x)} for an integer target and {@code TRUNC(x * 10^s) * 10^-s} for a DECIMAL one, a
  * string read first into a DECIMAL with nine more places. A string cast to a DECIMAL is truncated through a wide DECIMAL on the other warehouses
  * too; a string cast to an integer type is not, as one with a fraction is invalid. This applies to
- * every such cast, written in the query or added by Calcite (as around a mean). The range checks of
+ * every such cast except the one that gives a standard deviation its declared type ({@link
+ * StandardDeviation}), which rounds as a mean does. The range checks of
  * {@link DecimalCastGuard} and {@link StringCastGuard} are on the value before truncation, which is
  * in range exactly when the truncated value is.
  */
@@ -67,12 +68,6 @@ final class NumericTruncation {
             OperandTypes.ANY_ANY,
             SqlFunctionCategory.STRING);
 
-    /** Places of the DECIMAL a DuckDB quotient is read into for an integer target. */
-    private static final int DUCKDB_QUOTIENT_PLACES = 18;
-
-    private static final SqlFunction PRINTF = new SqlFunction(
-            "printf", SqlKind.OTHER_FUNCTION, ReturnTypes.ARG0, null, OperandTypes.ANY_ANY, SqlFunctionCategory.STRING);
-
     private static final SqlFunction REGEXP_EXTRACT = new SqlFunction(
             "regexp_extract",
             SqlKind.OTHER_FUNCTION,
@@ -86,7 +81,7 @@ final class NumericTruncation {
     /** {@code rex} with its operand truncated, when it is a standard cast that drops places. */
     static RexNode prepare(RexNode rex, TargetEngine engine) {
         if (!(rex instanceof RexCall call) || call.getOperator() != SqlStdOperatorTable.CAST) return rex;
-        if (call.getOperands().size() != 1) return rex;
+        if (call.getOperands().size() != 1 || StandardDeviation.isDeclaredCast(call)) return rex;
         RexNode value = call.getOperands().get(0);
         RexNode truncated = operand(value, call.getType(), engine);
         return truncated == value ? rex : call.clone(call.getType(), List.of(truncated));
@@ -134,16 +129,12 @@ final class NumericTruncation {
      * a string is read into a wide DECIMAL and truncated as {@code TRUNC(x * 10^s) * 10^-s}; a number
      * is cut at {@code s} places in its text: {@code CAST(regexp_extract(CAST(x AS VARCHAR),
      * '^-?[0-9]+([.][0-9]{0,s})?') AS DECIMAL(38, s))}. DuckDB writes a DOUBLE in its shortest form
-     * (0.29), as Calcite reads it, and computes a DECIMAL quotient as a DOUBLE; its arithmetic on the
-     * DOUBLE would give 0.28, and it fails some exact casts to fewer places (DECIMAL(38, 4)
+     * (0.29), as Calcite reads it; its arithmetic on the DOUBLE would give 0.28, and it fails some exact casts to fewer places (DECIMAL(38, 4)
      * 99999999.9900 to DECIMAL(10, 2)). A DOUBLE below 1e-4 or from 1e16 is written with an exponent,
      * which is read into DECIMAL(38, 38 - integer digits of the target) and truncated.
      */
     private static RexNode duckDb(RexNode value, RelDataType target, boolean integer, boolean string) {
         int scale = integer ? 0 : target.getScale();
-        if (!string && SqlTypeUtil.isExactNumeric(value.getType()) && divides(value)) {
-            return duckDbQuotient(value, target, scale);
-        }
         if (scale == 0) return call(TRUNC, value);
         if (string) {
             int wideScale = Math.min(scale + DUCKDB_EXTRA_PLACES, DUCKDB_MAX_PRECISION - integerDigits(target));
@@ -166,37 +157,9 @@ final class NumericTruncation {
                 REGEXP_EXTRACT,
                 List.of(text, REX.makeLiteral("^-?[0-9]+([.][0-9]{0," + scale + "})?")));
         RexNode fromText = wide(cut, "DECIMAL(" + DUCKDB_MAX_PRECISION + ", " + scale + ")");
+        // an exact quotient (NumericUnparse) is a DECIMAL in DuckDB, never written with an exponent
+        if (value.getKind() == SqlKind.DIVIDE && SqlTypeUtil.isExactNumeric(value.getType())) return fromText;
         return REX.makeCall(fromText.getType(), SqlStdOperatorTable.CASE, List.of(exponent, fromExponent, fromText));
-    }
-
-    /**
-     * DuckDB computes a quotient of DECIMALs as a DOUBLE: 0.57 / 3 is 0.18999999999999997, where
-     * Calcite's DECIMAL quotient is 0.19. The DOUBLE is rounded to 15 significant digits (a DOUBLE
-     * holds 15 exactly) and then truncated: {@code CAST(printf('%.15g', x) AS DECIMAL(38, 38 - integer
-     * digits))}. Right when the quotient's places to {@code s} lie within its first 15 digits and the
-     * digits after them, up to the 15th, are not all nines.
-     */
-    private static RexNode duckDbQuotient(RexNode value, RelDataType target, int scale) {
-        RelDataTypeFactory types = REX.getTypeFactory();
-        RexNode text = REX.makeCall(
-                types.createTypeWithNullability(
-                        types.createSqlType(SqlTypeName.VARCHAR),
-                        value.getType().isNullable()),
-                PRINTF,
-                List.of(REX.makeLiteral("%.15g"), value));
-        int integerDigits = INTEGERS.contains(target.getSqlTypeName())
-                ? DUCKDB_MAX_PRECISION - DUCKDB_QUOTIENT_PLACES
-                : integerDigits(target);
-        RexNode decimal =
-                wide(text, "DECIMAL(" + DUCKDB_MAX_PRECISION + ", " + (DUCKDB_MAX_PRECISION - integerDigits) + ")");
-        return scale == 0 ? call(TRUNC, decimal) : shiftTruncate(decimal, scale);
-    }
-
-    /** Whether {@code rex} divides, at any depth. */
-    private static boolean divides(RexNode rex) {
-        if (!(rex instanceof RexCall call)) return false;
-        if (call.getKind() == SqlKind.DIVIDE) return true;
-        return call.getOperands().stream().anyMatch(NumericTruncation::divides);
     }
 
     /** {@code TRUNC(x * 10^s) * 10^-s}, exact for a DECIMAL {@code x}. */

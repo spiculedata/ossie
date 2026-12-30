@@ -82,11 +82,22 @@ class EngineFunctionRewriteTest {
     @Test
     void otherEnginesKeepTheirTrueDivision() {
         assertEquals("SELECT CAST(\"A\" AS DECIMAL(12, 1)) / \"B\" AS \"R\" FROM \"T\"", pushed("A / B", POSTGRES, PG));
-        // DuckDB divides by zero without an error, so the divisor is guarded (ArithmeticUnparse)
-        assertEquals(
-                "SELECT COALESCE((CAST(\"A\" AS DECIMAL(12, 1))) / NULLIF((\"B\"), 0), CASE WHEN (\"A\") IS NOT NULL"
-                        + " AND (\"B\") IS NOT NULL THEN error('Division by zero') END) AS \"R\" FROM \"T\"",
-                pushed("A / B", DUCKDB, DUCK));
+        // DuckDB divides DECIMALs in DOUBLE; the quotient is computed exactly instead (NumericUnparse)
+        assertExactDuckDbQuotient(pushed("A / B", DUCKDB, DUCK), "CAST(\"A\" AS DECIMAL(12, 1))");
+    }
+
+    /**
+     * {@code sql} computes its quotient of {@code dividend} in HUGEINT integer division, inside a
+     * lambda that names the operands, so the dividend is written once, and a zero divisor fails
+     * through the division guard around it.
+     */
+    static void assertExactDuckDbQuotient(String sql, String dividend) {
+        String digits = "CAST(CAST(" + dividend + " AS DECIMAL(38, ";
+        assertTrue(sql.contains("list_transform([struct_pack(n := " + digits), sql);
+        assertEquals(sql.indexOf(dividend), sql.lastIndexOf(dividend), "dividend written once: " + sql);
+        assertEquals(sql.indexOf(" // "), sql.lastIndexOf(" // "), "one HUGEINT division: " + sql);
+        assertTrue(sql.contains("COALESCE(list_transform("), sql);
+        assertTrue(sql.contains("THEN error('Division by zero') END)"), sql);
     }
 
     // ---- DAYOFWEEK(d) is the ISO day number, like EXTRACT(DAYOFWEEK FROM d) --------------------

@@ -85,7 +85,9 @@ public final class Sql2026Shuttle extends SqlShuttle {
     private SqlNode round(SqlCall c) {
         int n = c.operandCount();
         if (n < 1 || n > 2) return c;
-        if (engine == TargetEngine.DUCKDB || engine == TargetEngine.H2) return c;
+        // the pushdown dialects of these engines write ROUND of a DOUBLE half away from zero
+        // themselves, without repeating its argument (NumericUnparse)
+        if (engine != TargetEngine.OTHER) return c;
         boolean isLiteralScale = n == 2 && isIntegerLiteral(c.operand(1));
         String factor = n == 1 ? "1" : isLiteralScale ? exactFactor(c.operand(1)) : "POWER(10, {1})";
         String y = "(ABS({0}) * " + factor + ")";
