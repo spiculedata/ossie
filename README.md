@@ -623,8 +623,10 @@ of every version:
   compare `CHAR_LENGTH` too, so `v = 'abc'` no longer matches `'abc  '`;
   `<`, `<=`, `>` and `>=` (and `IN`, `BETWEEN`) decide by length when one
   string's bytes begin the other's, as in Calcite, so `'abc'` sorts below
-  `'abc  '` and below `'abc'` followed by a tab. MySQL can no longer use an
-  index range for such an ordering comparison of strings.
+  `'abc  '` and below `'abc'` followed by a tab, whatever the column's
+  character set. Against a literal of printable ASCII characters MySQL
+  still reads an index range; against other literals and columns it reads
+  the whole index, and every ordering comparison costs some time per row.
 - **Grouping, `DISTINCT`, `UNION`, joins and every other comparison of
   strings follow the warehouse's collation**, with its case, accent and
   pad rules, where Calcite compares the characters themselves. On MySQL

@@ -10,6 +10,7 @@ import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
+import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.sql.SqlCall;
@@ -23,6 +24,8 @@ import org.apache.calcite.sql.type.OperandTypes;
 import org.apache.calcite.sql.type.ReturnTypes;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.util.NlsString;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * Makes trailing characters count when MySQL or MariaDB compares two strings, as in Calcite. A PAD
@@ -38,8 +41,11 @@ import org.apache.calcite.sql.type.SqlTypeName;
  *       otherwise: {@code CASE WHEN INSTR(CAST(b AS BINARY), CAST(a AS BINARY)) = 1 OR INSTR(CAST(a
  *       AS BINARY), CAST(b AS BINARY)) = 1 THEN CHAR_LENGTH(a) < CHAR_LENGTH(b) ELSE a < b END}. So a
  *       case- or accent-insensitive collation still orders {@code 'ß'} and {@code 'ss'}, or {@code
- *       'Abc '} and {@code 'abc'}, as it does without this rewrite; MySQL can no longer use an index
- *       range for such a comparison.
+ *       'Abc '} and {@code 'abc'}, as it does without this rewrite. The bytes are compared as
+ *       UTF-8 ({@code CAST(CONVERT(a USING utf8mb4) AS BINARY)}), so a latin1 column is compared on
+ *       characters too. Against a literal of printable ASCII the comparison also keeps a plain range
+ *       on the other operand, so MySQL can still read an index range; against another literal or a
+ *       column it reads the whole index.
  *   <li>An IN list or range over strings is expanded into comparisons first.
  * </ul>
  *
@@ -60,7 +66,10 @@ final class PadSpaceComparison {
             OperandTypes.ANY_ANY,
             SqlFunctionCategory.STRING);
 
-    /** {@code CAST(value AS BINARY)}: the string's bytes, compared without collation. */
+    /**
+     * {@code CAST(CONVERT(value USING utf8mb4) AS BINARY)}: the string's characters as UTF-8 bytes,
+     * whatever the column's character set, compared without collation.
+     */
     private static final SqlFunction BINARY =
             new SqlFunction(
                     "CAST",
@@ -71,11 +80,15 @@ final class PadSpaceComparison {
                     SqlFunctionCategory.STRING) {
                 @Override
                 public void unparse(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-                    SqlWriter.Frame frame = writer.startFunCall("CAST");
+                    SqlWriter.Frame cast = writer.startFunCall("CAST");
+                    SqlWriter.Frame convert = writer.startFunCall("CONVERT");
                     call.operand(0).unparse(writer, 0, 0);
+                    writer.sep("USING");
+                    writer.keyword("utf8mb4");
+                    writer.endFunCall(convert);
                     writer.sep("AS");
                     writer.keyword("BINARY");
-                    writer.endFunCall(frame);
+                    writer.endFunCall(cast);
                 }
             };
 
@@ -109,12 +122,57 @@ final class PadSpaceComparison {
         };
     }
 
-    /** By length when one string's bytes begin the other's, else by the collation. */
+    /**
+     * By length when one string's bytes begin the other's, else by the collation; against a literal,
+     * also within a plain range on the other operand (see {@link #range}).
+     */
     private static RexNode ordered(RexCall call, RexNode a, RexNode b) {
         RexNode prefix = or(begins(b, a), begins(a, b));
         RexNode byLength = lengths(call.getOperator(), a, b);
         RexNode collated = same(call, call.getOperator(), a, b);
-        return REX.makeCall(call.getType(), SqlStdOperatorTable.CASE, List.of(prefix, byLength, collated));
+        RexNode decided = REX.makeCall(call.getType(), SqlStdOperatorTable.CASE, List.of(prefix, byLength, collated));
+        RexNode range = b instanceof RexLiteral literal
+                ? range(call, call.getKind(), a, literal)
+                : a instanceof RexLiteral literal ? range(call, call.getKind().reverse(), b, literal) : null;
+        return range == null ? decided : and(range, decided);
+    }
+
+    /**
+     * A range, as the collation compares, holding every row that {@code value kind literal} keeps,
+     * which MySQL can read from an index on {@code value}; null if there is none to give. Only for a
+     * literal of printable ASCII characters (0x20 to 0x7E), each of which every MySQL and MariaDB
+     * collation sorts at or above a space, and the same in every character set:
+     *
+     * <ul>
+     *   <li>{@code value <= literal} for {@code <} and {@code <=}: a string the collation puts below
+     *       the literal, or a prefix of it (the literal's other characters sort at or above the
+     *       spaces it is padded with).
+     *   <li>{@code value >= start} for {@code >} and {@code >=}, {@code start} being the literal
+     *       without trailing spaces and without its last other character {@code c}: a string the
+     *       collation puts above the literal (which is above {@code start}), or one the literal
+     *       begins, which continues {@code start} with {@code c}, above a space, even when a TAB
+     *       follows.
+     * </ul>
+     */
+    private static @Nullable RexNode range(RexCall call, SqlKind kind, RexNode value, RexLiteral literal) {
+        NlsString nls = literal.getValueAs(NlsString.class);
+        if (nls == null || !printableAscii(nls.getValue())) return null;
+        String text = nls.getValue();
+        return switch (kind) {
+            case LESS_THAN, LESS_THAN_OR_EQUAL -> same(call, SqlStdOperatorTable.LESS_THAN_OR_EQUAL, value, literal);
+            case GREATER_THAN, GREATER_THAN_OR_EQUAL -> {
+                String trimmed = text.replaceAll(" +$", "");
+                if (trimmed.length() < 2) yield null;
+                NlsString start = new NlsString(
+                        trimmed.substring(0, trimmed.length() - 1), nls.getCharsetName(), nls.getCollation());
+                yield same(call, SqlStdOperatorTable.GREATER_THAN_OR_EQUAL, value, REX.makeCharLiteral(start));
+            }
+            default -> null;
+        };
+    }
+
+    private static boolean printableAscii(String text) {
+        return text.chars().allMatch(ch -> ch >= ' ' && ch <= '~');
     }
 
     /** {@code INSTR(CAST(value AS BINARY), CAST(start AS BINARY)) = 1}. */
