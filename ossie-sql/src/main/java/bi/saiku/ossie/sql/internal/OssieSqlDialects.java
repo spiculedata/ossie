@@ -154,7 +154,6 @@ public final class OssieSqlDialects {
                 }
             };
 
-
     private OssieSqlDialects() {}
 
     /**

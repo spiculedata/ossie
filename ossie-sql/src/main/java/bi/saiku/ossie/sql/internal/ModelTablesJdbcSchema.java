@@ -220,9 +220,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
             if (!isModelTable(name)) return null;
             Lookup<Table> warehouse = warehouseTables(modelTables.get(fold(name)));
             Table table = warehouse == null ? null : warehouse.get(name);
-            return table instanceof TranslatableTable jdbcTable
-                    ? new WarehouseTable(jdbcTable, charAsVarchar)
-                    : table;
+            return table instanceof TranslatableTable jdbcTable ? new WarehouseTable(jdbcTable, charAsVarchar) : table;
         }
 
         @Override
