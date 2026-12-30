@@ -40,18 +40,34 @@ import org.junit.jupiter.params.provider.ValueSource;
 public abstract class LikeRoundTripContract {
 
     /** Stored one per row in {@code like_vals.v}; row id = index + 1. */
-    private static final List<String> VALUES =
-            List.of("a_b", "a\\b", "axb", "a\\_b", "a\\xb", "100%", "100\\%", "C:\\Users\\x", "C:Users\\x");
+    private static final List<String> VALUES = List.of(
+            "a_b",
+            "a\\b",
+            "axb",
+            "a\\_b",
+            "a\\xb",
+            "100%",
+            "100\\%",
+            "C:\\Users\\x",
+            "C:Users\\x",
+            "a!b",
+            "a!_b",
+            "50!%");
 
     /** {@code [pattern, ids it matches]}: the pattern as written in SQL text (quotes not doubled). */
     private static final Object[][] CASES = {
         {"a\\_b", List.of(4, 5)},
         {"a\\b", List.of(2)},
-        {"a_b", List.of(1, 2, 3)},
+        {"a_b", List.of(1, 2, 3, 10)},
         {"100\\%", List.of(7)},
         {"C:\\Users\\%", List.of(8)},
         {"%\\%", List.of(2, 4, 5, 7, 8, 9)},
-        {"a%b", List.of(1, 2, 3, 4, 5)},
+        {"a%b", List.of(1, 2, 3, 4, 5, 10, 11)},
+        // '!' is an ordinary character too (MariaDB's pattern is written with '!' as its escape)
+        {"a!b", List.of(10)},
+        {"a!_b", List.of(11)},
+        {"%!%", List.of(10, 11, 12)},
+        {"50!%", List.of(12)},
     };
 
     private static final String CURRENT_DOC =
@@ -66,6 +82,7 @@ public abstract class LikeRoundTripContract {
               - {name: id, expression: {sql: "id"}}
               - {name: v, expression: {sql: "v"}}
               - {name: is_a_any_b, expression: {sql: "CASE WHEN v LIKE 'a\\\\_b' THEN 1 ELSE 0 END"}}
+              - {name: has_bang, expression: {sql: "CASE WHEN v LIKE '%!%' THEN 1 ELSE 0 END"}}
             """;
 
     private static final String LEGACY_DOC =
@@ -155,15 +172,18 @@ public abstract class LikeRoundTripContract {
                     .factDataset("like_vals")
                     .rows("like_vals", "id")
                     .rows("like_vals", "is_a_any_b")
+                    .rows("like_vals", "has_bang")
                     .sortByField("like_vals", "id", "ASC")
                     .build());
             List<Integer> matched = new ArrayList<>();
+            List<Integer> bangs = new ArrayList<>();
             for (Map<String, Object> r : result.getRecords()) {
-                if (((Number) r.get("like_vals.is_a_any_b")).intValue() == 1) {
-                    matched.add(((Number) r.get("like_vals.id")).intValue());
-                }
+                int id = ((Number) r.get("like_vals.id")).intValue();
+                if (((Number) r.get("like_vals.is_a_any_b")).intValue() == 1) matched.add(id);
+                if (((Number) r.get("like_vals.has_bang")).intValue() == 1) bangs.add(id);
             }
             assertEquals(List.of(4, 5), matched);
+            assertEquals(List.of(10, 11, 12), bangs);
         }
     }
 
