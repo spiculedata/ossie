@@ -120,9 +120,7 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
 
     @Override
     public RelNode toRel(RelOptTable.ToRelContext context, RelOptTable relOptTable) {
-        RelNode scan = table.toRel(context, relOptTable);
-        return UnsignedColumns.guarded(
-                scan, table.getRowType(context.getCluster().getTypeFactory()));
+        return table.toRel(context, relOptTable);
     }
 
     @Override

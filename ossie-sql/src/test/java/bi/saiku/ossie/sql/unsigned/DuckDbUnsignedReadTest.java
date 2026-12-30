@@ -33,7 +33,7 @@ class DuckDbUnsignedReadTest extends UnsignedReadContract {
     }
 
     @Override
-    protected boolean guardsLegacyUnsignedBigint() {
+    protected boolean typesUnsignedBigintAsDecimal() {
         return false;
     }
 

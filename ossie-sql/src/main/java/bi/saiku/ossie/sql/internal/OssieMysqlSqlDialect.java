@@ -18,7 +18,6 @@ import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
 import org.apache.calcite.sql.SqlNode;
-import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
 import org.apache.calcite.sql.fun.SqlLibraryOperators;
@@ -133,11 +132,6 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
     @Override
     public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
-        SqlSelect grouped = call instanceof SqlSelect select ? GuardedGroupKeyOrdering.rewritten(select) : null;
-        if (grouped != null) {
-            super.unparseCall(writer, grouped, leftPrec, rightPrec);
-            return;
-        }
         if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, ArithmeticUnparse.Style.MYSQL)) return;
         if (call.getOperator() == SqlStdOperatorTable.CONCAT) {
             SqlLibraryOperators.CONCAT_FUNCTION

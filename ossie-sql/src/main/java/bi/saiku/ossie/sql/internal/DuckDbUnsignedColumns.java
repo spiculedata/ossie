@@ -97,7 +97,7 @@ final class DuckDbUnsignedColumns {
 
     /** The error a division of an untyped value raises on DuckDB. */
     static final String UNTYPED_DIVISION = "Ossie cannot divide a DuckDB UBIGINT or HUGEINT value as Calcite would,"
-            + " as Calcite does not know the type: cast it first, to BIGINT or (in a 0.3 document) to"
+            + " as Calcite does not know the type: cast it first, to BIGINT or to"
             + " DECIMAL(38, 0)";
 
     /**

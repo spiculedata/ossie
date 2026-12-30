@@ -765,22 +765,23 @@ public abstract class ArithmeticRoundTripContract {
                     expression: {dialects: [{dialect: ANSI_SQL, expression: "SUM(arith_unsigned.u / arith_unsigned.i)"}]}
                 """;
         // (ui / i is not here: on MySQL Calcite types it INTEGER UNSIGNED and Avatica cannot read -3)
-        // A 0.3 document types a BIGINT UNSIGNED column DECIMAL(20, 0) (UnsignedColumns), so there
+        // Documents of every version type a BIGINT UNSIGNED column DECIMAL(20, 0) (UnsignedColumns,
+        // with the Ossie type system #35 gives every version), so there
         // Calcite divides it as a DECIMAL: u / i is DECIMAL(31, 11) (-3.5, 3.33333333333, 0.25), as
         // H2 gives for a DECIMAL(20, 0) column through Ossie. MySQL / MariaDB compute a DECIMAL
         // quotient to only 4 more places than the dividend (div_precision_increment), so it is
         // compared to 1e-4 here; #43 (NumericUnparse) makes MySQL's quotient exact at the declared
-        // scale. A legacy document's BIGINT keeps integer division.
+        // scale.
         String quotients = "SELECT \"u\" / \"i\", \"u\" / 3 FROM \"arith_unsigned\" ORDER BY \"id\"";
-        Double[][] expectedQuotients = current && decimalUnsignedBigint()
+        Double[][] expectedQuotients = decimalUnsignedBigint()
                 ? new Double[][] {{-3.5, 7.0 / 3}, {10.0 / 3, 10.0 / 3}, {0.25, 1.0 / 3}}
                 : new Double[][] {{-3.0, 2.0}, {3.0, 3.0}, {0.0, 0.0}};
         String aggregates = "SELECT SUM(\"u\" / \"i\"), SUM(\"u\"), AVG(\"u\"), MAX(\"ui\") FROM \"arith_unsigned\"";
-        double[] expectedAggregates = current && decimalUnsignedBigint()
+        double[] expectedAggregates = decimalUnsignedBigint()
                 ? new double[] {-3.5 + 10.0 / 3 + 0.25, 18, 6, 10}
                 : new double[] {0, 18, 6, 10};
         String equal = "SELECT \"id\" FROM \"arith_unsigned\" WHERE \"u\" / \"i\" = 3";
-        List<List<Object>> expectedEqual = current && decimalUnsignedBigint() ? List.of() : List.of(List.of(2L));
+        List<List<Object>> expectedEqual = decimalUnsignedBigint() ? List.of() : List.of(List.of(2L));
         String compare = "SELECT \"id\" FROM \"arith_unsigned\" WHERE \"u\" > 5 AND \"ui\" < 10 ORDER BY \"id\"";
         String big = "SELECT \"w\", \"w\" / 5 FROM \"arith_unsigned\" WHERE \"id\" = 1";
         try (OssieEngine engine = engine(doc)) {
@@ -789,7 +790,7 @@ public abstract class ArithmeticRoundTripContract {
                     rows(engine.executeSql(aggregates)),
                     rows(engine.executeSql(equal)),
                     rows(engine.executeSql(compare)),
-                    bigRows(() -> rows(engine.executeSql(big))),
+                    rows(engine.executeSql(big)),
                     expectedQuotients,
                     expectedAggregates,
                     expectedEqual,
@@ -801,7 +802,7 @@ public abstract class ArithmeticRoundTripContract {
                         rows(c, aggregates),
                         rows(c, equal),
                         rows(c, compare),
-                        bigRows(() -> rows(c, big)),
+                        rows(c, big),
                         expectedQuotients,
                         expectedAggregates,
                         expectedEqual,
@@ -813,7 +814,8 @@ public abstract class ArithmeticRoundTripContract {
                     .values((current ? "arith_unsigned." : "") + "sum_u_div_i")
                     .build());
             double exact = -3.5 + 10.0 / 3 + 0.25;
-            assertNumbers(new double[] {current ? exact : 0}, rows(metric), "metric SUM(u / i)");
+            assertNumbers(
+                    new double[] {current || decimalUnsignedBigint() ? exact : 0}, rows(metric), "metric SUM(u / i)");
         }
         try (Connection c = DriverManager.getConnection(factoryUrl(doc))) {
             assertUnsignedResults(
@@ -821,7 +823,7 @@ public abstract class ArithmeticRoundTripContract {
                     rows(c, aggregates),
                     rows(c, equal),
                     rows(c, compare),
-                    bigRows(() -> rows(c, big)),
+                    rows(c, big),
                     expectedQuotients,
                     expectedAggregates,
                     expectedEqual,
@@ -849,12 +851,6 @@ public abstract class ArithmeticRoundTripContract {
                 UNSIGNED_QUOTIENT_TOLERANCE);
         assertEquals(expectedEqual, equal, what + ": WHERE u / i = 3");
         assertEquals(List.of(List.of(1L)), compare, what + ": WHERE u > 5 AND ui < 10");
-        if (!current) {
-            // a legacy document's BIGINT cannot hold 2^64 - 1: UnsignedColumns' guard refuses it
-            assertEquals(null, big, what + ": w = 2^64 - 1 in a legacy document must fail with the guard: " + big);
-            return;
-        }
-        assertTrue(big != null, what + ": w / 5 failed with the legacy guard in a 0.3 document");
         assertEquals(1, big.size(), what + ": " + big);
         assertEquals(
                 0,
@@ -871,29 +867,9 @@ public abstract class ArithmeticRoundTripContract {
     /** MySQL's DECIMAL quotient has 4 more places than the dividend (div_precision_increment); #43. */
     private static final double UNSIGNED_QUOTIENT_TOLERANCE = 1e-4;
 
-    /** Whether a 0.3 document types this warehouse's unsigned BIGINT as DECIMAL(20, 0) (MySQL, MariaDB). */
+    /** Whether this warehouse's unsigned BIGINT is typed DECIMAL(20, 0) (MySQL, MariaDB). */
     protected boolean decimalUnsignedBigint() {
         return unsignedTypes() != null;
-    }
-
-    /** A query that reads 2^64 - 1 from a BIGINT UNSIGNED column. */
-    interface BigQuery {
-        List<List<Object>> rows() throws Exception;
-    }
-
-    /**
-     * The rows of {@code query}; null if it failed with the legacy guard's error (UnsignedColumns:
-     * a legacy document's BIGINT cannot hold 2^64 - 1). Any other failure is rethrown.
-     */
-    private static List<List<Object>> bigRows(BigQuery query) throws Exception {
-        try {
-            return query.rows();
-        } catch (Exception e) {
-            for (Throwable t = e; t != null; t = t.getCause()) {
-                if (String.valueOf(t.getMessage()).contains("use a 0.3 document")) return null;
-            }
-            throw e;
-        }
     }
 
     /** {@code i / j / j / ...} or {@code i / (j / (j / ...))} with {@code n} divisions. */

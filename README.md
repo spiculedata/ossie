@@ -665,17 +665,9 @@ that Calcite never handles a value as unsigned (it handed a `BIGINT
 UNSIGNED` value of 2^63 or more that it held itself to the result as a
 negative number, and a NULL `INT UNSIGNED` as 0). `TINYINT`, `SMALLINT`
 and `INT UNSIGNED` become `SMALLINT`, `INTEGER` and `BIGINT`. `BIGINT
-UNSIGNED` becomes `DECIMAL(20, 0)` in 0.3 documents, so all of its values
-are exact. A legacy (0.1 / 0.2) document's `DECIMAL` stops at 19 digits,
-so there it becomes `BIGINT`, read through a guard in MySQL's SQL: a query
-that reads a value of 2^63 or more from the column fails with an error
-that says to use a 0.3 document. The check covers the column anywhere in
-the query: in a `WHERE`, a join, an aggregate or a sort, as well as the
-select list. Values below 2^63 read exactly, but in a legacy document the
-column is now a signed integer like any other. So `u / 2` truncates,
-`AVG` of an `INT` or `SMALLINT UNSIGNED` column is an integer mean, and a
-`CASE` that mixes a parameter with the column (`CASE … THEN ? ELSE u`)
-takes its type from the column, as it does for any `BIGINT`.
+UNSIGNED` becomes `DECIMAL(20, 0)`, so all of its values are exact, in
+documents of every version (all of them use the Ossie type system's
+38-digit `DECIMAL`).
 
 A cast of a column to a narrower integer type (`CAST(u AS BIGINT)`,
 `CAST(ui AS INTEGER)`, `CAST(us AS SMALLINT)`, `CAST(ut AS TINYINT)`)
@@ -684,8 +676,8 @@ reinterprets the bits of an unsigned value (2^64 - 1 came back as -1),
 and Calcite wrote casts to `SMALLINT` / `TINYINT`, which MySQL does not
 parse. A value that does not fit now raises an error that says so. This
 applies to integer and scale-0 `DECIMAL` operands. MySQL still clamps a
-narrowing cast to a `DECIMAL` type, such as `CAST(u AS DECIMAL(19, 0))`
-in a 0.3 document, and the general DECIMAL cast check is to fix that.
+narrowing cast to a `DECIMAL` type, such as `CAST(u AS DECIMAL(19, 0))`,
+and the general DECIMAL cast check is to fix that.
 
 DuckDB's unsigned and `HUGEINT` columns reach Calcite untyped, and their
 values pass through as the driver returns them.
@@ -759,8 +751,7 @@ of every version, the shelf, raw SQL and `OssieSchemaFactory` connections:
   `USMALLINT` and `UINTEGER` as the signed type that holds every value.
   `UBIGINT` (and `HUGEINT`) have no such type and stay untyped, so a
   division with one raises an error asking for a cast first, to `BIGINT`
-  or, in a 0.3 document, `DECIMAL(38, 0)` (legacy documents' DECIMALs stop
-  at 19 digits); comparisons, joins and plain reads of them are exact.
+  or `DECIMAL(38, 0)`; comparisons, joins and plain reads of them are exact.
   `OSSIE_SQL_2026` expressions in 0.3 documents use true division instead
   (below).
 - `CAST(x AS TINYINT)` is a `TINYINT` cast on DuckDB (the Postgres dialect

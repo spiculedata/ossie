@@ -117,18 +117,16 @@ public abstract class ExactArithmeticRoundTripContract {
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
     void averageOfLargeIntegersIsExact(String version) throws Exception {
         // (2^63 - 1) + (2^63 - 2) + (2^63 - 8) = 27670116110564327413, / 3 = 9223372036854775804.33...
-        // Calcite's AVG of a BIGINT is a BIGINT, truncated; the Ossie type system's is DECIMAL(38, 6)
-        String expected = version.equals("0.3.0.dev0") ? "9223372036854775804.333333" : "9223372036854775804";
-        assertOnEveryPath(version, "SELECT AVG(\"k\") FROM \"exact_vals\"", expected, -1);
+        // the Ossie type system's AVG of a BIGINT is DECIMAL(38, 6), for documents of every version (#35)
+        assertOnEveryPath(version, "SELECT AVG(\"k\") FROM \"exact_vals\"", "9223372036854775804.333333", -1);
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
     void castToFewerPlacesRoundsHalfAwayFromZero(String version) throws Exception {
-        // 1657.00 / 6 = 276.1666...: Calcite's default type system casts the mean back to
-        // DECIMAL(10, 2), the Ossie one keeps 6 places; DuckDB truncated the cast back to 276.16
-        String mean = version.equals("0.3.0.dev0") ? "276.166667" : "276.17";
-        assertOnEveryPath(version, "SELECT AVG(\"amount\") FROM \"exact_money\"", mean, -1);
+        // 1657.00 / 6 = 276.1666...: the Ossie type system, which documents of every version use (#35),
+        // keeps 6 places
+        assertOnEveryPath(version, "SELECT AVG(\"amount\") FROM \"exact_money\"", "276.166667", -1);
         // 50.00 / 7 = 7.142857..., 1507.00 / 7 = 215.2857...
         assertOnEveryPath(
                 version,

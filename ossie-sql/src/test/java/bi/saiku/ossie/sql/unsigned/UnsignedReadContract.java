@@ -190,9 +190,9 @@ public abstract class UnsignedReadContract {
             check(version, path, run, "SELECT \"u\" * 2 FROM \"ub\" WHERE \"id\" = 2", "18446744073709551614");
             check(version, path, run, "SELECT \"u\" + 0.5 FROM \"ub\" WHERE \"id\" = 4", "18446744073709551615.5");
             if (!version.equals("0.3.0.dev0")) {
-                // a legacy document's 19-digit DECIMAL cannot hold 2^64 - 1: an error, never
-                // MySQL's clamped 9999999999999999999 (a 0.3 document's explicit narrowing cast is
-                // MySQL's own CAST, not specific to unsigned columns)
+                // DECIMAL(19, 0) cannot hold 2^64 - 1: an error, never MySQL's clamped
+                // 9999999999999999999. Expected red on MySQL / MariaDB until #42 (DecimalCastGuard)
+                // is merged: since #35 a legacy document's cast is MySQL's own CAST, as a 0.3 one's is
                 check(
                         version,
                         path,
@@ -252,22 +252,43 @@ public abstract class UnsignedReadContract {
         });
     }
 
-    /** Whether a legacy document reads a BIGINT UNSIGNED column through Ossie's guard (MySQL, MariaDB). */
-    protected boolean guardsLegacyUnsignedBigint() {
+    /** Whether a BIGINT UNSIGNED column is typed DECIMAL(20, 0) (MySQL, MariaDB). */
+    protected boolean typesUnsignedBigintAsDecimal() {
         return true;
     }
 
     @Test
-    void legacyReadOfTwoToTheSixtyThreeSaysToUseACurrentDocument() throws Exception {
-        Assumptions.assumeTrue(guardsLegacyUnsignedBigint(), "no BIGINT UNSIGNED guard on this warehouse");
+    void legacyDocumentReadsTwoToTheSixtyFourMinusOneExactlyAsDecimal() throws Exception {
+        // documents of every version have the Ossie type system's 38-digit DECIMAL (#35), so a legacy
+        // document types BIGINT UNSIGNED DECIMAL(20, 0) like a 0.3 one: every value is exact
+        Assumptions.assumeTrue(typesUnsignedBigintAsDecimal(), "BIGINT UNSIGNED is not typed on this warehouse");
         forEachPath("0.2.0.dev0", (path, run) -> {
-            for (String sql : List.of(
+            String sql = "SELECT \"u\" FROM \"ub\" WHERE \"id\" = 4";
+            Object value = run.rows(sql).get(0).get(0);
+            assertTrue(
+                    value instanceof BigDecimal,
+                    path + ": " + sql + " gave a " + value.getClass().getName());
+            check("0.3.0.dev0", path, run, sql, MAX_UNSIGNED);
+            check(
+                    "0.3.0.dev0",
+                    path,
+                    run,
                     "SELECT \"u\" FROM \"ub\" ORDER BY \"id\"",
-                    "SELECT SUM(\"u\") FROM \"ub\"",
-                    "SELECT \"u\" FROM \"ub\" GROUP BY \"u\" ORDER BY \"u\" DESC")) {
-                Exception e = assertThrows(Exception.class, () -> run.rows(sql), path + ": " + sql);
-                assertTrue(messages(e).contains("use a 0.3 document"), path + ": " + sql + ": " + messages(e));
-            }
+                    "0",
+                    MAX_SIGNED,
+                    TWO_TO_63,
+                    MAX_UNSIGNED,
+                    null);
+            check("0.3.0.dev0", path, run, "SELECT SUM(\"u\") FROM \"ub\"", "36893488147419103230");
+            check(
+                    "0.3.0.dev0",
+                    path,
+                    run,
+                    "SELECT \"u\" FROM \"ub\" WHERE \"u\" IS NOT NULL GROUP BY \"u\" ORDER BY \"u\" DESC",
+                    MAX_UNSIGNED,
+                    TWO_TO_63,
+                    MAX_SIGNED,
+                    "0");
         });
     }
 
