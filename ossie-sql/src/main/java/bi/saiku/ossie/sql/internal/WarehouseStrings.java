@@ -21,6 +21,8 @@ import org.apache.calcite.sql.SqlWriter;
  *       {@code CAST(x AS CHAR(n))} ({@link CharPadding}).
  *   <li>Trailing spaces in comparisons of strings on MySQL and MariaDB, whose PAD SPACE collations
  *       ignore them ({@link PadSpaceComparison}).
+ *   <li>A cast of an invalid character string to a number or a date, which MySQL and DuckDB answer
+ *       with a value ({@link StringCastGuard}).
  * </ul>
  */
 final class WarehouseStrings {
@@ -45,7 +47,7 @@ final class WarehouseStrings {
     /** The dialect's {@code prepareUnparse} step for {@code engine}: {@code rex} as it is to be written. */
     static RexNode prepare(RexNode rex, TargetEngine engine) {
         if (engine == TargetEngine.OTHER) return rex;
-        RexNode prepared = CharPadding.prepare(CharComparison.prepare(rex));
+        RexNode prepared = StringCastGuard.prepare(CharPadding.prepare(CharComparison.prepare(rex)), engine);
         return engine == TargetEngine.MYSQL ? PadSpaceComparison.prepare(prepared) : prepared;
     }
 }
