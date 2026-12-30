@@ -5,6 +5,8 @@
 package bi.saiku.ossie.sql.pushdown;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import bi.saiku.ossie.sql.OssieEngine;
 import java.sql.Connection;
@@ -16,6 +18,11 @@ import java.sql.Time;
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
+import org.apache.calcite.runtime.Hook;
+import org.apache.calcite.tools.Program;
+import org.apache.calcite.tools.Programs;
+import org.apache.calcite.util.Holder;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -541,6 +548,32 @@ public abstract class StringCastRoundTripContract extends ExpressionRoundTripCon
             }
         }
         assertEquals(List.of(), failures);
+    }
+
+    /**
+     * A {@code Hook.PROGRAM} handler that replaces the statement's program, instead of wrapping it,
+     * would leave Calcite's rounding executor on the planner: the statement fails rather than
+     * return the rounded value. One that wraps it keeps the cut.
+     */
+    @Test
+    void aReplacedPlannerProgramFailsInsteadOfRounding() throws Exception {
+        String[] lit = LITERAL_TRUNCATIONS[2];
+        String sql = oneRowRelationCounts(lit).get(0);
+        try (OssieEngine engine = engine(currentDoc());
+                Connection open = engine.openConnection()) {
+            try (Hook.Closeable ignored =
+                    Hook.PROGRAM.addThread((Consumer<Holder<Program>>) holder -> holder.set(Programs.standard()))) {
+                Exception e = assertThrows(Exception.class, () -> count(open, sql), sql);
+                String message = String.valueOf(rootCause(e).getMessage());
+                assertTrue(message.contains("program was replaced"), message);
+            }
+            Program noop = (planner, rel, traits, materializations, lattices) -> rel;
+            try (Hook.Closeable ignored = Hook.PROGRAM.addThread(
+                    (Consumer<Holder<Program>>) holder -> holder.set(Programs.sequence(noop, holder.get())))) {
+                assertEquals(1L, count(open, sql), sql);
+            }
+            assertEquals(1L, count(open, sql), sql);
+        }
     }
 
     /** Counts of 1 where the text from a one-row relation is cut as a column's text is. */

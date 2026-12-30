@@ -120,6 +120,7 @@ final class LiteralTimeTruncation {
                 List<RelOptMaterialization> materializations,
                 List<RelOptLattice> lattices) {
             cutInExecutor(planner);
+            TimeCastsInCalcite.cutInstalled();
             return program.run(planner, rel, requiredOutputTraits, materializations, lattices);
         }
     }
