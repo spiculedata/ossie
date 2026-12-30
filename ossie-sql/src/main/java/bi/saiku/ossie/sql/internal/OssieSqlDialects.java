@@ -11,6 +11,7 @@ import java.util.List;
 import org.apache.calcite.config.NullCollation;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeSystem;
+import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlBasicTypeNameSpec;
 import org.apache.calcite.sql.SqlCall;
@@ -28,6 +29,7 @@ import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 
 /**
  * Pushdown dialects that tell Calcite each warehouse's real native NULL ordering, so that Calcite
@@ -144,9 +146,25 @@ public final class OssieSqlDialects {
                 public RexNode prepareUnparse(RexNode rex) {
                     return MillisecondTruncation.prepare(TargetEngine.H2, super.prepareUnparse(rex));
                 }
+
+                @Override
+                public boolean supportsImplicitTypeCoercion(RexCall call) {
+                    return !keepsCast(call) && super.supportsImplicitTypeCoercion(call);
+                }
             };
 
     private OssieSqlDialects() {}
+
+    /**
+     * Whether a {@code CAST} of text must stay in pushed-down SQL even where the warehouse would
+     * coerce the text itself: a cast to DATE, TIME or TIMESTAMP. Calcite otherwise drops the
+     * {@code CAST} from a comparison, and H2 and MySQL then compare the text with the datetime value
+     * as text, so {@code CAST(s AS TIMESTAMP) = TIMESTAMP '2024-01-01 10:00:00'} missed {@code
+     * '2024-01-01 10:00:00.123'} and MySQL matched no {@code TIME} at all.
+     */
+    static boolean keepsCast(RexCall call) {
+        return SqlTypeUtil.isDatetime(call.getType());
+    }
 
     /**
      * Dialect factory for a warehouse JDBC URL (engine detected by {@link TargetEngine#fromJdbcUrl})
@@ -247,6 +265,11 @@ public final class OssieSqlDialects {
             @Override
             public RexNode prepareUnparse(RexNode rex) {
                 return MillisecondTruncation.prepare(TargetEngine.H2, super.prepareUnparse(rex));
+            }
+
+            @Override
+            public boolean supportsImplicitTypeCoercion(RexCall call) {
+                return !keepsCast(call) && super.supportsImplicitTypeCoercion(call);
             }
         };
     }

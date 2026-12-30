@@ -68,6 +68,11 @@ public abstract class TimestampPrecisionContract {
               primary_key: [id]
               fields:
               - {name: id, expression: {sql: "id"}}
+            - name: ts_text
+              source: ts_text
+              primary_key: [id]
+              fields:
+              - {name: id, expression: {sql: "id"}}
             """;
 
     private static final String LEGACY_DOC =
@@ -98,6 +103,12 @@ public abstract class TimestampPrecisionContract {
                 fields:
                 - name: id
                   expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
+              - name: ts_text
+                source: ts_text
+                primary_key: [id]
+                fields:
+                - name: id
+                  expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
             """;
 
     /**
@@ -105,6 +116,19 @@ public abstract class TimestampPrecisionContract {
      * the change skipped, the first Gregorian day, and a modern day.
      */
     private static final List<String> HISTORIC_DAYS = List.of("0500-06-01", "1582-10-10", "1582-10-15", "2024-01-01");
+
+    /**
+     * Text columns of {@code ts_text}, row id = index + 1. Each fraction rounds and truncates to the
+     * same value at every precision, so warehouses that round a text cast agree with Calcite here.
+     * {@code tm} holds each time with {@code 456} appended (fewer digits are padded by the warehouse).
+     */
+    private static final List<String> TEXT_TIMESTAMPS = List.of(
+            "2024-01-01 10:00:00.123", "2024-01-01 10:00:00", "2024-01-01 10:00:00.1", "2024-01-02 00:00:00.12");
+
+    private static final List<String> TEXT_TIMES =
+            List.of("10:00:00.123", "10:00:00.000", "10:00:00.100", "23:59:59.120");
+
+    private static final List<String> TEXT_DATES = List.of("2024-01-01", "2024-01-02", "2023-12-31", "2024-01-03");
 
     @TempDir
     Path modelDir;
@@ -137,6 +161,15 @@ public abstract class TimestampPrecisionContract {
         return List.of();
     }
 
+    /**
+     * Whether a cast of text to {@code TIMESTAMP(p)} or {@code TIME(p)} with {@code p < 3} drops the
+     * extra digits on this warehouse. DuckDB ignores the precision of a text cast; that is tracked
+     * with the other string-cast holes in #51, not here.
+     */
+    protected boolean textCastsHonourPrecision() {
+        return true;
+    }
+
     @BeforeAll
     void seed() throws SQLException {
         try (Connection c = DriverManager.getConnection(jdbcUrl(), user(), password());
@@ -157,6 +190,14 @@ public abstract class TimestampPrecisionContract {
                     + " TIMESTAMP '2024-01-01 10:00:01.200', TIME '10:00:00.600')");
             st.execute("INSERT INTO ts_cast VALUES (3, TIMESTAMP '2024-01-01 23:59:59.700',"
                     + " TIMESTAMP '2024-01-02 00:00:00.100', TIME '23:59:59.700')");
+            st.execute("DROP TABLE IF EXISTS ts_text");
+            st.execute("CREATE TABLE ts_text (id INT, s VARCHAR(40), st VARCHAR(20), sd VARCHAR(10), tm " + timeType()
+                    + ")");
+            for (int id = 1; id <= TEXT_TIMESTAMPS.size(); id++) {
+                st.execute("INSERT INTO ts_text VALUES (" + id + ", '" + TEXT_TIMESTAMPS.get(id - 1) + "', '"
+                        + TEXT_TIMES.get(id - 1) + "', '" + TEXT_DATES.get(id - 1) + "', TIME '"
+                        + TEXT_TIMES.get(id - 1) + "456')");
+            }
             st.execute("DROP TABLE IF EXISTS ts_old");
             st.execute("CREATE TABLE ts_old (id INT, ts " + timestampType() + ", d DATE)");
             for (int id = 1; id <= HISTORIC_DAYS.size(); id++) {
@@ -289,6 +330,94 @@ public abstract class TimestampPrecisionContract {
                 assertRejected(() -> ps.setObject(1, java.time.LocalTime.parse("10:00:00.1236")), "LocalTime .1236");
             }
         }
+    }
+
+    /**
+     * A text column cast to DATE, TIME(p) or TIMESTAMP(p) and compared ({@code =}, {@code <},
+     * {@code BETWEEN}, {@code IN}) keeps its CAST on the warehouse. Without it MySQL compares the
+     * text with a TIME as text and H2 and MySQL compare it with a TIMESTAMP as text, so
+     * {@code '10:00:00.1'} did not equal {@code TIME '10:00:00.1'}.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void textCastToDatetimeIsComparedAsDatetime(String version) throws Exception {
+        List<String[]> cases = new ArrayList<>();
+        for (int p = textCastsHonourPrecision() ? 0 : 3; p <= 3; p++) {
+            addTextCastCases(cases, "TIMESTAMP(" + p + ")", "TIMESTAMP", "s", textValues(TEXT_TIMESTAMPS, p, true));
+            addTextCastCases(cases, "TIME(" + p + ")", "TIME", "st", textValues(TEXT_TIMES, p, false));
+        }
+        if (textCastsHonourPrecision()) {
+            addTextCastCases(cases, "TIMESTAMP", "TIMESTAMP", "s", textValues(TEXT_TIMESTAMPS, 0, true));
+            addTextCastCases(cases, "TIME", "TIME", "st", textValues(TEXT_TIMES, 0, false));
+        }
+        addTextCastCases(cases, "DATE", "DATE", "sd", TEXT_DATES);
+        cases.add(new String[] {"CAST(\"st\" AS TIME(3)) = CAST(\"tm\" AS TIME(3))", "[1, 2, 3, 4]"});
+        cases.add(new String[] {"CAST(\"st\" AS TIME(3)) = \"tm\"", "[1, 2, 3, 4]"});
+        cases.add(new String[] {"CAST(\"tm\" AS TIME(3)) IN (TIME '10:00:00.123', TIME '10:00:00.000')", "[1, 2]"});
+        cases.add(new String[] {"CAST(\"tm\" AS TIME(0)) IN (TIME '10:00:00', TIME '23:59:59')", "[1, 2, 3, 4]"});
+        cases.add(new String[] {"CAST(\"st\" AS TIME(3)) NOT IN (TIME '10:00:00.123', TIME '10:00:00.000')", "[3, 4]"});
+        try (OssieEngine engine = engine(doc(version));
+                Connection factory = DriverManager.getConnection(factoryUrl(doc(version)))) {
+            List<org.junit.jupiter.api.function.Executable> checks = new ArrayList<>();
+            for (String[] c : cases) {
+                String sql = "SELECT \"id\" FROM \"ts_text\" WHERE " + c[0] + " ORDER BY \"id\"";
+                checks.add(() -> assertEquals(c[1], ids(engine.executeSql(sql)).toString(), "executeSql " + c[0]));
+                checks.add(() -> {
+                    try (java.sql.PreparedStatement ps = factory.prepareStatement(sql)) {
+                        assertEquals(c[1], ids(ps).toString(), "factory " + c[0]);
+                    }
+                });
+            }
+            org.junit.jupiter.api.Assertions.assertAll(checks);
+        }
+    }
+
+    /**
+     * {@code [condition, expected ids]} for {@code CAST(column AS type)} compared with literals of
+     * the values of rows 1 and 2; {@code values} are the column's values as {@code type}, in text.
+     */
+    private static void addTextCastCases(
+            List<String[]> cases, String type, String literal, String column, List<String> values) {
+        String cast = "CAST(\"" + column + "\" AS " + type + ")";
+        String a = values.get(0);
+        String b = values.get(1);
+        String lo = a.compareTo(b) <= 0 ? a : b;
+        String hi = a.compareTo(b) <= 0 ? b : a;
+        List<Long> eq = new ArrayList<>();
+        List<Long> lt = new ArrayList<>();
+        List<Long> between = new ArrayList<>();
+        List<Long> in = new ArrayList<>();
+        for (int i = 0; i < values.size(); i++) {
+            String v = values.get(i);
+            long id = i + 1;
+            if (v.equals(a)) eq.add(id);
+            if (v.compareTo(a) < 0) lt.add(id);
+            if (v.compareTo(lo) >= 0 && v.compareTo(hi) <= 0) between.add(id);
+            if (v.equals(a) || v.equals(b)) in.add(id);
+        }
+        cases.add(new String[] {cast + " = " + literal + " '" + a + "'", eq.toString()});
+        cases.add(new String[] {cast + " < " + literal + " '" + a + "'", lt.toString()});
+        cases.add(new String[] {
+            cast + " BETWEEN " + literal + " '" + lo + "' AND " + literal + " '" + hi + "'", between.toString()
+        });
+        cases.add(
+                new String[] {cast + " IN (" + literal + " '" + a + "', " + literal + " '" + b + "')", in.toString()});
+    }
+
+    /**
+     * {@code texts} as Calcite reads them cast to TIMESTAMP(p) or TIME(p): truncated to {@code p}
+     * fractional digits, written with exactly {@code p} (so text order is time order).
+     */
+    private static List<String> textValues(List<String> texts, int p, boolean timestamp) {
+        List<String> values = new ArrayList<>();
+        for (String text : texts) {
+            java.time.LocalDateTime t = timestamp
+                    ? java.time.LocalDateTime.parse(text.replace(' ', 'T'))
+                    : java.time.LocalTime.parse(text).atDate(java.time.LocalDate.EPOCH);
+            String pattern = (timestamp ? "uuuu-MM-dd " : "") + "HH:mm:ss" + (p == 0 ? "" : "." + "S".repeat(p));
+            values.add(java.time.format.DateTimeFormatter.ofPattern(pattern).format(t));
+        }
+        return values;
     }
 
     /**

@@ -14,14 +14,19 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlAbstractDateTimeLiteral;
 import org.apache.calcite.sql.SqlAlienSystemTypeNameSpec;
+import org.apache.calcite.sql.SqlBasicTypeNameSpec;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
+import org.apache.calcite.sql.SqlIdentifier;
+import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlNodeList;
 import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlTimeLiteral;
 import org.apache.calcite.sql.SqlWriter;
@@ -140,7 +145,24 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
             return;
         }
         if (backslashEscapes && LikeEscapeUnparse.withNoEscape(writer, call, leftPrec, rightPrec)) return;
-        super.unparseCall(writer, call, leftPrec, rightPrec);
+        super.unparseCall(writer, timeInListAtMicroseconds(call), leftPrec, rightPrec);
+    }
+
+    /**
+     * {@code x IN (TIME '…', …)} with {@code x} written as {@code CAST(x AS TIME(6))} when {@code x}
+     * is an expression rather than a column. MySQL 8.4 matches no row for an {@code IN} list of
+     * {@code TIME(6)} values (how time literals are written here) whose left side is a {@code TIME}
+     * expression of another precision ({@code CAST(s AS TIME(1)) IN (…)}), though {@code =} matches.
+     * Widening a {@code TIME} to six digits does not change its value.
+     */
+    private static SqlCall timeInListAtMicroseconds(SqlCall call) {
+        if (call.getKind() != SqlKind.IN && call.getKind() != SqlKind.NOT_IN) return call;
+        if (call.operand(0) instanceof SqlIdentifier || !(call.operand(1) instanceof SqlNodeList list)) return call;
+        if (list.stream().noneMatch(SqlTimeLiteral.class::isInstance)) return call;
+        SqlParserPos pos = call.getParserPosition();
+        SqlDataTypeSpec time6 = new SqlDataTypeSpec(new SqlBasicTypeNameSpec(SqlTypeName.TIME, 6, pos), pos);
+        SqlNode widened = SqlStdOperatorTable.CAST.createCall(pos, call.operand(0), time6);
+        return call.getOperator().createCall(call.getFunctionQuantifier(), pos, widened, list);
     }
 
     @Override
@@ -153,6 +175,12 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
         StringBuilder value = new StringBuilder();
         quoteStringLiteral(value, null, literal.toFormattedString());
         writer.literal("CAST(" + value + " AS TIME(6))");
+    }
+
+    /** Keeps a text-to-datetime {@code CAST} in comparisons ({@link OssieSqlDialects#keepsCast}). */
+    @Override
+    public boolean supportsImplicitTypeCoercion(RexCall call) {
+        return !OssieSqlDialects.keepsCast(call) && super.supportsImplicitTypeCoercion(call);
     }
 
     /**
