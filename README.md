@@ -732,6 +732,9 @@ placement. Move the document to `0.3.0.dev0` for the full semantics.
   ClickHouse, Redshift, Hive, Spark, Firebolt, ParAccel, Phoenix, Netezza and databases it does not recognise).
   MySQL and MariaDB are recognised by product name when another driver's URL is used, and
   escape it.
+- A range on a Postgres ENUM column (`BETWEEN`, or a lower and an upper bound) fails with the
+  warehouse's "operator does not exist"; list the values with `IN` instead. Other comparisons
+  work.
 - A `NUMERIC` column without a declared precision (Postgres, H2) cannot be read: a query that
   uses it fails with an error naming the column, because its values would be rounded to whole
   numbers. Declare it `NUMERIC(p, s)` or read it through a view that casts it. Other columns of

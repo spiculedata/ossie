@@ -252,6 +252,23 @@ class PostgresColumnTypeFilterTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {LEGACY, CURRENT})
+    void enumFilterWorksBesideARangeOnAnotherColumn(String model) throws Exception {
+        try (OssieEngine engine = engine(model)) {
+            for (String[] expected : new String[][] {{"EQ", "happy", "2"}, {"NEQ", "happy", "1"}}) {
+                OssieResult result = engine.execute(OssieQuery.builder()
+                        .factDataset("t")
+                        .values("n")
+                        .filter("t", "mood", expected[0], expected[1])
+                        .filter("t", "code", "GTE", "B")
+                        .filter("t", "code", "LTE", "C")
+                        .build());
+                assertEquals(expected[2], result.getRecords().get(0).get("n").toString(), expected[0]);
+            }
+        }
+    }
+
     @Test
     void textRangesUseTheWarehousesOrder() throws Exception {
         try (OssieEngine engine = engine(LEGACY)) {

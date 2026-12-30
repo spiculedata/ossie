@@ -24,6 +24,10 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -31,6 +35,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -158,22 +163,24 @@ public final class OssieEngine implements AutoCloseable {
      */
     public OssieResult execute(OssieQuery query) throws SQLException {
         try {
-            return execute(query, false);
+            return execute(query, value -> false);
         } catch (SQLException e) {
-            // A Postgres ENUM column does not compare with a bound text value, only with a literal
-            if (!isUndefinedOperator(e) || filtersARange(query)) throw e;
-            return execute(query, true);
+            if (!isUndefinedOperator(e)) throw e;
+            // A Postgres ENUM column does not compare with a bound text value, only with a literal.
+            // The bounds of a range stay bound: Calcite would compare two literals in its own order.
+            Set<String> bounds = rangeBounds(query);
+            return execute(query, value -> !bounds.contains(value));
         }
     }
 
-    private OssieResult execute(OssieQuery query, boolean untypedLiterals) throws SQLException {
+    private OssieResult execute(OssieQuery query, Predicate<String> asLiterals) throws SQLException {
         String sql = compile(query);
         long start = System.currentTimeMillis();
         try (Connection conn = openConnection();
                 PreparedStatement stmt = FilterParameters.prepare(
                         conn,
                         values -> translator.withFilterValues(values).translate(query, semantic, document.getVersion()),
-                        untypedLiterals);
+                        asLiterals);
                 ResultSet rs = stmt.executeQuery()) {
             return materialise(sql, rs, System.currentTimeMillis() - start, metricKeys(query));
         }
@@ -188,17 +195,23 @@ public final class OssieEngine implements AutoCloseable {
         return false;
     }
 
-    /** Whether a filter compares a column by order, so that two values may bound a range. */
-    private static boolean filtersARange(OssieQuery query) {
-        long bounds = query.getFilters().stream()
-                .map(f -> f.getOp() == null ? "EQ" : f.getOp().toUpperCase(Locale.ROOT))
-                .mapToLong(op -> switch (op) {
-                    case "LT", "LTE", "GT", "GTE" -> 1;
-                    case "BETWEEN" -> 2;
-                    default -> 0;
-                })
-                .sum();
-        return bounds > 1;
+    /** The values of filters that together bound one field on both sides. */
+    private static Set<String> rangeBounds(OssieQuery query) {
+        Map<List<String>, List<String>> byField = new HashMap<>();
+        for (OssieQuery.FilterExpr f : query.getFilters()) {
+            String op = f.getOp() == null ? "EQ" : f.getOp().toUpperCase(Locale.ROOT);
+            List<String> bounds =
+                    switch (op) {
+                        case "LT", "LTE", "GT", "GTE" -> Collections.singletonList(f.getValue());
+                        case "BETWEEN" -> f.getValues();
+                        default -> List.of();
+                    };
+            byField.computeIfAbsent(Arrays.asList(f.getDataset(), f.getField()), k -> new ArrayList<>())
+                    .addAll(bounds == null ? List.of() : bounds);
+        }
+        Set<String> all = new HashSet<>();
+        byField.values().stream().filter(bounds -> bounds.size() > 1).forEach(all::addAll);
+        return all;
     }
 
     /**

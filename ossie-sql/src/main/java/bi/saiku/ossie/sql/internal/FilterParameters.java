@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -72,22 +73,22 @@ public final class FilterParameters {
      */
     public static PreparedStatement prepare(Connection connection, Function<FilterValueWriter, String> translate)
             throws SQLException {
-        return prepare(connection, translate, false);
+        return prepare(connection, translate, value -> false);
     }
 
     /**
-     * As {@link #prepare(Connection, Function)}; with {@code untypedLiterals}, a single value on a
+     * As {@link #prepare(Connection, Function)}; a single value that {@code asLiterals} accepts, on a
      * character column is written as a string literal, as IN lists are. Postgres needs that for its
      * ENUM columns, which Calcite sees as VARCHAR: it gives a bare literal the column's type, but has
      * no comparison between an ENUM and a VARCHAR parameter. Values with a backslash, or that cannot
-     * be a literal, stay bound. Not for a range on one column: Calcite compares the two literals in
+     * be a literal, stay bound. Leave out the bounds of a range: Calcite compares two literals in
      * its own order and drops a range it finds empty.
      */
     public static PreparedStatement prepare(
-            Connection connection, Function<FilterValueWriter, String> translate, boolean untypedLiterals)
+            Connection connection, Function<FilterValueWriter, String> translate, Predicate<String> asLiterals)
             throws SQLException {
         try {
-            return prepareOnce(connection, translate, untypedLiterals);
+            return prepareOnce(connection, translate, asLiterals);
         } catch (StackOverflowError e) {
             throw new SQLNonTransientException(
                     "Filter too large to plan: reduce the number of filter values, or run the query on a thread with"
@@ -97,9 +98,9 @@ public final class FilterParameters {
     }
 
     private static PreparedStatement prepareOnce(
-            Connection connection, Function<FilterValueWriter, String> translate, boolean untypedLiterals)
+            Connection connection, Function<FilterValueWriter, String> translate, Predicate<String> asLiterals)
             throws SQLException {
-        Markers markers = new Markers(untypedLiterals);
+        Markers markers = new Markers(asLiterals);
         String template = translate.apply(markers);
         List<Entry> occurrences = new ArrayList<>();
         String probeSql = markers.substitute(template, (i, entry) -> {
@@ -232,15 +233,16 @@ public final class FilterParameters {
         private final String nonce = UUID.randomUUID().toString().replace("-", "");
         private final Pattern marker = Pattern.compile(DELIMITER + nonce + "_(\\d+)" + DELIMITER);
         private final List<Entry> entries = new ArrayList<>();
-        private final boolean untypedLiterals;
+        private final Predicate<String> asLiterals;
 
-        Markers(boolean untypedLiterals) {
-            this.untypedLiterals = untypedLiterals;
+        Markers(Predicate<String> asLiterals) {
+            this.asLiterals = asLiterals;
         }
 
         @Override
         public String write(String value) {
-            boolean asLiteral = untypedLiterals && value != null && literalSafe(value) && value.indexOf('\\') < 0;
+            boolean asLiteral =
+                    value != null && asLiterals.test(value) && literalSafe(value) && value.indexOf('\\') < 0;
             return add(new Scalar(value, asLiteral));
         }
 
