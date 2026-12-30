@@ -83,6 +83,21 @@ final class UntypedGuard {
         }.go(rel);
     }
 
+    /** Whether {@code node} reads a guarded column. */
+    static boolean reads(RexNode node) {
+        boolean[] found = {false};
+        node.accept(new RexShuttle() {
+            @Override
+            public RexNode visitCall(RexCall call) {
+                if (call.getOperator() instanceof SqlUserDefinedFunction udf && udf.getFunction() instanceof Guard) {
+                    found[0] = true;
+                }
+                return super.visitCall(call);
+            }
+        });
+        return found[0];
+    }
+
     /** {@code column} through the guard, which fails with {@code message} when a query reads it. */
     static RexNode guard(RexBuilder rexBuilder, RexNode column, String message) {
         SqlUserDefinedFunction function = new SqlUserDefinedFunction(

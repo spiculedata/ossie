@@ -694,9 +694,14 @@ raw `executeSql` included:
   places never take integer digits from the argument: for a `DECIMAL(p, s)` that Calcite types
   with `p` digits (for example through a `CAST`), `DECIMAL(38, 0)` keeps scale 0 and
   `DECIMAL(36, 0)` gets 2, because Calcite casts the sum to the mean's type before dividing.
-  Warehouse columns wider than 19 digits currently reach Calcite as `DECIMAL(19, s)`, a
-  pre-existing limit of the JDBC schema's column metadata, so a mean of such a column has 32
-  integer digits (19 before this change).
+  Warehouse DECIMAL columns keep their declared precision, up to the connection's limit. A column
+  the connection cannot type exactly (no declared precision, as Postgres `numeric` and H2
+  `NUMERIC`; more digits than the limit; a scale above it) fails, naming the column, in any query
+  that reads it; other queries on its table run. Comparing two exact numbers whose common DECIMAL
+  type would need more digits than the limit (a `DECIMAL(38, 0)` column with `1.2345`) is made
+  exactly when one side is a literal (`k = 1.2345` is false, `k < 1.2345` is `k <= 1`), and fails
+  with an error saying it `cannot be compared exactly` when both are columns or expressions, or
+  when the statement casts to a DECIMAL of 19 or more digits itself.
   `AVG` of a floating-point argument stays floating-point. `STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`
   and `VAR_SAMP`, which Calcite computes from the same mean, keep their fractions too
   (`STDDEV_POP` of 1, 2, 2, 2 is `0.433013`). DuckDB divides the DECIMAL sum by the count in

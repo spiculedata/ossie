@@ -66,6 +66,11 @@ public abstract class WideDecimalContract {
               - {name: total_big, expression: {sql: "SUM(big)"}}
               - {name: max_big0, expression: {sql: "MAX(COALESCE(big, 0))"}}
               - {name: avg_big, expression: {sql: "AVG(big)"}}
+            - name: wc
+              source: wc
+              primary_key: [id]
+              fields:
+              - {name: id, expression: {sql: "id"}}
             """;
 
     private static final String LEGACY_DOC =
@@ -82,6 +87,12 @@ public abstract class WideDecimalContract {
                   expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
                 - name: big
                   expression: {dialects: [{dialect: ANSI_SQL, expression: big}]}
+              - name: wc
+                source: wc
+                primary_key: [id]
+                fields:
+                - name: id
+                  expression: {dialects: [{dialect: ANSI_SQL, expression: id}]}
               metrics:
               - name: total_big
                 expression: {dialects: [{dialect: ANSI_SQL, expression: "SUM(wd.big)"}]}
@@ -143,7 +154,106 @@ public abstract class WideDecimalContract {
                 "CREATE TABLE wd (id INT, big DECIMAL(30,2))",
                 "INSERT INTO wd VALUES (1, 1234567890123456789012345.67)",
                 "INSERT INTO wd VALUES (2, 1.25)",
-                "INSERT INTO wd VALUES (3, NULL)");
+                "INSERT INTO wd VALUES (3, NULL)",
+                "DROP TABLE IF EXISTS wc",
+                "CREATE TABLE wc (id INT, k DECIMAL(38,0), k35 DECIMAL(35,0), w DECIMAL(38,2), n DECIMAL(10,2),"
+                        + " f DECIMAL(10,4), b BIGINT)",
+                "INSERT INTO wc VALUES (1, 1, 1, 1.00, 1.00, 1.0000, 1)",
+                "INSERT INTO wc VALUES (2, 2, 2, 2.00, 1.50, 2.0001, 2)",
+                "INSERT INTO wc VALUES (3, NULL, NULL, NULL, NULL, NULL, NULL)");
+    }
+
+    /**
+     * Comparisons of a wide DECIMAL column with a literal of more decimal places, each with the
+     * number of rows of {@code wc} it holds for. Calcite compares in the common DECIMAL type, which
+     * has at most 38 (or 19) digits and drops scale to keep the integer digits: {@code k = 1.2345}
+     * on a {@code DECIMAL(38, 0)} column became {@code k = 1}.
+     */
+    private static final Map<String, Integer> LITERAL_COMPARISONS = Map.ofEntries(
+            Map.entry("\"k\" = 1.2345", 0),
+            Map.entry("\"k\" <> 1.2345", 2),
+            Map.entry("\"k\" < 1.2345", 1),
+            Map.entry("\"k\" <= 1.2345", 1),
+            Map.entry("\"k\" > 1.2345", 1),
+            Map.entry("\"k\" >= 1.2345", 1),
+            Map.entry("1.2345 < \"k\"", 1),
+            Map.entry("\"k\" > 0.5", 2),
+            Map.entry("\"k\" >= -0.5", 2),
+            Map.entry("\"k\" IN (1.5, 2.5)", 0),
+            Map.entry("\"k\" IN (1.0, 2.5)", 1),
+            Map.entry("\"k\" NOT IN (1.5, 2.5)", 2),
+            Map.entry("\"k\" BETWEEN 0.5 AND 1.5", 1),
+            Map.entry("\"k\" IS DISTINCT FROM 1.5", 3),
+            Map.entry("(\"k\" = 1.5) IS NULL", 1),
+            Map.entry("(\"k\" <> 1.5) IS NULL", 1),
+            Map.entry("\"k35\" = 1.0004", 0),
+            Map.entry("\"k35\" < 1.0004", 1),
+            Map.entry("\"w\" = 1.001", 0),
+            Map.entry("\"w\" < 1.995", 1),
+            Map.entry("\"w\" <= 2.001", 2),
+            Map.entry("\"b\" = 1.5", 0),
+            Map.entry("\"b\" < 1.5", 1),
+            Map.entry("\"b\" >= 1.5", 1),
+            Map.entry("\"b\" IN (1.5, 2)", 1));
+
+    /** Comparisons of a wide DECIMAL column with a column of more decimal places. */
+    private static final Map<String, Integer> COLUMN_COMPARISONS = Map.of(
+            "\"k\" = \"n\"", 1,
+            "\"k\" > \"n\"", 1,
+            "\"k\" <= \"n\"", 1,
+            "\"b\" = \"n\"", 1,
+            "\"b\" > \"n\"", 1,
+            "\"w\" = \"f\"", 1,
+            "\"w\" < \"f\"", 1);
+
+    /**
+     * A comparison that Calcite would make in a DECIMAL type too narrow for both operands gives the
+     * exact answer, or fails with an error that says so: a literal is compared exactly; a column of
+     * a narrower type with more decimal places may fail. Columns the connection cannot type at all
+     * (wider than 19 digits on a 19-digit connection) fail as they do elsewhere.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void comparisonsWithMoreDecimalPlacesAreExactOrFail(String version) throws Exception {
+        try (OssieEngine engine = engine(doc(version));
+                Connection viaEngine = engine.openConnection()) {
+            boolean wide = allows38Digits(version);
+            Map<String, Integer> all = new TreeMap<>(LITERAL_COMPARISONS);
+            all.putAll(COLUMN_COMPARISONS);
+            all.put("JOIN", 1);
+            List<String> wrong = new java.util.ArrayList<>();
+            for (Map.Entry<String, Integer> c : all.entrySet()) {
+                String sql = c.getKey().equals("JOIN")
+                        ? "SELECT COUNT(*) FROM \"wc\" a JOIN \"wc\" c ON a.\"k\" = c.\"n\""
+                        : "SELECT COUNT(*) FROM \"wc\" WHERE " + c.getKey();
+                // a literal on a column the connection types is always compared exactly
+                boolean typed = wide || c.getKey().startsWith("\"b\"");
+                boolean literal = LITERAL_COMPARISONS.containsKey(c.getKey());
+                for (Query query : List.<Query>of(
+                        () -> engine.executeSql(sql)
+                                .getRecords()
+                                .get(0)
+                                .values()
+                                .iterator()
+                                .next(),
+                        () -> first(viaEngine, sql))) {
+                    Object count;
+                    try {
+                        count = query.run();
+                    } catch (Exception e) {
+                        String message = messages(e);
+                        boolean clear = message.contains("cannot type exactly")
+                                || message.contains("cannot be compared exactly");
+                        if ((literal && typed) || !clear) wrong.add(sql + " failed: " + message.split("\n")[0]);
+                        continue;
+                    }
+                    if (((Number) count).longValue() != c.getValue()) {
+                        wrong.add(sql + " gave " + count + ", not " + c.getValue());
+                    }
+                }
+            }
+            assertEquals(List.of(), wrong, version);
+        }
     }
 
     protected void execute(String... statements) throws SQLException {

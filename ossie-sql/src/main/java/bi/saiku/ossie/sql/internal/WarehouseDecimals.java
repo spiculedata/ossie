@@ -44,14 +44,12 @@ import org.apache.calcite.sql.type.SqlTypeName;
  * <ul>
  *   <li>a column without a declared precision (Postgres {@code numeric}), whose values have any
  *       scale;
- *   <li>on MySQL and MariaDB, a column with more digits than the connection allows, because their
- *       {@code CAST} clamps;
+ *   <li>a column with more digits than the connection allows (including H2's NUMERIC without a
+ *       precision, reported as {@code NUMERIC(100000, 0)} although it keeps any scale): MySQL's
+ *       {@code CAST} to the capped type clamps, and on every warehouse Calcite would compute with
+ *       the capped type (a comparison or a sum rounded to its scale);
  *   <li>a column whose scale exceeds the connection's precision.
  * </ul>
- *
- * <p>On other warehouses a column with more digits than the connection allows keeps Calcite's
- * capped type: a value is still read whole, and a cast to the capped type fails on the warehouse
- * (numeric overflow) instead of changing the value.
  */
 final class WarehouseDecimals {
 
@@ -75,21 +73,15 @@ final class WarehouseDecimals {
      * typed with 19 digits typed as the warehouse declares it.
      *
      * A column the connection cannot type exactly keeps its capped type ({@link #untyped}).
-     *
-     * @param castsClamp whether the warehouse's {@code CAST} to a narrower DECIMAL clamps instead of
-     *     failing (MySQL, MariaDB)
      */
-    static RelDataType exact(
-            RelDataType rowType, JdbcTable table, RelDataTypeFactory typeFactory, boolean castsClamp, Cache cache) {
+    static RelDataType exact(RelDataType rowType, JdbcTable table, RelDataTypeFactory typeFactory, Cache cache) {
         if (rowType.getFieldList().stream().noneMatch(f -> isCapped(f.getType()))) return rowType;
         Map<String, Declared> declared = cache.declared(table);
         RelDataTypeFactory.Builder builder = typeFactory.builder();
         for (RelDataTypeField field : rowType.getFieldList()) {
             RelDataType type = field.getType();
             Declared column = declared.get(field.getName());
-            builder.add(
-                    field.getName(),
-                    isCapped(type) && column != null ? retyped(type, column, typeFactory, castsClamp) : type);
+            builder.add(field.getName(), isCapped(type) && column != null ? retyped(type, column, typeFactory) : type);
         }
         return builder.build();
     }
@@ -100,25 +92,25 @@ final class WarehouseDecimals {
      * call when no column was capped.
      */
     static Map<String, String> untyped(
-            RelDataType rowType, JdbcTable table, RelDataTypeFactory typeFactory, boolean castsClamp, Cache cache) {
+            RelDataType rowType, JdbcTable table, RelDataTypeFactory typeFactory, Cache cache) {
         Map<String, String> untyped = new LinkedHashMap<>();
         if (rowType.getFieldList().stream().noneMatch(f -> isCapped(f.getType()))) return untyped;
         int max = maxPrecision(typeFactory);
         Map<String, Declared> declared = cache.declared(table);
         for (RelDataTypeField field : rowType.getFieldList()) {
             Declared column = declared.get(field.getName());
-            String reason = column == null || !isCapped(field.getType()) ? null : reason(column, max, castsClamp);
+            String reason = column == null || !isCapped(field.getType()) ? null : reason(column, max);
             if (reason != null) untyped.put(field.getName(), unrepresentable(table, field.getName(), reason, max));
         }
         return untyped;
     }
 
     /** Why the connection cannot type {@code column} exactly, or null when it can. */
-    private static String reason(Declared column, int max, boolean castsClamp) {
+    private static String reason(Declared column, int max) {
         if (column.precision() <= 0 || !column.hasScale()) {
             return column.typeName() + " without a declared precision and scale";
         }
-        if (column.scale() > max || (castsClamp && column.precision() > max)) {
+        if (column.scale() > max || column.precision() > max) {
             // DuckDB's type name already carries the precision and scale
             return column.typeName().contains("(")
                     ? column.typeName()
@@ -136,10 +128,9 @@ final class WarehouseDecimals {
     }
 
     /** {@code column} as the connection types it: exactly, or the capped type when it cannot. */
-    static RelDataType retyped(
-            RelDataType capped, Declared column, RelDataTypeFactory typeFactory, boolean castsClamp) {
+    static RelDataType retyped(RelDataType capped, Declared column, RelDataTypeFactory typeFactory) {
         int max = maxPrecision(typeFactory);
-        if (reason(column, max, castsClamp) != null) return capped;
+        if (reason(column, max) != null) return capped;
         int precision = Math.min(column.precision(), max);
         RelDataType exact = typeFactory.createSqlType(SqlTypeName.DECIMAL, precision, column.scale());
         return typeFactory.createTypeWithNullability(exact, capped.isNullable());

@@ -60,7 +60,6 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
     private final TranslatableTable table;
     private final boolean requiresOssieTypeSystem;
     private final boolean charAsVarchar;
-    private final boolean castsClampDecimals;
     private final WarehouseDecimals.Cache declaredDecimals;
 
     /**
@@ -68,26 +67,17 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
      * @param requiresOssieTypeSystem whether the document needs {@link OssieTypeSystem} on the
      *     connection ({@code 0.3.0.dev0})
      * @param charAsVarchar whether {@code CHAR(n)} columns are exposed as {@code VARCHAR(n)}
-     * @param castsClampDecimals whether the warehouse's {@code CAST} to a narrower DECIMAL clamps
-     *     the value instead of failing ({@link #castsClampDecimals(TargetEngine)})
      * @param declaredDecimals the schema's cache of declared DECIMAL column types
      */
     WarehouseTable(
             TranslatableTable table,
             boolean requiresOssieTypeSystem,
             boolean charAsVarchar,
-            boolean castsClampDecimals,
             WarehouseDecimals.Cache declaredDecimals) {
         this.table = table;
         this.requiresOssieTypeSystem = requiresOssieTypeSystem;
         this.charAsVarchar = charAsVarchar;
-        this.castsClampDecimals = castsClampDecimals;
         this.declaredDecimals = declaredDecimals;
-    }
-
-    /** Whether {@code engine}'s {@code CAST} to a narrower DECIMAL clamps instead of failing (MySQL). */
-    static boolean castsClampDecimals(TargetEngine engine) {
-        return engine == TargetEngine.MYSQL;
     }
 
     /** Whether tables of {@code engine} expose {@code CHAR(n)} columns as {@code VARCHAR(n)}. */
@@ -114,7 +104,7 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
             throw e;
         }
         if (table instanceof JdbcTable jdbcTable) {
-            rowType = WarehouseDecimals.exact(rowType, jdbcTable, typeFactory, castsClampDecimals, declaredDecimals);
+            rowType = WarehouseDecimals.exact(rowType, jdbcTable, typeFactory, declaredDecimals);
         }
         return charAsVarchar ? withCharAsVarchar(rowType, typeFactory) : rowType;
     }
@@ -152,8 +142,8 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
         RelNode scan = table.toRel(context, relOptTable);
         if (!(table instanceof JdbcTable jdbcTable)) return scan;
         RelDataType rowType = scan.getRowType();
-        Map<String, String> untyped = WarehouseDecimals.untyped(
-                rowType, jdbcTable, scan.getCluster().getTypeFactory(), castsClampDecimals, declaredDecimals);
+        Map<String, String> untyped =
+                WarehouseDecimals.untyped(rowType, jdbcTable, scan.getCluster().getTypeFactory(), declaredDecimals);
         if (untyped.isEmpty()) return scan;
         RexBuilder rexBuilder = scan.getCluster().getRexBuilder();
         List<RexNode> projects = new ArrayList<>();

@@ -78,6 +78,7 @@ public class OssieSchemaFactory implements SchemaFactory {
         OssieAutoJoinRule.installPlannerHook();
         ReadOnlyTables.install();
         UntypedGuard.install();
+        ExactComparisons.install();
         InListConversion.install();
     }
 
