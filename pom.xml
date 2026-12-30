@@ -69,6 +69,10 @@
         <calcite.version>1.42.0</calcite.version>
         <avatica.version>1.28.0</avatica.version>
         <guava.version>33.4.8-jre</guava.version>
+        <!-- Manages calcite-core's existing transitive commons-lang3 (no new dependency): with
+             Calcite 1.42 Maven's nearest-wins picks 3.1 from uzaygezen-core 0.2, older than the
+             3.13.0 commons-text and the 3.18.0 aggdesigner-algorithm declare. -->
+        <commons-lang3.version>3.22.0</commons-lang3.version>
         <h2.version>2.3.232</h2.version>
         <slf4j.version>2.0.16</slf4j.version>
         <!-- Test-scope JDBC drivers for the DuckDB DATE_TRUNC and filter round-trip tests. -->
@@ -120,6 +124,11 @@
                 <groupId>com.google.guava</groupId>
                 <artifactId>guava</artifactId>
                 <version>${guava.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-lang3</artifactId>
+                <version>${commons-lang3.version}</version>
             </dependency>
             <dependency>
                 <groupId>com.h2database</groupId>
