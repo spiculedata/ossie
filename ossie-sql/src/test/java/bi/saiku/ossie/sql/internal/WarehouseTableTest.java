@@ -26,7 +26,7 @@ import org.junit.jupiter.api.Test;
 /** How {@link WarehouseTable} exposes the character columns of each warehouse. */
 class WarehouseTableTest {
 
-    private static final RelDataTypeFactory TYPES = new JavaTypeFactoryImpl();
+    private static final RelDataTypeFactory TYPES = new JavaTypeFactoryImpl(OssieTypeSystem.INSTANCE);
 
     /** A JDBC table with columns {@code s VARCHAR(3)}, {@code c CHAR(5)} and {@code n INTEGER}. */
     private static final TranslatableTable JDBC_TABLE = new TranslatableTable() {
