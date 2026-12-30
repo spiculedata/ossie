@@ -32,7 +32,7 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * would be truncated or rounded to an integer depending on the warehouse, so such a query fails
  * with a message naming the property instead.
  *
- * <p>On MySQL and MariaDB ({@link #exposesCharAsVarchar}) a fixed-width {@code CHAR(n)} column is
+ * <p>On MySQL and MariaDB a fixed-width {@code CHAR(n)} column is
  * exposed as {@code VARCHAR(n)}. Calcite compares a {@code CHAR(n)} column with string literals
  * padded with spaces to {@code n} characters ({@code c IN ('EAST    ')}). MySQL returns CHAR values
  * without trailing spaces and its default collations (utf8mb4_0900_*) compare trailing spaces, so
@@ -41,28 +41,30 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * trailing spaces, as MySQL returns them. Other warehouses keep {@code CHAR}, whose padded
  * literals they compare as {@code CHAR}: Postgres and H2 ignore trailing spaces there, and H2
  * would not match an IN list of unpadded values with a {@code CHAR} column at all.
+ *
+ * <p>On DuckDB a {@code VARCHAR} column is exposed as {@code VARCHAR} of no length, whatever length
+ * the driver reports. DuckDB has no VARCHAR lengths: a column declared {@code VARCHAR(3)} keeps
+ * {@code 'abcd'}. With a length, Calcite would take the column's values to be no longer than it, so
+ * {@code CAST(s AS VARCHAR(3))} would look like no change and not be truncated ({@link
+ * VarcharLength}), and Calcite could rely on that length elsewhere. (The DuckDB driver reports
+ * length 0, which Calcite already reads as no length.)
  */
 final class WarehouseTable implements TranslatableTable, Wrapper {
 
     private final TranslatableTable table;
     private final boolean requiresOssieTypeSystem;
-    private final boolean charAsVarchar;
+    private final TargetEngine engine;
 
     /**
      * @param table the warehouse's JDBC table
      * @param requiresOssieTypeSystem whether the document needs {@link OssieTypeSystem} on the
      *     connection ({@code 0.3.0.dev0})
-     * @param charAsVarchar whether {@code CHAR(n)} columns are exposed as {@code VARCHAR(n)}
+     * @param engine the warehouse, which decides how character columns are exposed
      */
-    WarehouseTable(TranslatableTable table, boolean requiresOssieTypeSystem, boolean charAsVarchar) {
+    WarehouseTable(TranslatableTable table, boolean requiresOssieTypeSystem, TargetEngine engine) {
         this.table = table;
         this.requiresOssieTypeSystem = requiresOssieTypeSystem;
-        this.charAsVarchar = charAsVarchar;
-    }
-
-    /** Whether tables of {@code engine} expose {@code CHAR(n)} columns as {@code VARCHAR(n)}. */
-    static boolean exposesCharAsVarchar(TargetEngine engine) {
-        return engine == TargetEngine.MYSQL;
+        this.engine = engine;
     }
 
     @Override
@@ -74,26 +76,37 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
                     + " differ from OssieEngine's");
         }
         RelDataType rowType = table.getRowType(typeFactory);
-        return charAsVarchar ? withCharAsVarchar(rowType, typeFactory) : rowType;
-    }
-
-    private static RelDataType withCharAsVarchar(RelDataType rowType, RelDataTypeFactory typeFactory) {
-        if (rowType.getFieldList().stream().noneMatch(f -> isChar(f.getType()))) return rowType;
+        if (rowType.getFieldList().stream().noneMatch(f -> isRetyped(f.getType()))) return rowType;
         RelDataTypeFactory.Builder builder = typeFactory.builder();
         for (RelDataTypeField field : rowType.getFieldList()) {
             RelDataType type = field.getType();
-            builder.add(field.getName(), isChar(type) ? varchar(type, typeFactory) : type);
+            builder.add(field.getName(), isRetyped(type) ? varchar(type, typeFactory) : type);
         }
         return builder.build();
     }
 
-    private static boolean isChar(RelDataType type) {
-        return type.getSqlTypeName() == SqlTypeName.CHAR;
+    /**
+     * Whether a column of {@code type} is exposed as another {@code VARCHAR}: a {@code CHAR(n)}
+     * column on MySQL, any {@code VARCHAR} column on DuckDB.
+     */
+    private boolean isRetyped(RelDataType type) {
+        return switch (engine) {
+            case MYSQL -> type.getSqlTypeName() == SqlTypeName.CHAR;
+            case DUCKDB ->
+                type.getSqlTypeName() == SqlTypeName.VARCHAR
+                        && type.getPrecision() != RelDataType.PRECISION_NOT_SPECIFIED;
+            default -> false;
+        };
     }
 
-    /** {@code VARCHAR} of the same length, character set, collation and nullability as {@code type}. */
-    private static RelDataType varchar(RelDataType type, RelDataTypeFactory typeFactory) {
-        RelDataType varchar = typeFactory.createSqlType(SqlTypeName.VARCHAR, type.getPrecision());
+    /**
+     * {@code VARCHAR} of the same character set, collation and nullability as {@code type}: of the
+     * same length on MySQL, of no length on DuckDB.
+     */
+    private RelDataType varchar(RelDataType type, RelDataTypeFactory typeFactory) {
+        RelDataType varchar = engine == TargetEngine.DUCKDB
+                ? typeFactory.createSqlType(SqlTypeName.VARCHAR)
+                : typeFactory.createSqlType(SqlTypeName.VARCHAR, type.getPrecision());
         if (type.getCharset() != null && type.getCollation() != null) {
             varchar = typeFactory.createTypeWithCharsetAndCollation(varchar, type.getCharset(), type.getCollation());
         }
