@@ -20,6 +20,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.function.Consumer;
+import org.apache.calcite.runtime.Hook;
+import org.apache.calcite.tools.Program;
+import org.apache.calcite.tools.Programs;
+import org.apache.calcite.util.Holder;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.function.Executable;
@@ -186,6 +191,49 @@ public abstract class AutoJoinKeysContract {
     }
 
     /**
+     * A comma join whose datasets a relationship links only through a join the user wrote: an inner
+     * join is joined through, and a predicate the query writes between the datasets is enough for an
+     * outer one. A dataset that no relationship links to the query's other datasets stays cross
+     * joined, as written.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"0.3.0.dev0", "0.2.0.dev0"})
+    void aCommaJoinNextToAJoinTheUserWroteJoinsThroughIt(String version) throws Exception {
+        String doc = doc(version, "cust_id");
+        String regions = "\"regions\" \"r\"";
+        String byRegion = " WHERE \"c\".\"region\" = \"r\".\"code\"";
+        for (Connection c : connections(doc, version)) {
+            try (c) {
+                assertEquals(List.of("East|10", "West|20"), rows(c, threeWay(regions + ", " + USER_KEY, "")));
+                assertEquals(List.of("East|10", "West|20"), rows(c, threeWay(regions + ", " + USER_KEY, byRegion)));
+                assertEquals(
+                        List.of("East|10", "West|20"),
+                        rows(
+                                c,
+                                threeWay(
+                                        "\"customers\" \"c\", " + regions
+                                                + " JOIN \"orders\" \"o\" ON \"o\".\"cust_id\" = \"c\".\"id\"",
+                                        "")));
+                String userLeft = USER_KEY.replace(" JOIN ", " LEFT JOIN ");
+                assertEquals(List.of("East|10", "West|20"), rows(c, threeWay(regions + ", " + userLeft, byRegion)));
+                Throwable e = assertThrows(Exception.class, () -> rows(c, threeWay(regions + ", " + userLeft, "")));
+                String text = messages(e);
+                assertTrue(text.contains("'c_r'") && text.contains("every join"), text);
+                // zones relates only to regions, which the query does not read: a cross join.
+                for (String user : List.of(USER_KEY, userLeft)) {
+                    assertEquals(
+                            List.of("North|30", "South|30"),
+                            rows(
+                                    c,
+                                    "SELECT \"z\".\"label\", SUM(\"o\".\"amount\") FROM \"zones\" \"z\", " + user
+                                            + " GROUP BY \"z\".\"label\" ORDER BY 1"),
+                            user);
+                }
+            }
+        }
+    }
+
+    /**
      * Two relationships between orders and customers: the auto-join cannot pick one, so a comma join
      * of three datasets fails as the two-dataset join does, whatever the order of FROM.
      */
@@ -277,13 +325,16 @@ public abstract class AutoJoinKeysContract {
         String regions = "\"regions\" \"r\"";
         for (Connection c : connections(doc, version)) {
             try (c) {
+                // Calcite reads "regions, orders JOIN customers ON k2" as (regions, orders) JOIN customers
+                // ON k2. An inner join is joined through: regions joins customers on c_r.
+                assertEquals(List.of("East|30", "West|30"), rows(c, threeWay(regions + ", " + USER_K2, "")));
+                // An outer join is not: no relationship links regions to orders, and no predicate links
+                // regions to customers, so the cross join would repeat every row.
+                Throwable e = assertThrows(Exception.class, () -> rows(c, threeWay(regions + ", " + USER_LEFT_K2, "")));
+                String text = messages(e);
+                assertTrue(text.contains("'c_r'") && text.contains("every join"), text);
                 for (String user : List.of(USER_K2, USER_LEFT_K2)) {
                     assertEquals(List.of("East|30", "West|30"), rows(c, threeWay(user + ", " + regions, "")), user);
-                    // Calcite reads this as (regions, orders) JOIN customers ON k2: no relationship links
-                    // regions to orders, and c_r cannot join it through the user's join.
-                    Throwable e = assertThrows(Exception.class, () -> rows(c, threeWay(regions + ", " + user, "")));
-                    String text = messages(e);
-                    assertTrue(text.contains("'c_r'") && text.contains("every join"), text);
                     assertEquals(
                             List.of("East|30"),
                             rows(c, threeWay(user + ", " + regions, " WHERE \"r\".\"label\" = 'East'")),
@@ -321,6 +372,31 @@ public abstract class AutoJoinKeysContract {
                 String text = messages(e);
                 assertTrue(text.contains("o_c") && text.contains("o_c2") && text.contains("every join"), text);
                 assertTrue(!text.contains("Add an explicit ON clause"), text);
+            }
+        }
+    }
+
+    /**
+     * A program set after Ossie's, replacing it instead of wrapping it, would skip the auto-join:
+     * a comma join then fails instead of staying a cross join. Explicit joins still run.
+     */
+    @org.junit.jupiter.api.Test
+    void aProgramThatSkipsTheAutoJoinIsAnError() throws Exception {
+        String doc = doc("0.3.0.dev0", "cust_id");
+        for (Connection c : connections(doc, "0.3.0.dev0")) {
+            try (c;
+                    Hook.Closeable replaced =
+                            Hook.PROGRAM.addThread((Consumer<Holder<Program>>) h -> h.set(Programs.standard()))) {
+                Throwable e = assertThrows(Exception.class, () -> rows(c, threeWay(THREE_WAY_ORDERS.get(0), "")));
+                String text = messages(e);
+                assertTrue(text.contains("auto-join did not run") && text.contains("Hook.PROGRAM"), text);
+                assertEquals(
+                        List.of("East|10", "West|20"),
+                        rows(
+                                c,
+                                threeWay(
+                                        USER_KEY + " JOIN \"regions\" \"r\" ON \"c\".\"region\" = \"r\".\"code\"",
+                                        "")));
             }
         }
     }

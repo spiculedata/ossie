@@ -372,15 +372,21 @@ written: datasets in a comma join are joined on their relationships in
 any order of `FROM` (`FROM orders, regions, customers` joins orders to
 customers and customers to regions), while a join you write with
 `JOIN ... ON` (inner or outer) keeps your condition, and only the comma
-joins around it get relationship keys. When it cannot pick one join,
-the query fails rather than run as a cross join: two relationships
-between one pair of comma-joined datasets, or relationships that link a
-dataset to more than one of the others (a cycle), are errors; so is a
-relationship key column that the source table lacks, and a comma join
-no relationship links while one links it to a dataset that the query
-joins with `JOIN ... ON` (Calcite reads `FROM a, b JOIN c ON ...` as
-`(a, b) JOIN c ON ...`). Write every join with `JOIN ... ON` in those
-cases. Datasets that no relationship links are left as written, so a
+joins around it get relationship keys. An inner join is joined through:
+`FROM regions, orders JOIN customers ON ...`, which Calcite reads as
+`(regions, orders) JOIN customers ON ...`, joins regions to customers
+on their relationship. When it cannot pick one join, the query fails
+rather than run as a cross join: two relationships between one pair of
+comma-joined datasets, or relationships that link a dataset to more
+than one of the others (a cycle), are errors; so is a relationship key
+column that the source table lacks, and a comma join no relationship
+links while one links it to a dataset the query reads through an outer
+join (`FROM a, b LEFT JOIN c ON ...`) and no predicate of the query
+relates the two. Write every join with `JOIN ... ON` in those cases.
+If a `Hook.PROGRAM` handler added after Ossie's replaces Calcite's
+program instead of wrapping it, a query with a comma join fails rather
+than skip the auto-join. Datasets that no relationship links are left
+as written, so a
 comma join of them is a cross join; the auto-join does not add
 datasets the query does not name, so `FROM orders, regions` stays a
 cross join even when customers would link them. Before 0.2.0 the

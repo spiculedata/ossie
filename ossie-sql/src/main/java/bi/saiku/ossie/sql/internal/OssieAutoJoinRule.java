@@ -20,6 +20,7 @@ import org.apache.calcite.plan.RelOptPlanner;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Join;
@@ -27,12 +28,15 @@ import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.core.TableScan;
+import org.apache.calcite.rel.metadata.RelColumnOrigin;
+import org.apache.calcite.rel.metadata.RelMetadataQuery;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.rex.RexSubQuery;
+import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.runtime.Hook;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.tools.Program;
@@ -62,13 +66,15 @@ import org.slf4j.LoggerFactory;
  * only some of the planner's variants of the join tree, and the planner could pick a variant
  * where a comma join was left as a cross join.
  *
- * <p>The comma joins reachable from a join without passing through any other node form a region;
- * each operand of the region is a unit: an Ossie dataset scan, a join the user wrote (inner or
- * outer, kept with its own condition: its datasets never get a relationship key between them), a
- * filter or column projection over either, or anything else (a subquery, a non-Ossie table),
- * which no relationship links. The units are chained: each next unit is one that exactly one
- * relationship links to the units already joined, whatever the order of FROM. Units no
- * relationship links stay cross joined.
+ * <p>A region is the comma joins and inner joins the user wrote reachable from a join through
+ * joins and column projections only, when it has a comma join. Inner joins are flattened into the
+ * region: {@code (a, b) JOIN c ON p} reads the same rows as {@code a, b, c} filtered on {@code p}.
+ * Each operand of the region is a unit: an Ossie dataset scan, an outer join the user wrote (kept
+ * with its own condition), a filter or column projection over either, or anything else (a
+ * subquery, a non-Ossie table), which no relationship links. The units are chained: each next unit
+ * is one the user's own join conditions link to the units already joined (those datasets never get
+ * a relationship key between them), or else one that exactly one relationship links, whatever the
+ * order of FROM. Units nothing links stay cross joined.
  *
  * <p>Errors instead of a cross join that repeats every row:
  *
@@ -77,6 +83,11 @@ import org.slf4j.LoggerFactory;
  *       unit to more than one dataset already joined (a cycle): {@link AmbiguousJoinException}.
  *   <li>A relationship key column is not a column of the dataset's source table: {@link
  *       IllegalArgumentException} naming the relationship and column.
+ *   <li>A unit nothing links in its region has a relationship to a dataset the query reads outside
+ *       the region (through an outer join, say), and no predicate of the query relates the two:
+ *       {@link IllegalArgumentException} naming the relationship.
+ *   <li>The rewrite did not run, because a {@link Hook#PROGRAM} handler added after Ossie's
+ *       replaced Calcite's program instead of wrapping it: {@link IllegalStateException}.
  * </ul>
  *
  * <p>A region that reads one dataset twice ({@code FROM A a, A b}), or datasets of two Ossie
@@ -88,9 +99,23 @@ public final class OssieAutoJoinRule {
 
     private static final AtomicBoolean HOOK_INSTALLED = new AtomicBoolean();
 
+    /**
+     * Set when the statement being prepared on this thread has a comma join over Ossie datasets,
+     * cleared when {@link #PROGRAM} runs: still set at implementation means the rewrite was skipped.
+     */
+    private static final ThreadLocal<Boolean> REWRITE_PENDING = new ThreadLocal<>();
+
     /** The rewrite as a program step: the whole query, before the standard program. */
-    static final Program PROGRAM =
-            (planner, rel, requiredOutputTraits, materializations, lattices) -> rewrite(rel, datasetsRead(rel));
+    static final Program PROGRAM = (planner, rel, requiredOutputTraits, materializations, lattices) -> {
+        REWRITE_PENDING.remove();
+        return rewrite(rel, new Query(datasetsRead(rel), relatedPairs(rel)));
+    };
+
+    /**
+     * What the rewrite knows of the whole query: the datasets it reads (lower-cased), and the pairs
+     * of datasets some predicate (WHERE or ON) relates, as {@link #pair} keys.
+     */
+    private record Query(Set<String> datasets, Set<String> relatedPairs) {}
 
     private OssieAutoJoinRule() {}
 
@@ -110,6 +135,104 @@ public final class OssieAutoJoinRule {
             Program rest = holder.get() == null ? Programs.standard() : holder.get();
             holder.set(Programs.sequence(PROGRAM, rest));
         });
+        Hook.CONVERTED.add((Consumer<RelNode>) rel -> {
+            if (hasOssieCommaJoin(rel)) REWRITE_PENDING.set(Boolean.TRUE);
+            else REWRITE_PENDING.remove();
+        });
+        Hook.PLAN_BEFORE_IMPLEMENTATION.add((Consumer<RelRoot>) root -> requireRewriteRan());
+    }
+
+    /**
+     * Fail a statement whose comma joins over Ossie datasets reach implementation without the
+     * rewrite: a {@link Hook#PROGRAM} handler added after Ossie's replaced the program instead of
+     * wrapping it, and the comma joins would stay cross joins that repeat every row.
+     */
+    private static void requireRewriteRan() {
+        if (REWRITE_PENDING.get() == null) return;
+        REWRITE_PENDING.remove();
+        throw new IllegalStateException("Ossie's auto-join did not run for this query: a Calcite Hook.PROGRAM"
+                + " handler added after Ossie's replaced the program instead of wrapping the one the holder"
+                + " already has, so the query's comma joins would stay cross joins. Wrap it with"
+                + " Programs.sequence(yours, holder.get()), or write every join in the query as JOIN ... ON");
+    }
+
+    /** Whether {@code rel} (or a subquery in it) has a comma join over an Ossie dataset. */
+    private static boolean hasOssieCommaJoin(RelNode rel) {
+        boolean[] found = {false};
+        new RelVisitor() {
+            @Override
+            public void visit(RelNode node, int ordinal, RelNode parent) {
+                if (found[0]) return;
+                if (isCommaJoin(node) && !datasetsRead(node).isEmpty()) {
+                    found[0] = true;
+                    return;
+                }
+                node.accept(new RexShuttle() {
+                    @Override
+                    public RexNode visitSubQuery(RexSubQuery subQuery) {
+                        found[0] |= hasOssieCommaJoin(subQuery.rel);
+                        return subQuery;
+                    }
+                });
+                super.visit(node, ordinal, parent);
+            }
+        }.go(rel);
+        return found[0];
+    }
+
+    /** The key of an unordered pair of datasets, lower-cased. */
+    private static String pair(String a, String b) {
+        String x = a.toLowerCase(Locale.ROOT);
+        String y = b.toLowerCase(Locale.ROOT);
+        return x.compareTo(y) <= 0 ? x + "|" + y : y + "|" + x;
+    }
+
+    /**
+     * The pairs of tables (by last name) whose columns one conjunct of a filter or join condition
+     * in {@code rel}, or in a subquery of it, reads together.
+     */
+    private static Set<String> relatedPairs(RelNode rel) {
+        Set<String> pairs = new HashSet<>();
+        RelMetadataQuery mq = rel.getCluster().getMetadataQuery();
+        new RelVisitor() {
+            @Override
+            public void visit(RelNode node, int ordinal, RelNode parent) {
+                if (node instanceof Filter filter) {
+                    addPairs(filter.getCondition(), filter.getInput(), mq, pairs);
+                } else if (node instanceof Join join && keepsBothSides(join)) {
+                    addPairs(join.getCondition(), join, mq, pairs);
+                }
+                node.accept(new RexShuttle() {
+                    @Override
+                    public RexNode visitSubQuery(RexSubQuery subQuery) {
+                        pairs.addAll(relatedPairs(subQuery.rel));
+                        return subQuery;
+                    }
+                });
+                super.visit(node, ordinal, parent);
+            }
+        }.go(rel);
+        return pairs;
+    }
+
+    /** Add the pairs of tables each conjunct of {@code condition} over {@code input}'s row reads. */
+    private static void addPairs(RexNode condition, RelNode input, RelMetadataQuery mq, Set<String> pairs) {
+        for (RexNode conjunct : RelOptUtil.conjunctions(condition)) {
+            Set<String> tables = new HashSet<>();
+            for (int i : RelOptUtil.InputFinder.bits(conjunct)) {
+                Set<RelColumnOrigin> origins = mq.getColumnOrigins(input, i);
+                if (origins == null) continue;
+                for (RelColumnOrigin origin : origins) {
+                    List<String> name = origin.getOriginTable().getQualifiedName();
+                    tables.add(name.get(name.size() - 1));
+                }
+            }
+            for (String a : tables) {
+                for (String b : tables) {
+                    if (!a.equalsIgnoreCase(b)) pairs.add(pair(a, b));
+                }
+            }
+        }
     }
 
     /** The Ossie datasets {@code rel} scans, lower-cased (subqueries in expressions not included). */
@@ -131,17 +254,17 @@ public final class OssieAutoJoinRule {
     /**
      * {@code rel} with every comma-join region rewritten, including those inside subqueries.
      *
-     * @param queryDatasets the datasets the whole query reads, lower-cased
+     * @param query what the rewrite knows of the whole query
      */
-    static RelNode rewrite(RelNode rel, Set<String> queryDatasets) {
-        if (isCommaJoin(rel)) {
-            RelNode rewritten = rewriteRegion(rel, queryDatasets);
+    private static RelNode rewrite(RelNode rel, Query query) {
+        if (isRegionRoot(rel)) {
+            RelNode rewritten = rewriteRegion(rel, query);
             if (rewritten != null) return rewritten;
         }
         List<RelNode> inputs = new ArrayList<>();
         boolean changed = false;
         for (RelNode input : rel.getInputs()) {
-            RelNode rewritten = rewrite(input, queryDatasets);
+            RelNode rewritten = rewrite(input, query);
             inputs.add(rewritten);
             changed |= rewritten != input;
         }
@@ -149,7 +272,7 @@ public final class OssieAutoJoinRule {
         return node.accept(new RexShuttle() {
             @Override
             public RexNode visitSubQuery(RexSubQuery subQuery) {
-                RelNode inner = rewrite(subQuery.rel, datasetsRead(subQuery.rel));
+                RelNode inner = rewrite(subQuery.rel, new Query(datasetsRead(subQuery.rel), query.relatedPairs()));
                 RexSubQuery visited = (RexSubQuery) super.visitSubQuery(subQuery);
                 return inner == subQuery.rel ? visited : visited.clone(inner);
             }
@@ -157,9 +280,9 @@ public final class OssieAutoJoinRule {
     }
 
     /** The region rooted at {@code join}, rebuilt; null when it applies no relationship or can't be rebuilt. */
-    private static RelNode rewriteRegion(RelNode join, Set<String> queryDatasets) {
+    private static RelNode rewriteRegion(RelNode join, Query query) {
         RelBuilder builder = RelFactories.LOGICAL_BUILDER.create(join.getCluster(), null);
-        Rebuild rebuild = new Rebuild(builder, queryDatasets);
+        Rebuild rebuild = new Rebuild(builder, query);
         Built built;
         try {
             built = rebuild.unit(join);
@@ -203,23 +326,38 @@ public final class OssieAutoJoinRule {
     /** The relationship a unit is joined on, and the datasets on each side it links. */
     private record Link(Relationship relationship, String joinedName, String nextName) {}
 
+    /**
+     * The condition of an inner join the user wrote inside a region: {@code columns} names, for
+     * each column of that join's row, its unit and column; {@code units} are the units it reads.
+     */
+    private record UserCondition(RexNode condition, List<int[]> columns, Set<Integer> units) {
+        /** Whether it links {@code unit} to {@code joined}: it reads both, and nothing else. */
+        boolean links(Set<Integer> joined, int unit) {
+            if (units.size() < 2 || !units.contains(unit)) return false;
+            for (int u : units) {
+                if (u != unit && !joined.contains(u)) return false;
+            }
+            return true;
+        }
+    }
+
     /** One rebuild of a comma-join region. */
     private static final class Rebuild {
         private final RelBuilder builder;
-        private final Set<String> queryDatasets;
+        private final Query query;
         private OssieSchema schema;
         private boolean relationshipApplied;
         /** Each rebuilt dataset's full scan row, for finding key columns by name. */
         private final Map<String, RelDataType> scanRows = new HashMap<>();
 
-        Rebuild(RelBuilder builder, Set<String> queryDatasets) {
+        Rebuild(RelBuilder builder, Query query) {
             this.builder = builder;
-            this.queryDatasets = queryDatasets;
+            this.query = query;
         }
 
         /** Rebuild one subtree: a region, a scan, a filter, a column projection, a user join, or another node. */
         Built unit(RelNode rel) throws CannotRebuild {
-            if (isCommaJoin(rel)) return region(rel);
+            if (isRegionRoot(rel)) return region(rel);
             if (rel instanceof TableScan scan) {
                 Built built = scan(scan);
                 if (built != null) return built;
@@ -270,7 +408,7 @@ public final class OssieAutoJoinRule {
 
         /** A node the rebuild does not look into (its own regions rewritten): no relationship links it. */
         private Built opaque(RelNode rel) {
-            RelNode node = rewrite(rel, queryDatasets);
+            RelNode node = rewrite(rel, query);
             int[] map = new int[rel.getRowType().getFieldCount()];
             for (int i = 0; i < map.length; i++) map[i] = i;
             return new Built(node, map, List.of(), List.of(), false);
@@ -302,14 +440,16 @@ public final class OssieAutoJoinRule {
         }
 
         /**
-         * The comma joins rooted at {@code rel}, rebuilt: each next unit is one a relationship links
-         * to those already joined; units nothing links are cross joined.
+         * The region rooted at {@code rel}, rebuilt: each next unit is one the user's join conditions
+         * link to those already joined, or else one a relationship links; units nothing links are
+         * cross joined.
          */
         private Built region(RelNode rel) throws CannotRebuild {
             List<RelNode> operands = new ArrayList<>();
-            List<int[]> columns = regionColumns(rel, operands);
+            List<UserCondition> conditions = new ArrayList<>();
+            List<int[]> columns = regionColumns(rel, operands, conditions);
             List<Built> units = new ArrayList<>();
-            boolean hasUserJoin = false;
+            boolean hasUserJoin = !conditions.isEmpty();
             for (RelNode operand : operands) {
                 Built unit = unit(operand);
                 units.add(unit);
@@ -317,22 +457,37 @@ public final class OssieAutoJoinRule {
             }
             List<Integer> pending = new ArrayList<>();
             for (int i = 1; i < units.size(); i++) pending.add(i);
+            Set<Integer> joinedUnits = new HashSet<>(List.of(0));
             int[] unitOffsets = new int[units.size()];
             Built current = units.get(0);
             while (!pending.isEmpty()) {
-                int chosen = pending.get(0);
+                int chosen = -1;
                 Link link = null;
                 for (int candidate : pending) {
+                    if (linkedByUser(conditions, joinedUnits, candidate)) {
+                        chosen = candidate;
+                        break;
+                    }
                     link = link(current, units.get(candidate), hasUserJoin);
                     if (link != null) {
                         chosen = candidate;
                         break;
                     }
                 }
+                if (chosen < 0) {
+                    chosen = pending.get(0);
+                    requireUnrelatedElsewhere(current, units.get(chosen), rel);
+                }
                 pending.remove(Integer.valueOf(chosen));
-                if (link == null) requireUnrelatedElsewhere(current, units.get(chosen), rel);
                 unitOffsets[chosen] = current.width();
-                current = join(current, units.get(chosen), link, hasUserJoin);
+                joinedUnits.add(chosen);
+                List<RexNode> userConditions = new ArrayList<>();
+                for (UserCondition c : List.copyOf(conditions)) {
+                    if (!joinedUnits.containsAll(c.units())) continue;
+                    conditions.remove(c);
+                    userConditions.add(remapToUnits(c, units, unitOffsets, current, units.get(chosen)));
+                }
+                current = join(current, units.get(chosen), link, userConditions, hasUserJoin);
             }
             int[] map = new int[columns.size()];
             for (int i = 0; i < map.length; i++) {
@@ -342,16 +497,41 @@ public final class OssieAutoJoinRule {
             return new Built(current.node(), map, current.datasets(), current.offsets(), hasUserJoin);
         }
 
+        private static boolean linkedByUser(List<UserCondition> conditions, Set<Integer> joined, int unit) {
+            for (UserCondition c : conditions) {
+                if (c.links(joined, unit)) return true;
+            }
+            return false;
+        }
+
         /**
-         * Before cross joining {@code next} to {@code joined}, which no relationship links: fail when
-         * a relationship links either to a dataset the query joins outside this comma join. Calcite
-         * reads {@code FROM a, b JOIN c ON …} as {@code (a, b) JOIN c ON …}, so a relationship from
-         * {@code a} to {@code c} cannot join the comma join of {@code a} and {@code b}, and the cross
-         * join would repeat every row of the result.
+         * A user condition rewritten to read the row of {@code joined} followed by {@code next}, in
+         * which each unit's rebuilt row starts at its {@code unitOffsets} entry.
+         */
+        private static RexNode remapToUnits(
+                UserCondition c, List<Built> units, int[] unitOffsets, Built joined, Built next) {
+            return c.condition().accept(new RexShuttle() {
+                @Override
+                public RexNode visitInputRef(RexInputRef ref) {
+                    int[] column = c.columns().get(ref.getIndex());
+                    Built unit = units.get(column[0]);
+                    int inUnit = unit.map()[column[1]];
+                    int index = unitOffsets[column[0]] + inUnit;
+                    return new RexInputRef(
+                            index,
+                            unit.node().getRowType().getFieldList().get(inUnit).getType());
+                }
+            });
+        }
+
+        /**
+         * Before cross joining {@code next} to {@code joined}, which nothing links: fail when a
+         * relationship links either to a dataset the query reads outside this region (through an
+         * outer join, say) and no predicate of the query relates the two. The relationship cannot
+         * join the region, and the cross join would repeat every row of the result.
          */
         private void requireUnrelatedElsewhere(Built joined, Built next, RelNode region) {
-            Set<String> inRegion = new HashSet<>();
-            for (String d : datasetsRead(region)) inRegion.add(d);
+            Set<String> inRegion = datasetsRead(region);
             List<String> sides = new ArrayList<>(joined.datasets());
             sides.addAll(next.datasets());
             for (String dataset : sides) {
@@ -359,29 +539,39 @@ public final class OssieAutoJoinRule {
                     String other = otherEnd(r, dataset);
                     if (other == null) continue;
                     String key = other.toLowerCase(Locale.ROOT);
-                    if (!queryDatasets.contains(key) || inRegion.contains(key)) continue;
+                    if (!query.datasets().contains(key) || inRegion.contains(key)) continue;
+                    if (query.relatedPairs().contains(pair(dataset, other))) continue;
                     throw new IllegalArgumentException("Ossie cannot auto-join the comma join of " + joined.datasets()
                             + " and " + next.datasets() + ": no relationship links them, but relationship '"
                             + r.getName() + "' links '" + dataset + "' to '" + other
-                            + "', which the query joins outside that comma join (FROM a, b JOIN c ON ... reads as"
-                            + " (a, b) JOIN c ON ...); write every join in the query as JOIN ... ON");
+                            + "', which the query joins outside that comma join (FROM a, b LEFT JOIN c ON ... reads"
+                            + " as (a, b) LEFT JOIN c ON ...), and no predicate of the query relates them; write"
+                            + " every join in the query as JOIN ... ON");
                 }
             }
         }
 
         /**
-         * Collect the operands of the comma joins rooted at {@code rel} (through column projections)
-         * into {@code operands}; returns, for each column of {@code rel}, its operand and column.
+         * Collect the operands of the region rooted at {@code rel} (through inner joins and column
+         * projections) into {@code operands}, and its inner joins' conditions into {@code
+         * conditions}; returns, for each column of {@code rel}, its operand and column.
          */
-        private List<int[]> regionColumns(RelNode rel, List<RelNode> operands) {
+        private List<int[]> regionColumns(RelNode rel, List<RelNode> operands, List<UserCondition> conditions) {
             List<int[]> columns = new ArrayList<>();
-            if (rel instanceof Project project && isColumnsOnly(project) && isCommaJoin(project.getInput())) {
-                List<int[]> inner = regionColumns(project.getInput(), operands);
+            if (rel instanceof Project project && isColumnsOnly(project) && isRegionJoin(project.getInput())) {
+                List<int[]> inner = regionColumns(project.getInput(), operands, conditions);
                 for (RexNode e : project.getProjects()) columns.add(inner.get(((RexInputRef) e).getIndex()));
-            } else if (isCommaJoin(rel)) {
-                Join commaJoin = (Join) rel;
-                columns.addAll(regionColumns(commaJoin.getLeft(), operands));
-                columns.addAll(regionColumns(commaJoin.getRight(), operands));
+            } else if (isRegionJoin(rel)) {
+                Join join = (Join) rel;
+                columns.addAll(regionColumns(join.getLeft(), operands, conditions));
+                columns.addAll(regionColumns(join.getRight(), operands, conditions));
+                if (!isCommaJoin(join)) {
+                    List<int[]> joinColumns = List.copyOf(columns);
+                    Set<Integer> units = new HashSet<>();
+                    for (int i : RelOptUtil.InputFinder.bits(join.getCondition()))
+                        units.add(joinColumns.get(i)[0]);
+                    conditions.add(new UserCondition(join.getCondition(), joinColumns, units));
+                }
             } else {
                 int operand = operands.size();
                 operands.add(rel);
@@ -433,13 +623,18 @@ public final class OssieAutoJoinRule {
             return found;
         }
 
-        /** Join {@code next} to {@code joined} on {@code link}'s keys, or cross join it when null. */
-        private Built join(Built joined, Built next, Link link, boolean hasUserJoin) throws CannotRebuild {
-            RexNode condition = builder.getRexBuilder().makeLiteral(true);
+        /**
+         * Join {@code next} to {@code joined} on {@code link}'s keys (when not null) and the user's
+         * {@code userConditions}; a cross join when neither.
+         */
+        private Built join(Built joined, Built next, Link link, List<RexNode> userConditions, boolean hasUserJoin)
+                throws CannotRebuild {
+            List<RexNode> conjuncts = new ArrayList<>(userConditions);
             if (link != null) {
-                condition = keyCondition(link, joined, next);
+                conjuncts.add(keyCondition(link, joined, next));
                 relationshipApplied = true;
             }
+            RexNode condition = RexUtil.composeConjunction(builder.getRexBuilder(), conjuncts);
             RelNode node = builder.push(joined.node())
                     .push(next.node())
                     .join(JoinRelType.INNER, condition)
@@ -504,6 +699,28 @@ public final class OssieAutoJoinRule {
         return rel instanceof Join j
                 && j.getJoinType() == JoinRelType.INNER
                 && j.getCondition().isAlwaysTrue();
+    }
+
+    /** An inner join a region flattens: a comma join, or one whose condition has no subquery. */
+    private static boolean isRegionJoin(RelNode rel) {
+        return rel instanceof Join j
+                && j.getJoinType() == JoinRelType.INNER
+                && RexUtil.SubQueryFinder.find(List.of(j.getCondition())) == null;
+    }
+
+    /** Whether the region joins reachable from {@code rel} include a comma join. */
+    private static boolean hasRegionCommaJoin(RelNode rel) {
+        if (isCommaJoin(rel)) return true;
+        if (rel instanceof Project project && isColumnsOnly(project) && isRegionJoin(project.getInput())) {
+            return hasRegionCommaJoin(project.getInput());
+        }
+        return isRegionJoin(rel)
+                && (hasRegionCommaJoin(((Join) rel).getLeft()) || hasRegionCommaJoin(((Join) rel).getRight()));
+    }
+
+    /** A join that roots a region: an inner join whose region has a comma join. */
+    private static boolean isRegionRoot(RelNode rel) {
+        return isRegionJoin(rel) && hasRegionCommaJoin(rel);
     }
 
     /** Joins whose output is both sides' columns, so the rebuild can address every dataset. */
