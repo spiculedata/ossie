@@ -628,8 +628,10 @@ documents and raw SQL (`c` a `CHAR(5)` column holding `'ab'`, `v` and `s`
   pad (`'ab   abc'`, was `'ababc'`); `UPPER(c) = 'AB'`,
   `LOWER(c) IN ('ab', 'cd')` and `c || '' = 'ab'` are true (were false).
 - H2: a `CHAR` key joined to a `VARCHAR` key now matches (it matched no
-  rows); `c = v` and `UPPER(c) = UPPER(v)` are true for equal text; values
-  converted to `VARCHAR` lose the pad, so `COALESCE(c, v) || '|'` and
+  rows); trailing spaces in a `VARCHAR` value now count when it is compared
+  with a `CHAR` value, so `c = v` is false when `v` holds `'ab '` (it was
+  true) and `c < v` is then true (it was false); `CAST(c AS VARCHAR(5)) =
+  'ab   '` is false (was true); values converted to `VARCHAR` lose the pad, so `COALESCE(c, v) || '|'` and
   `CASE WHEN ... THEN c ELSE v END || '|'` are `'ab|'` (were `'ab   |'`), a
   `UNION` of `c` and `v` no longer keeps `'ab   '` and `'ab'` as two
   values, and `GROUP BY CASE WHEN ... THEN c ELSE v END` puts them in one
