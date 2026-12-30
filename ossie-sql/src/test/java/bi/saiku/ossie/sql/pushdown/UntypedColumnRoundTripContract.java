@@ -9,7 +9,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-import bi.saiku.ossie.OssieYamlReader;
 import bi.saiku.ossie.sql.OssieEngine;
 import bi.saiku.ossie.sql.OssieQuery;
 import bi.saiku.ossie.sql.OssieResult;
@@ -487,10 +486,7 @@ public abstract class UntypedColumnRoundTripContract {
                 + "\"operand\":{\"ossieYaml\":\"" + yaml + "\",\"jdbcUrl\":\"" + jdbcUrl() + "\"" + credentials
                 + "}}]}";
         Path json = Files.writeString(Files.createTempFile(modelDir, "untyped-", ".json"), model);
-        String typeSystem =
-                "0.3.0.dev0".equals(new OssieYamlReader().readString(doc).getVersion())
-                        ? ";typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE"
-                        : "";
+        String typeSystem = ";typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE";
         return "jdbc:calcite:model=" + json + ";caseSensitive=false" + typeSystem;
     }
 

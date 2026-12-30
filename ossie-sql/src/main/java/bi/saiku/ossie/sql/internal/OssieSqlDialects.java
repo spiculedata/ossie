@@ -30,6 +30,7 @@ import org.apache.calcite.sql.dialect.PostgresqlSqlDialect;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -118,8 +119,9 @@ public final class OssieSqlDialects {
                     .withDataTypeSystem(POSTGRES_TYPES)) {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
-                    RexNode prepared = DatetimeFloorUnparse.duckDbWeekPrepare(
-                            WeekStart.prepare(TargetEngine.DUCKDB, super.prepareUnparse(rex)));
+                    RexNode prepared = DatetimeFloorUnparse.duckDbWeekPrepare(WeekStart.prepare(
+                            TargetEngine.DUCKDB,
+                            MillisecondTruncation.prepare(TargetEngine.DUCKDB, super.prepareUnparse(rex))));
                     return ArithmeticUnparse.prepare(
                             WarehouseStrings.prepare(prepared, TargetEngine.DUCKDB), Style.DUCKDB);
                 }
@@ -152,8 +154,9 @@ public final class OssieSqlDialects {
                     .withDataTypeSystem(POSTGRES_TYPES)) {
                 @Override
                 public RexNode prepareUnparse(RexNode rex) {
-                    RexNode prepared = DatetimeFloorUnparse.duckDbPrepare(
-                            WeekStart.prepare(TargetEngine.DUCKDB, super.prepareUnparse(rex)));
+                    RexNode prepared = DatetimeFloorUnparse.duckDbPrepare(WeekStart.prepare(
+                            TargetEngine.DUCKDB,
+                            MillisecondTruncation.prepare(TargetEngine.DUCKDB, super.prepareUnparse(rex))));
                     return ArithmeticUnparse.prepare(
                             WarehouseStrings.prepare(prepared, TargetEngine.DUCKDB), Style.DUCKDB);
                 }
@@ -176,6 +179,16 @@ public final class OssieSqlDialects {
             };
 
     /**
+     * DuckDB's {@code TIME} takes no precision ({@code CAST(t AS TIME(0))} is a syntax error), so a
+     * cast to TIME is written without one; a narrowing cast is truncated before it ({@link
+     * MillisecondTruncation}).
+     */
+    private static SqlNode duckDbCastSpec(RelDataType type, SqlNode stock) {
+        if (type.getSqlTypeName() != SqlTypeName.TIME) return stock;
+        return new SqlDataTypeSpec(new SqlBasicTypeNameSpec(SqlTypeName.TIME, SqlParserPos.ZERO), SqlParserPos.ZERO);
+    }
+
+    /**
      * H2 with its default DEFAULT_NULL_ORDERING=LOW; {@code FLOOR(d TO unit)} as H2's DATE_TRUNC; a
      * bind parameter in a select list cast to VARCHAR ({@link #castSelectedParameter}).
      */
@@ -187,13 +200,16 @@ public final class OssieSqlDialects {
                 public RexNode prepareUnparse(RexNode rex) {
                     return ArithmeticUnparse.prepare(
                             WarehouseStrings.prepare(
-                                    WeekStart.prepare(TargetEngine.H2, super.prepareUnparse(rex)), TargetEngine.H2),
+                                    WeekStart.prepare(
+                                            TargetEngine.H2,
+                                            MillisecondTruncation.prepare(TargetEngine.H2, super.prepareUnparse(rex))),
+                                    TargetEngine.H2),
                             Style.H2);
                 }
 
                 @Override
                 public boolean supportsImplicitTypeCoercion(RexCall call) {
-                    return WarehouseStrings.allowsImplicitCoercion(call);
+                    return !keepsCast(call) && WarehouseStrings.allowsImplicitCoercion(call);
                 }
 
                 @Override
@@ -208,6 +224,17 @@ public final class OssieSqlDialects {
             };
 
     private OssieSqlDialects() {}
+
+    /**
+     * Whether a {@code CAST} of text must stay in pushed-down SQL even where the warehouse would
+     * coerce the text itself: a cast to DATE, TIME or TIMESTAMP. Calcite otherwise drops the
+     * {@code CAST} from a comparison, and H2 and MySQL then compare the text with the datetime value
+     * as text, so {@code CAST(s AS TIMESTAMP) = TIMESTAMP '2024-01-01 10:00:00'} missed {@code
+     * '2024-01-01 10:00:00.123'} and MySQL matched no {@code TIME} at all.
+     */
+    static boolean keepsCast(RexCall call) {
+        return SqlTypeUtil.isDatetime(call.getType());
+    }
 
     /**
      * Dialect factory for a warehouse JDBC URL (engine detected by {@link TargetEngine#fromJdbcUrl})
@@ -302,12 +329,15 @@ public final class OssieSqlDialects {
             @Override
             public RexNode prepareUnparse(RexNode rex) {
                 return ArithmeticUnparse.prepare(
-                        WarehouseStrings.prepare(super.prepareUnparse(rex), TargetEngine.H2), Style.H2);
+                        WarehouseStrings.prepare(
+                                MillisecondTruncation.prepare(TargetEngine.H2, super.prepareUnparse(rex)),
+                                TargetEngine.H2),
+                        Style.H2);
             }
 
             @Override
             public boolean supportsImplicitTypeCoercion(RexCall call) {
-                return WarehouseStrings.allowsImplicitCoercion(call);
+                return !keepsCast(call) && WarehouseStrings.allowsImplicitCoercion(call);
             }
 
             @Override
@@ -321,22 +351,15 @@ public final class OssieSqlDialects {
         };
     }
 
-    /**
-     * DuckDB's cast type for {@code type}: {@code TIME} without a precision, which DuckDB rejects
-     * ("Type TIME does not support any modifiers"); otherwise {@code spec}, the Postgres dialect's.
-     */
-    private static @Nullable SqlNode duckDbCastSpec(RelDataType type, @Nullable SqlNode spec) {
-        if (type.getSqlTypeName() != SqlTypeName.TIME) return spec;
-        SqlParserPos pos = SqlParserPos.ZERO;
-        return new SqlDataTypeSpec(new SqlBasicTypeNameSpec(SqlTypeName.TIME, pos), pos);
-    }
-
     static SqlDialect postgresNoLikeEscape(SqlDialect.Context context) {
         return new PostgresqlSqlDialect(context) {
             @Override
             public RexNode prepareUnparse(RexNode rex) {
                 return WarehouseStrings.prepare(
-                        WeekStart.prepare(TargetEngine.POSTGRES, super.prepareUnparse(rex)), TargetEngine.POSTGRES);
+                        WeekStart.prepare(
+                                TargetEngine.POSTGRES,
+                                MillisecondTruncation.prepare(TargetEngine.POSTGRES, super.prepareUnparse(rex))),
+                        TargetEngine.POSTGRES);
             }
 
             @Override

@@ -16,13 +16,19 @@ import java.util.Locale;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.sql.SqlAbstractDateTimeLiteral;
+import org.apache.calcite.sql.SqlAlienSystemTypeNameSpec;
 import org.apache.calcite.sql.SqlBasicTypeNameSpec;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
+import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlNodeList;
+import org.apache.calcite.sql.SqlSelect;
+import org.apache.calcite.sql.SqlTimeLiteral;
 import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
 import org.apache.calcite.sql.fun.SqlLibraryOperators;
@@ -77,6 +83,17 @@ import org.slf4j.LoggerFactory;
  *
  * <p>{@code a IS NOT DISTINCT FROM b}, which MySQL and MariaDB do not have, is written {@code (a <=>
  * b)}, their NULL-safe equality, and {@code IS DISTINCT FROM} as {@code NOT (a <=> b)}.
+ *
+ * <p>In a grouped query, a {@code NULLS} placement emulated as {@code ORDER BY expr IS NULL} over a
+ * GROUP BY expression is written {@code MIN(expr) IS NULL} ({@link MysqlGroupedNullOrdering}):
+ * with {@code only_full_group_by} MySQL rejects the expression itself.
+ *
+ * <p>A time literal is written as {@code CAST('hh:mm:ss.fff' AS TIME(6))}. MySQL (checked with
+ * 8.4) matches no row for an {@code IN} list of two or more {@code TIME} literals whose fractional
+ * precision differs from the column's ({@code t IN (TIME '00:00:00.000', TIME '23:59:59.000')} on a
+ * {@code TIME} or {@code TIME(6)} column), and {@code NOT IN} then matches every row. A {@code
+ * TIME(6)} value matches on every column precision, and compares the same as the literal
+ * elsewhere.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
@@ -148,13 +165,16 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
     public RexNode prepareUnparse(RexNode rex) {
         return ArithmeticUnparse.prepare(
                 MysqlIntegerCasts.prepare(WarehouseStrings.prepare(
-                        WeekStart.prepare(TargetEngine.MYSQL, super.prepareUnparse(rex)), TargetEngine.MYSQL)),
+                        WeekStart.prepare(
+                                TargetEngine.MYSQL,
+                                MillisecondTruncation.prepare(TargetEngine.MYSQL, super.prepareUnparse(rex))),
+                        TargetEngine.MYSQL)),
                 ArithmeticUnparse.Style.MYSQL);
     }
 
     @Override
     public boolean supportsImplicitTypeCoercion(RexCall call) {
-        return WarehouseStrings.allowsImplicitCoercion(call);
+        return !OssieSqlDialects.keepsCast(call) && WarehouseStrings.allowsImplicitCoercion(call);
     }
 
     /**
@@ -163,6 +183,10 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
      * derived (a mean keeps its six places in {@code DECIMAL(38, 6)}), and MySQL's CAST does not fail
      * on a value that does not fit: it clamps it to the type's largest value, with only a warning.
      * The wider type holds it, so the value comes back exact.
+     *
+     * <p>{@code TIMESTAMP(p)} with fractional digits is written {@code DATETIME(p)}. Calcite's MySQL
+     * dialect writes every {@code TIMESTAMP} cast as {@code DATETIME}, which MySQL reads as whole
+     * seconds, so {@code CAST('… 10:00:00.123' AS TIMESTAMP(3))} returned {@code 10:00:00}.
      */
     @Override
     public SqlNode getCastSpec(RelDataType type) {
@@ -173,11 +197,24 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
                     new SqlBasicTypeNameSpec(SqlTypeName.DECIMAL, MYSQL_WIDEST, type.getScale(), SqlParserPos.ZERO),
                     SqlParserPos.ZERO);
         }
+        if (type.getSqlTypeName() == SqlTypeName.TIMESTAMP && type.getPrecision() > 0) {
+            return new SqlDataTypeSpec(
+                    new SqlAlienSystemTypeNameSpec(
+                            "DATETIME(" + type.getPrecision() + ")", SqlTypeName.TIMESTAMP, SqlParserPos.ZERO),
+                    SqlParserPos.ZERO);
+        }
         return super.getCastSpec(type);
     }
 
     @Override
     public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
+        if (call instanceof SqlSelect select) {
+            SqlSelect aliased = MysqlGroupedNullOrdering.rewrite(select);
+            if (aliased != select) {
+                super.unparseCall(writer, aliased, leftPrec, rightPrec);
+                return;
+            }
+        }
         if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, ArithmeticUnparse.Style.MYSQL)) return;
         if (call.getOperator() == SqlStdOperatorTable.CONCAT) {
             SqlLibraryOperators.CONCAT_FUNCTION
@@ -198,7 +235,36 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
             writer.endList(frame);
             return;
         }
-        super.unparseCall(writer, call, leftPrec, rightPrec);
+        super.unparseCall(writer, timeInListAtMicroseconds(call), leftPrec, rightPrec);
+    }
+
+    /**
+     * {@code x IN (TIME '…', …)} with {@code x} written as {@code CAST(x AS TIME(6))} when {@code x}
+     * is an expression rather than a column. MySQL 8.4 matches no row for an {@code IN} list of
+     * {@code TIME(6)} values (how time literals are written here) whose left side is a {@code TIME}
+     * expression of another precision ({@code CAST(s AS TIME(1)) IN (…)}), though {@code =} matches.
+     * Widening a {@code TIME} to six digits does not change its value.
+     */
+    private static SqlCall timeInListAtMicroseconds(SqlCall call) {
+        if (call.getKind() != SqlKind.IN && call.getKind() != SqlKind.NOT_IN) return call;
+        if (call.operand(0) instanceof SqlIdentifier || !(call.operand(1) instanceof SqlNodeList list)) return call;
+        if (list.stream().noneMatch(SqlTimeLiteral.class::isInstance)) return call;
+        SqlParserPos pos = call.getParserPosition();
+        SqlDataTypeSpec time6 = new SqlDataTypeSpec(new SqlBasicTypeNameSpec(SqlTypeName.TIME, 6, pos), pos);
+        SqlNode widened = SqlStdOperatorTable.CAST.createCall(pos, call.operand(0), time6);
+        return call.getOperator().createCall(call.getFunctionQuantifier(), pos, widened, list);
+    }
+
+    @Override
+    public void unparseDateTimeLiteral(
+            SqlWriter writer, SqlAbstractDateTimeLiteral literal, int leftPrec, int rightPrec) {
+        if (!(literal instanceof SqlTimeLiteral)) {
+            super.unparseDateTimeLiteral(writer, literal, leftPrec, rightPrec);
+            return;
+        }
+        StringBuilder value = new StringBuilder();
+        quoteStringLiteral(value, null, literal.toFormattedString());
+        writer.literal("CAST(" + value + " AS TIME(6))");
     }
 
     /** The operands of a {@code ||} chain, nested {@code ||} calls flattened in order. */

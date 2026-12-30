@@ -62,6 +62,7 @@ public final class OssieConnections implements AutoCloseable {
         ParameterFit.install();
         InListConversion.install();
         LiteralTimeTruncation.install();
+        SubMillisecondLiterals.install();
     }
 
     /**
@@ -110,7 +111,8 @@ public final class OssieConnections implements AutoCloseable {
 
     /**
      * A new Calcite connection with the model's schema as its default schema and the warehouse
-     * sub-schema beside it.
+     * sub-schema beside it. Its prepared statements reject a time or timestamp parameter with more
+     * than milliseconds ({@link MillisecondParameters}).
      *
      * @param calciteProperties Calcite connection properties (case sensitivity, type system)
      * @throws SQLException when this is closed or the warehouse can't be reached
@@ -124,7 +126,7 @@ public final class OssieConnections implements AutoCloseable {
             root.add(warehouseSchemaName(model.getName()), shared.warehouse());
             root.add(model.getName(), shared.ossie());
             calcite.setSchema(model.getName());
-            return connection;
+            return MillisecondParameters.wrap(connection);
         } catch (SQLException | RuntimeException e) {
             connection.close();
             throw e;
@@ -145,7 +147,7 @@ public final class OssieConnections implements AutoCloseable {
         ModelTablesJdbcSchema warehouse = ModelTablesJdbcSchema.create(
                 detachedRoot,
                 warehouseName,
-                DuckDbTimestampTzReads.wrapIfDuckDb(pool, jdbcUrl),
+                WarehouseDatetimeBinds.wrap(DuckDbTimestampTzReads.wrapIfDuckDb(pool, jdbcUrl)),
                 dialect(),
                 model,
                 documentVersion,

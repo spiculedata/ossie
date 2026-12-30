@@ -120,6 +120,29 @@
                             <argLine>-Duser.timezone=Europe/London</argLine>
                         </configuration>
                     </execution>
+                    <!-- Bound values in fixed JVM zones, one with daylight saving (see JvmZoneBindsTest). -->
+                    <execution>
+                        <id>daylight-saving</id>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <test>JvmZoneBindsTest</test>
+                            <failIfNoSpecifiedTests>false</failIfNoSpecifiedTests>
+                            <argLine>-Duser.timezone=America/New_York</argLine>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>asia-kolkata</id>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <test>JvmZoneBindsTest</test>
+                            <failIfNoSpecifiedTests>false</failIfNoSpecifiedTests>
+                            <argLine>-Duser.timezone=Asia/Kolkata</argLine>
+                        </configuration>
+                    </execution>
                 </executions>
             </plugin>
             <plugin>

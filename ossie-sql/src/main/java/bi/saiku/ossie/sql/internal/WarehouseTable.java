@@ -70,6 +70,12 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * ({@link UntypedColumns}): MySQL's {@code TEXT} as {@code VARCHAR}, MySQL's
  * {@code DECIMAL UNSIGNED} as {@code DECIMAL}. The uses of a column that stays {@code ANY} are
  * checked by {@link UntypedColumnUses}.
+ *
+ * <p>On H2, DuckDB, Postgres and MySQL / MariaDB a time or timestamp column that can hold more
+ * than milliseconds is read as {@code FLOOR(col TO MILLISECOND)} ({@link MillisecondTruncation}),
+ * pushed down with the scan. Calcite holds times and timestamps in milliseconds; read at full
+ * precision, the warehouse compared, grouped and joined microseconds while Calcite returned and
+ * compared milliseconds, so a returned value did not always filter back to its row.
  */
 final class WarehouseTable implements TranslatableTable, Wrapper {
 
@@ -78,6 +84,7 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
     private final Map<String, SqlTypeName> columnTypes;
     private final WarehouseDecimals.Cache declaredDecimals;
     private final UntypedColumns untypedColumns;
+    private final MillisecondTruncation.TemporalColumns temporalColumns;
 
     /**
      * @param table the warehouse's JDBC table
@@ -87,18 +94,23 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
      * @param declaredDecimals the schema's cache of declared DECIMAL column types
      * @param untypedColumns the known types of the columns the JDBC table types as {@code ANY},
      *     and the warehouse's names of its column types
+     * @param temporalColumns the fractional second digits of the table's time and timestamp columns;
+     *     one that holds more than milliseconds is read truncated to them ({@link
+     *     MillisecondTruncation})
      */
     WarehouseTable(
             TranslatableTable table,
             TargetEngine engine,
             Map<String, SqlTypeName> columnTypes,
             WarehouseDecimals.Cache declaredDecimals,
-            UntypedColumns untypedColumns) {
+            UntypedColumns untypedColumns,
+            MillisecondTruncation.TemporalColumns temporalColumns) {
         this.table = table;
         this.engine = engine;
         this.columnTypes = columnTypes;
         this.declaredDecimals = declaredDecimals;
         this.untypedColumns = untypedColumns;
+        this.temporalColumns = temporalColumns;
     }
 
     @Override
@@ -124,7 +136,51 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
         }
         rowType =
                 UnsignedColumns.signed(withKnownTypes(withColumnTypes(rowType, typeFactory), typeFactory), typeFactory);
+        if (widensTemporalPrecision(engine)) rowType = withWidestTemporalPrecision(rowType, typeFactory);
         return withVarchars(rowType, typeFactory);
+    }
+
+    /**
+     * Whether {@code TIMESTAMP} and {@code TIME} columns of {@code engine} are exposed with the
+     * connection's largest precision (milliseconds, in Calcite's type systems).
+     *
+     * <p>DuckDB's JDBC driver reports no fractional digits for its microsecond {@code TIMESTAMP},
+     * and MySQL Connector/J reports none for {@code DATETIME(6)} or {@code TIME(6)}, so Calcite types
+     * such a column as {@code TIMESTAMP(0)}. Compared with a literal that has milliseconds, the
+     * column was then cast up: on DuckDB to {@code TIMESTAMP(3)}, which truncates the stored
+     * microseconds ({@code ts = TIMESTAMP '... .123'} also matched {@code .123456}), and on MySQL to
+     * {@code DATETIME}, which rounds them to whole seconds (no row matched). With the column at
+     * Calcite's largest precision the literal is compared with the stored value as it is. Postgres
+     * and H2 report the column's fractional digits.
+     */
+    static boolean widensTemporalPrecision(TargetEngine engine) {
+        return engine == TargetEngine.DUCKDB || engine == TargetEngine.MYSQL;
+    }
+
+    private static RelDataType withWidestTemporalPrecision(RelDataType rowType, RelDataTypeFactory typeFactory) {
+        if (rowType.getFieldList().stream().noneMatch(f -> isNarrowTemporal(f.getType(), typeFactory))) {
+            return rowType;
+        }
+        RelDataTypeFactory.Builder builder = typeFactory.builder();
+        for (RelDataTypeField field : rowType.getFieldList()) {
+            RelDataType type = field.getType();
+            builder.add(field.getName(), isNarrowTemporal(type, typeFactory) ? widest(type, typeFactory) : type);
+        }
+        return builder.build();
+    }
+
+    /** A {@code TIMESTAMP} or {@code TIME} column below the type system's largest precision. */
+    private static boolean isNarrowTemporal(RelDataType type, RelDataTypeFactory typeFactory) {
+        SqlTypeName name = type.getSqlTypeName();
+        if (name != SqlTypeName.TIMESTAMP && name != SqlTypeName.TIME) return false;
+        return type.getPrecision() < typeFactory.getTypeSystem().getMaxPrecision(name);
+    }
+
+    private static RelDataType widest(RelDataType type, RelDataTypeFactory typeFactory) {
+        SqlTypeName name = type.getSqlTypeName();
+        RelDataType widest =
+                typeFactory.createSqlType(name, typeFactory.getTypeSystem().getMaxPrecision(name));
+        return typeFactory.createTypeWithNullability(widest, type.isNullable());
     }
 
     /** {@code rowType} with each {@code ANY} column that {@link #columnTypes} names given its type. */
@@ -213,7 +269,12 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
     @Override
     public RelNode toRel(RelOptTable.ToRelContext context, RelOptTable relOptTable) {
         RelNode scan = table.toRel(context, relOptTable);
-        if (!(table instanceof JdbcTable jdbcTable)) return scan;
+        if (table instanceof JdbcTable jdbcTable) scan = guarded(scan, jdbcTable);
+        return engine != TargetEngine.OTHER ? MillisecondTruncation.truncatedScan(scan, engine, temporalColumns) : scan;
+    }
+
+    /** {@code scan} with each column the connection cannot type exactly behind its {@link UntypedGuard}. */
+    private RelNode guarded(RelNode scan, JdbcTable jdbcTable) {
         RelDataType rowType = scan.getRowType();
         Map<String, String> untyped =
                 WarehouseDecimals.untyped(rowType, jdbcTable, scan.getCluster().getTypeFactory(), declaredDecimals);

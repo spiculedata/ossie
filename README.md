@@ -820,6 +820,55 @@ of every version, the shelf, raw SQL and `OssieSchemaFactory` connections:
 - `^` is bitwise XOR, as in Calcite, not POWER (`2 ^ 3` is `1`); use
   `POWER(a, b)` for powers.
 
+Calcite's `TIMESTAMP` and `TIME` have millisecond precision, so Ossie reads
+times and timestamps at milliseconds on every warehouse. A time or timestamp
+column that can hold more than three fractional digits (Postgres and H2 above
+precision 3, every DuckDB `TIMESTAMP` and `TIME`, MySQL / MariaDB `DATETIME`,
+`TIMESTAMP` and `TIME` above fsp 3, H2 `WITH TIME ZONE` types above precision 3,
+DuckDB `TIMESTAMPTZ`, `TIMETZ` and `TIMESTAMP_NS`) is read truncated to milliseconds in the
+SQL sent to the warehouse, so a value is the same wherever it is used: returned,
+grouped, joined, counted, or compared, whether the warehouse or Calcite does the
+comparison. `10:00:00.123456` and `10:00:00.123457` are the same value,
+`10:00:00.123`. A comparison of such a column with a literal is sent as a range
+on the column (`ts = TIMESTAMP '… .123'` as `ts >= '… .123' AND ts < '… .124'`),
+so an index on the column still serves it. A cast to a smaller precision
+(`CAST(ts AS TIMESTAMP)` is `TIMESTAMP(0)`) truncates, as Calcite does, on every
+warehouse; the warehouses themselves round. A typed time or timestamp literal
+with more than three fractional digits (`TIMESTAMP '… .123456'`) is rejected in
+SQL on an Ossie connection, because Calcite would truncate it, as is an interval
+literal with more than three fractional second digits (`INTERVAL '0.123456'
+SECOND`) and text with more digits compared with a column Calcite types as ANY.
+Text cast to or compared with a time or timestamp (`ts = '… .123456'`,
+`CAST('… .1239' AS TIMESTAMP(3))`, an IN list) is read as Calcite reads it: to
+milliseconds, rounding up when the fourth digit is 5 or more (`.1239` is `.124`).
+Shelf filter values with more than milliseconds are rejected.
+
+Bound parameters follow the same rule. A date, time or timestamp parameter in SQL
+sent to the warehouse is bound as the text of its wall-clock value, so the JVM's
+time zone and its daylight-saving changes don't move it. On a connection from
+`OssieEngine` (`openConnection`, `execute`, `executeSql`), `setTimestamp` and
+`setObject` reject a value with more than milliseconds. On both those connections
+and `jdbc:calcite:model` connections, a parameter sent to the warehouse is
+rejected if it is text with more than three fractional digits, a `java.time` value
+with more than milliseconds, a value with a time zone or offset (`OffsetDateTime`,
+`ZonedDateTime`, `Instant`; bind a `LocalDateTime`), text that isn't a date or
+time, or a date or timestamp outside years 0001 to 9999. A `java.time` value is
+bound as a proleptic Gregorian date, so dates before 1582 match the rows the
+warehouse stores for them.
+
+Limits:
+
+- On `jdbc:calcite:model` connections, Avatica truncates a bound `java.sql.Timestamp`
+  to milliseconds as it is set, and drops the era of a `java.sql.Timestamp` or
+  `java.sql.Date` before year 1 (6 BC is bound as 0006), with no error. Use
+  `OssieEngine.openConnection` for checked binds, where both are rejected.
+- A column Calcite types as `ANY` (DuckDB `TIMESTAMPTZ`, `TIMETZ`, `TIMESTAMP_S`,
+  `TIMESTAMP_MS`, `TIMESTAMP_NS`, and H2 `WITH TIME ZONE` types) is read at
+  milliseconds, but Calcite can't use it in a date function (`EXTRACT`, `FLOOR`), and
+  a `setTimestamp` value compared with it reaches the warehouse as a number. Those
+  queries fail with an error rather than return a wrong value. Compare it with a
+  literal or text, or `CAST` it to `TIMESTAMP` first.
+
 ---
 
 ## OSSIE_SQL_2026 semantics
