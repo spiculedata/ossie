@@ -605,9 +605,9 @@ public final class OssieAutoJoinRule {
             List<String> joinedCols = RelationshipLinks.keyColumns(schema, relationship, link.joinedName());
             List<String> nextCols = RelationshipLinks.keyColumns(schema, relationship, link.nextName());
             RelationshipLinks.requirePairedKeys(relationship, joinedCols, nextCols);
-            UndeclaredDecimals.requireDeclared(
+            WarehouseDecimals.requireTyped(
                     joined.scans().get(joined.datasets().indexOf(link.joinedName())), joinedCols);
-            UndeclaredDecimals.requireDeclared(next.scans().get(next.datasets().indexOf(link.nextName())), nextCols);
+            WarehouseDecimals.requireTyped(next.scans().get(next.datasets().indexOf(link.nextName())), nextCols);
             int joinedBase = joined.offsets().get(joined.datasets().indexOf(link.joinedName()));
             int nextBase = next.offsets().get(next.datasets().indexOf(link.nextName()));
             RelDataType joinedRow = joined.node().getRowType();

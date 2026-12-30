@@ -51,8 +51,11 @@ final class InListConversion {
         return holdsOssieSchema(context.getRootSchema());
     }
 
-    static boolean holdsOssieSchema(CalciteSchema root) {
-        return root.getSubSchemaMap().values().stream()
-                .anyMatch(s -> s.schema instanceof OssieSchema || s.schema instanceof ModelTablesJdbcSchema);
+    /** Whether {@code schema} holds an Ossie schema, at any depth. */
+    static boolean holdsOssieSchema(CalciteSchema schema) {
+        return schema.getSubSchemaMap().values().stream()
+                .anyMatch(s -> s.schema instanceof OssieSchema
+                        || s.schema instanceof ModelTablesJdbcSchema
+                        || holdsOssieSchema(s));
     }
 }

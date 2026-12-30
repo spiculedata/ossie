@@ -13,16 +13,22 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.sql.SqlBasicTypeNameSpec;
 import org.apache.calcite.sql.SqlCall;
+import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialects;
+import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
 import org.apache.calcite.sql.fun.SqlLibraryOperators;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.sql.parser.SqlParserPos;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,12 +74,24 @@ import org.slf4j.LoggerFactory;
  * <p>String operations whose MySQL result differs from Calcite's, such as {@code SUBSTRING} with a
  * start of zero or less or a cast of a string to a number or a date, are written by {@link
  * WarehouseStrings}; a character column compared with a number or a date keeps its cast.
+ *
+ * <p>{@code a IS NOT DISTINCT FROM b}, which MySQL and MariaDB do not have, is written {@code (a <=>
+ * b)}, their NULL-safe equality, and {@code IS DISTINCT FROM} as {@code NOT (a <=> b)}.
  */
 public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
 
     private static final Logger log = LoggerFactory.getLogger(OssieMysqlSqlDialect.class);
 
     private static final String NO_BACKSLASH_ESCAPES = "NO_BACKSLASH_ESCAPES";
+
+    /** Ossie's widest DECIMAL precision ({@link OssieTypeSystem#MAX_DECIMAL_PRECISION}). */
+    private static final int CALCITE_WIDEST = OssieTypeSystem.MAX_DECIMAL_PRECISION;
+
+    /** MySQL's and MariaDB's widest DECIMAL precision. */
+    private static final int MYSQL_WIDEST = 65;
+
+    /** MySQL's and MariaDB's largest DECIMAL scale. */
+    private static final int MYSQL_MAX_SCALE = 30;
 
     private final boolean backslashEscapes;
 
@@ -139,6 +157,25 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
         return WarehouseStrings.allowsImplicitCoercion(call);
     }
 
+    /**
+     * A cast to a DECIMAL of Ossie's widest precision, {@value #CALCITE_WIDEST} digits, is written
+     * with MySQL's widest, {@value #MYSQL_WIDEST}, and the same scale. Such a type is one Calcite
+     * derived (a mean keeps its six places in {@code DECIMAL(38, 6)}), and MySQL's CAST does not fail
+     * on a value that does not fit: it clamps it to the type's largest value, with only a warning.
+     * The wider type holds it, so the value comes back exact.
+     */
+    @Override
+    public SqlNode getCastSpec(RelDataType type) {
+        if (type.getSqlTypeName() == SqlTypeName.DECIMAL
+                && type.getPrecision() >= CALCITE_WIDEST
+                && type.getScale() <= MYSQL_MAX_SCALE) {
+            return new SqlDataTypeSpec(
+                    new SqlBasicTypeNameSpec(SqlTypeName.DECIMAL, MYSQL_WIDEST, type.getScale(), SqlParserPos.ZERO),
+                    SqlParserPos.ZERO);
+        }
+        return super.getCastSpec(type);
+    }
+
     @Override
     public void unparseCall(SqlWriter writer, SqlCall call, int leftPrec, int rightPrec) {
         if (ArithmeticUnparse.unparse(writer, call, leftPrec, rightPrec, ArithmeticUnparse.Style.MYSQL)) return;
@@ -151,6 +188,16 @@ public final class OssieMysqlSqlDialect extends MysqlSqlDialect {
         if (WarehouseStrings.unparse(writer, call, leftPrec, rightPrec, TargetEngine.MYSQL)) return;
         if (DatePartUnparse.mysql(writer, call)) return;
         if (LikeEscapeUnparse.withBangEscape(writer, call, leftPrec, rightPrec)) return;
+        if (call.getKind() == SqlKind.IS_NOT_DISTINCT_FROM || call.getKind() == SqlKind.IS_DISTINCT_FROM) {
+            // MySQL and MariaDB have no IS [NOT] DISTINCT FROM; <=> is their NULL-safe equality
+            if (call.getKind() == SqlKind.IS_DISTINCT_FROM) writer.keyword("NOT");
+            SqlWriter.Frame frame = writer.startList("(", ")");
+            call.operand(0).unparse(writer, 0, 0);
+            writer.keyword("<=>");
+            call.operand(1).unparse(writer, 0, 0);
+            writer.endList(frame);
+            return;
+        }
         super.unparseCall(writer, call, leftPrec, rightPrec);
     }
 

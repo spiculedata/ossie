@@ -85,6 +85,8 @@ class SourceTablesTest {
             st.execute("CREATE TABLE ORDERS (ID INT PRIMARY KEY, CUSTOMER_ID INT, AMOUNT INT)");
             st.execute("INSERT INTO CUSTOMERS VALUES (1, 'EAST'), (2, 'WEST')");
             st.execute("INSERT INTO ORDERS VALUES (1, 1, 100), (2, 1, 50), (3, 2, 200)");
+            st.execute("CREATE TABLE WIDE (ID INT PRIMARY KEY, BIG DECIMAL(30, 2))");
+            st.execute("INSERT INTO WIDE VALUES (1, 1234567890123456789012345.67)");
         }
     }
 
@@ -189,6 +191,41 @@ class SourceTablesTest {
             assertTrue(
                     CatalogCallCounter.GET_COLUMNS.get() <= 2, "getColumns calls: " + CatalogCallCounter.GET_COLUMNS);
             assertTrue(CatalogCallCounter.GET_TABLES.get() <= 5, "getTables calls: " + CatalogCallCounter.GET_TABLES);
+        }
+    }
+
+    /**
+     * A DECIMAL column wider than Calcite's 19 digits has its declared type read from the warehouse
+     * once per table, not again for every query.
+     */
+    @Test
+    void declaredTypesOfWideDecimalColumnsAreReadOncePerTable() throws Exception {
+        String yaml =
+                """
+                version: 0.3.0.dev0
+                name: Shop
+                datasets:
+                - name: wide
+                  source: wide
+                  fields:
+                  - {name: id, expression: {sql: "id"}}
+                  - {name: big, expression: {sql: "big"}}
+                - name: orders
+                  source: orders
+                  fields:
+                  - {name: id, expression: {sql: "id"}}
+                """;
+        String sql = "SELECT SUM(\"big\") FROM \"wide\"";
+        try (OssieEngine e = engine(yaml, CatalogCallCounter.wrap(jdbcUrl))) {
+            e.executeSql(sql).getRecords();
+            CatalogCallCounter.reset();
+            e.executeSql(sql).getRecords();
+            int wide = CatalogCallCounter.GET_COLUMNS.get();
+            // the same query over a table without wide DECIMALs, for Calcite's own column reads
+            e.executeSql("SELECT SUM(\"id\") FROM \"orders\"").getRecords();
+            CatalogCallCounter.reset();
+            e.executeSql("SELECT SUM(\"id\") FROM \"orders\"").getRecords();
+            assertEquals(CatalogCallCounter.GET_COLUMNS.get(), wide, "getColumns calls for a wide DECIMAL column");
         }
     }
 }

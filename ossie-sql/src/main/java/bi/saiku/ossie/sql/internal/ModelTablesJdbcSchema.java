@@ -63,8 +63,8 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
     private final ConcurrentMap<List<String>, Optional<JdbcSchema>> qualifiedSchemas = new ConcurrentHashMap<>();
     private final TargetEngine engine;
 
-    /** Finds the DECIMAL columns the warehouse declares no precision for, read once per table. */
-    final UndeclaredDecimals undeclaredDecimals = new UndeclaredDecimals();
+    /** Declared DECIMAL column types of the warehouse's tables, read once per table. */
+    private final WarehouseDecimals.Cache declaredDecimals = new WarehouseDecimals.Cache();
 
     private final Map<List<String>, Map<String, SqlTypeName>> unsignedColumns = new ConcurrentHashMap<>();
     private final Lookup<Table> tables = new ModelTablesLookup();
@@ -229,7 +229,7 @@ public final class ModelTablesJdbcSchema extends JdbcSchema {
                             java.util.Arrays.asList(t.jdbcCatalogName, t.jdbcSchemaName, fold(t.jdbcTableName)),
                             k -> DuckDbUnsignedColumns.of(getDataSource(), t))
                     : Map.of();
-            return new WarehouseTable(jdbcTable, engine, columnTypes);
+            return new WarehouseTable(jdbcTable, engine, columnTypes, declaredDecimals);
         }
 
         @Override

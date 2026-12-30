@@ -34,10 +34,10 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * A guard around a warehouse column that the connection cannot type exactly ({@link
- * UndeclaredDecimals}): {@code OSSIE_UNTYPED_DECIMAL(column)}, whose function carries the
+ * WarehouseDecimals#untyped}): {@code OSSIE_UNTYPED_DECIMAL(column)}, whose function carries the
  * error for that column.
  *
- * <p>{@link UndeclaredDecimals#guard} projects every such column through the guard. A query that does
+ * <p>{@link WarehouseTable#toRel} projects every such column through the guard. A query that does
  * not read the column drops the projection (Calcite merges and trims projections), so it pushes the
  * same SQL as without the guard. A query that reads it keeps the guard, which no warehouse dialect
  * can push down (Calcite's JDBC rules leave user-defined functions to Calcite). The plan Calcite
@@ -83,17 +83,17 @@ final class UntypedGuard {
         }.go(rel);
     }
 
-    /**
-     * The column {@code node} guards when it is exactly a guard, else {@code node} itself.
-     *
-     * @throws IllegalStateException the guard's error, when {@code node} computes with a guarded
-     *     column
-     */
-    static RexNode guarded(RexNode node) {
-        if (node instanceof RexCall call && guardOf(call) != null)
-            return call.getOperands().get(0);
-        node.accept(FAIL_ON_GUARD);
-        return node;
+    /** Whether {@code node} reads a guarded column. */
+    static boolean reads(RexNode node) {
+        boolean[] found = {false};
+        node.accept(new RexShuttle() {
+            @Override
+            public RexNode visitCall(RexCall call) {
+                if (guardOf(call) != null) found[0] = true;
+                return super.visitCall(call);
+            }
+        });
+        return found[0];
     }
 
     private static @Nullable Guard guardOf(RexCall call) {

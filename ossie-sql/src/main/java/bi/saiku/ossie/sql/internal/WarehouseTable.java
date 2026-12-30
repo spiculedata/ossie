@@ -5,13 +5,20 @@
 package bi.saiku.ossie.sql.internal;
 
 import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import org.apache.calcite.adapter.jdbc.JdbcTable;
 import org.apache.calcite.config.CalciteConnectionConfig;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeField;
+import org.apache.calcite.rex.RexBuilder;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.schema.Schema;
 import org.apache.calcite.schema.Statistic;
 import org.apache.calcite.schema.TranslatableTable;
@@ -53,23 +60,35 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * at all, Calcite types the literals of a range as padded {@code CHAR} ({@code v >= 'a '}) and
  * drops a shortening cast nested in another. With the longest length, literals stay as written and
  * no cast is added to compare the column.
+ *
+ * <p>DECIMAL columns keep the precision the warehouse declares, up to the connection's limit
+ * ({@link WarehouseDecimals}). A query that reads a column the connection cannot type exactly fails
+ * while it is planned ({@link #toRel}, {@link UntypedGuard}); other queries over the table run as
+ * before.
  */
 final class WarehouseTable implements TranslatableTable, Wrapper {
 
     private final TranslatableTable table;
     private final TargetEngine engine;
     private final Map<String, SqlTypeName> columnTypes;
+    private final WarehouseDecimals.Cache declaredDecimals;
 
     /**
      * @param table the warehouse's JDBC table
      * @param engine the warehouse, which decides how character columns are exposed
      * @param columnTypes the type of each column (by name) that the JDBC table reads as {@code ANY}
      *     but whose type is known ({@link DuckDbUnsignedColumns})
+     * @param declaredDecimals the schema's cache of declared DECIMAL column types
      */
-    WarehouseTable(TranslatableTable table, TargetEngine engine, Map<String, SqlTypeName> columnTypes) {
+    WarehouseTable(
+            TranslatableTable table,
+            TargetEngine engine,
+            Map<String, SqlTypeName> columnTypes,
+            WarehouseDecimals.Cache declaredDecimals) {
         this.table = table;
         this.engine = engine;
         this.columnTypes = columnTypes;
+        this.declaredDecimals = declaredDecimals;
     }
 
     @Override
@@ -80,8 +99,20 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
                     + " (see OssieSchemaFactory.connectionProperties); without it AVG and DECIMAL results would"
                     + " differ from OssieEngine's");
         }
-        RelDataType rowType =
-                UnsignedColumns.signed(withColumnTypes(table.getRowType(typeFactory), typeFactory), typeFactory);
+        RelDataType rowType;
+        try {
+            rowType = table.getRowType(typeFactory);
+        } catch (RuntimeException e) {
+            // Calcite 1.41 itself rejects a DECIMAL column without a precision
+            if (table instanceof JdbcTable jdbcTable) {
+                throw WarehouseDecimals.explain(e, jdbcTable, typeFactory, declaredDecimals);
+            }
+            throw e;
+        }
+        if (table instanceof JdbcTable jdbcTable) {
+            rowType = WarehouseDecimals.exact(rowType, jdbcTable, typeFactory, declaredDecimals);
+        }
+        rowType = UnsignedColumns.signed(withColumnTypes(rowType, typeFactory), typeFactory);
         return withVarchars(rowType, typeFactory);
     }
 
@@ -138,9 +169,27 @@ final class WarehouseTable implements TranslatableTable, Wrapper {
         return typeFactory.createTypeWithNullability(varchar, type.isNullable());
     }
 
+    /**
+     * The warehouse table's scan, with each column the connection cannot type exactly projected
+     * through {@link UntypedGuard}: a query that reads such a column fails while it is planned, with
+     * an error naming the column, and Calcite trims the projection away from queries that do not.
+     */
     @Override
     public RelNode toRel(RelOptTable.ToRelContext context, RelOptTable relOptTable) {
-        return UndeclaredDecimals.guard(table.toRel(context, relOptTable));
+        RelNode scan = table.toRel(context, relOptTable);
+        if (!(table instanceof JdbcTable jdbcTable)) return scan;
+        RelDataType rowType = scan.getRowType();
+        Map<String, String> untyped =
+                WarehouseDecimals.untyped(rowType, jdbcTable, scan.getCluster().getTypeFactory(), declaredDecimals);
+        if (untyped.isEmpty()) return scan;
+        RexBuilder rexBuilder = scan.getCluster().getRexBuilder();
+        List<RexNode> projects = new ArrayList<>();
+        for (RelDataTypeField field : rowType.getFieldList()) {
+            RexNode column = rexBuilder.makeInputRef(scan, field.getIndex());
+            String failure = untyped.get(field.getName());
+            projects.add(failure == null ? column : UntypedGuard.guard(rexBuilder, column, failure));
+        }
+        return LogicalProject.create(scan, List.of(), projects, rowType.getFieldNames(), Set.of());
     }
 
     @Override

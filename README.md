@@ -907,13 +907,34 @@ raw `executeSql` included:
   expanded `ROUND(a / b, 2)`, therefore push down no `DECIMAL(19, …)` cast that would overflow.
 - *`AVG` keeps its fraction* (`OssieTypeSystem`): the mean of an integer or DECIMAL argument is a
   `DECIMAL(38, max(s, 6))`, so `AVG` of the integers 1, 2 and 5 is `2.666667`, not `2`. Calcite's
-  default types the mean as its argument and casts the warehouse's result back to it. The added
-  places never take integer digits from the argument: for a `DECIMAL(p, s)` that Calcite types
-  with `p` digits (for example through a `CAST`), `DECIMAL(38, 0)` keeps scale 0 and
-  `DECIMAL(36, 0)` gets 2, because Calcite casts the sum to the mean's type before dividing.
-  Warehouse columns wider than 19 digits currently reach Calcite as `DECIMAL(19, s)`, a
-  pre-existing limit of the JDBC schema's column metadata, so a mean of such a column has 32
-  integer digits (19 before this change).
+  default types the mean as its argument and casts the warehouse's result back to it. The places
+  are kept even when they take integer digits from the argument: `AVG` of a `DECIMAL(38, 0)` is a
+  `DECIMAL(38, 6)` (1 and 2 give `1.5`). On Postgres, H2 and DuckDB a mean or sum with more than
+  32 integer digits then fails with the warehouse's overflow error. MySQL and MariaDB are the
+  exception: their `CAST` would clamp such a value, so it is sent as `DECIMAL(65, s)`, their
+  widest, and the mean comes back exact even though it does not fit the declared type.
+  Windowed `STDDEV` and `VAR` (`STDDEV_POP(x) OVER (...)`) fail with the "would drop decimal
+  places" error: Calcite writes them as windowed sums and counts cast to fewer places, and those
+  casts cannot be told from a common type that drops places. The grouped forms run.
+  Warehouse DECIMAL columns keep their declared precision, up to the connection's limit. A column
+  the connection cannot type exactly (no declared precision, as Postgres `numeric` and H2
+  `NUMERIC`; more digits than the limit; a scale above it) fails, naming the column, in any query
+  that reads it; other queries on its table run. Comparing two exact numbers whose common DECIMAL
+  type would need more digits than the limit (a `DECIMAL(38, 0)` column with `1.2345`) is made
+  exact: with a literal (`k = 1.2345` is false, `k < 1.2345` is `k <= 1`, also in `HAVING`), and
+  when the common type has no decimal places, with a column, subquery or join key too (`k = s`
+  compares `k` with `s` only where `s` is whole, `k > s` is `k > FLOOR(s)`, and `IN`, `NOT IN`,
+  `ALL` and `SOME` subqueries are rewritten the same way). It fails with an error saying it
+  `cannot be compared exactly` when the common type keeps some decimal places (a `DECIMAL(38, 2)`
+  with a `DECIMAL(10, 4)` column), or when the statement casts to a DECIMAL of 19 or more digits
+  itself. Giving such values one type anywhere else (`COALESCE(k, 1.5)`, a `CASE`, `NULLIF`, the
+  columns of a `UNION`, `INTERSECT`, `EXCEPT` or `VALUES`, a cast of the full precision with
+  fewer places) fails with an error saying it `would drop decimal places`; so does
+  `COALESCE(b, 1.5)` on a BIGINT on a legacy connection, whose limit is 19 digits. These checks
+  apply to statements on a connection that holds an Ossie schema, at any depth, unless the
+  statement reads only tables of other schemas; other Calcite connections in the same JVM are
+  unchanged. A `Hook.PROGRAM` handler of your own that replaces Calcite's program, rather than
+  wrapping the one it is given, makes such a statement fail, as the exact plan would not run.
   `AVG` of a floating-point argument stays floating-point. `STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`
   and `VAR_SAMP`, which Calcite computes from the same mean, keep their fractions too
   (`STDDEV_POP` of 1, 2, 2, 2 is `0.433013`). DuckDB divides the DECIMAL sum by the count in

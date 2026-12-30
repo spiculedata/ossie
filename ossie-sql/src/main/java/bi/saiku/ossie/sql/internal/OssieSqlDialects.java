@@ -71,7 +71,8 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  * Calcite's auto-detection otherwise) and its SQL pushes down unchanged, MySQL's string literals,
  * {@code LIKE} and the string operations of {@link WarehouseStrings} apart, except that their
  * DECIMAL casts allow 38 digits, as the {@link OssieTypeSystem} every connection uses derives them
- * (an AVG is cast to a 38-digit DECIMAL).
+ * (an AVG is cast to a 38-digit DECIMAL), so a warehouse DECIMAL column wider than 19 digits is
+ * never cast narrower than its type ({@link WarehouseDecimals}).
  *
  * <p>On Postgres, H2 and MySQL, for documents of every version, a {@code LIKE} without {@code
  * ESCAPE} is written with {@code ESCAPE ''} ({@link LikeEscapeUnparse}): those warehouses read a

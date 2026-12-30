@@ -85,7 +85,8 @@ class WarehouseTableTest {
     }
 
     private static String columnTypes(TargetEngine engine) {
-        RelDataType rowType = new WarehouseTable(JDBC_TABLE, engine, Map.of()).getRowType(TYPES);
+        RelDataType rowType =
+                new WarehouseTable(JDBC_TABLE, engine, Map.of(), new WarehouseDecimals.Cache()).getRowType(TYPES);
         return String.join(
                 ", ",
                 rowType.getFieldList().stream()
