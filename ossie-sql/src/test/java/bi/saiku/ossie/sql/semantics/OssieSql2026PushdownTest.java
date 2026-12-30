@@ -18,6 +18,7 @@ import bi.saiku.ossie.sql.OssieSql2026Rewriter.TargetEngine;
 import bi.saiku.ossie.sql.internal.OssieMysqlSqlDialect;
 import bi.saiku.ossie.sql.internal.OssieSqlDialects;
 import java.sql.DatabaseMetaData;
+import org.apache.calcite.config.NullCollation;
 import org.apache.calcite.sql.SqlDialect;
 import org.apache.calcite.sql.SqlDialectFactoryImpl;
 import org.apache.calcite.sql.dialect.MysqlSqlDialect;
@@ -227,9 +228,14 @@ class OssieSql2026PushdownTest {
         assertSame(
                 OssieSqlDialects.H2,
                 OssieSqlDialects.forJdbcUrl("jdbc:h2:mem:x", "0.3.0.dev0").create(null));
-        assertSame(
-                PostgresqlSqlDialect.DEFAULT,
-                OssieSqlDialects.forJdbcUrl("jdbc:duckdb:/x", "0.2.0.dev0").create(null));
+        for (String url : new String[] {"jdbc:duckdb:/x", "jdbc:quack://h"}) {
+            // Legacy documents on DuckDB get Calcite's Postgres dialect with DuckDB's real NULL order
+            SqlDialect legacyDuckDb =
+                    OssieSqlDialects.forJdbcUrl(url, "0.2.0.dev0").create(null);
+            assertEquals(PostgresqlSqlDialect.class, legacyDuckDb.getClass(), url);
+            assertEquals(NullCollation.LAST, legacyDuckDb.getNullCollation(), url);
+            assertSame(PostgresqlSqlDialect.DEFAULT.getTypeSystem(), legacyDuckDb.getTypeSystem(), url);
+        }
         for (String[] legacy : new String[][] {{"jdbc:h2:mem:x", "H2"}, {"jdbc:postgresql://h/db", "PostgreSQL"}}) {
             // Legacy documents keep what Calcite's auto-detection builds; only LIKE is written differently.
             DatabaseMetaData metaData = PostgresMetaData.forProduct(legacy[1]);

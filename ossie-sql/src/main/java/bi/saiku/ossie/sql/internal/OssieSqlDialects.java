@@ -108,6 +108,13 @@ public final class OssieSqlDialects {
                 }
             };
 
+    /**
+     * Legacy documents on DuckDB: Calcite's default Postgres dialect, told that DuckDB sorts NULLs
+     * last in both directions so that a {@code DESC} sort keeps Calcite's NULLS FIRST.
+     */
+    static final SqlDialect LEGACY_DUCKDB =
+            new PostgresqlSqlDialect(PostgresqlSqlDialect.DEFAULT_CONTEXT.withNullCollation(NullCollation.LAST));
+
     private OssieSqlDialects() {}
 
     /**
@@ -118,7 +125,7 @@ public final class OssieSqlDialects {
         TargetEngine engine = TargetEngine.fromJdbcUrl(jdbcUrl);
         if (!PortableExpressions.usesOssieSemantics(documentVersion)) {
             return switch (engine) {
-                case DUCKDB -> metaData -> PostgresqlSqlDialect.DEFAULT;
+                case DUCKDB -> metaData -> LEGACY_DUCKDB;
                 case MYSQL -> OssieMysqlSqlDialect::create;
                 case POSTGRES -> OssieSqlDialects::legacyPostgres;
                 case H2 -> OssieSqlDialects::legacyH2;
