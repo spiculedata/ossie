@@ -37,8 +37,8 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  *       CHAR_LENGTH(CONCAT(message, value)))} overflows BIGINT, and MySQL's error quotes the
  *       expression, message included.
  *   <li>DuckDB: {@code error(message || CAST(value AS VARCHAR))}.
- *   <li>H2 has no such function either: {@code CAST(message || CAST(value AS VARCHAR) AS INTEGER)}
- *       fails with a conversion error that quotes the message.
+ *   <li>H2 and Postgres have no such function either: {@code CAST(message || CAST(value AS VARCHAR)
+ *       AS INTEGER)} fails with a conversion error that quotes the message.
  * </ul>
  */
 final class WarehouseError {
@@ -73,8 +73,8 @@ final class WarehouseError {
     /**
      * The expression that fails on {@code engine} with {@code message} followed by {@code value}.
      *
-     * @throws IllegalArgumentException for an engine without one (Postgres reports these errors
-     *     itself; other warehouses are not rewritten)
+     * @throws IllegalArgumentException for an engine without one (other warehouses are not
+     *     rewritten)
      */
     static SqlCall call(TargetEngine engine, String message, SqlNode value) {
         return function(engine).createCall(POS, SqlLiteral.createCharString(message, POS), value);
@@ -123,7 +123,7 @@ final class WarehouseError {
         return switch (engine) {
             case MYSQL -> MYSQL;
             case DUCKDB -> DUCKDB;
-            case H2 -> H2;
+            case H2, POSTGRES -> H2;
             default -> throw new IllegalArgumentException("No error expression for " + engine);
         };
     }
