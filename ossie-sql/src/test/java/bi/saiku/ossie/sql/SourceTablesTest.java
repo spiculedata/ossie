@@ -135,11 +135,11 @@ class SourceTablesTest {
     }
 
     @Test
-    void missingQualifiedSourceIsReportedAsWrittenNotingTheIgnoredQualifier() throws Exception {
+    void missingQualifiedSourceIsReportedAsWrittenWithItsSchema() throws Exception {
         try (OssieEngine e = engine(LEGACY.replace("source: public.orders", "source: s2.ordrs_typo"), jdbcUrl)) {
             String message = causes(assertThrows(SQLException.class, () -> e.execute(REVENUE)));
             assertTrue(message.contains("'s2.ordrs_typo'"), message);
-            assertTrue(message.contains("schema qualifier") && message.contains("ignored"), message);
+            assertTrue(message.contains("no table 'ordrs_typo' in schema 's2'"), message);
         }
     }
 
