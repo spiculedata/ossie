@@ -365,8 +365,40 @@ try (var engine = OssieEngine.builder()
 ```
 
 `customers` and `orders` are Ossie datasets, not warehouse tables.
-Calcite's auto-join rule wires the join between them from the
-`relationships` block in the YAML — you don't write the ON clause.
+Ossie's auto-join wires the join between them from the
+`relationships` block in the YAML — you don't write the ON clause. It
+rewrites the query before Calcite plans it, so it reads the query as
+written: datasets in a comma join are joined on their relationships in
+any order of `FROM` (`FROM orders, regions, customers` joins orders to
+customers and customers to regions), while a join you write with
+`JOIN ... ON` (inner or outer) keeps your condition, and only the comma
+joins around it get relationship keys. An inner join is joined through:
+`FROM regions, orders JOIN customers ON ...`, which Calcite reads as
+`(regions, orders) JOIN customers ON ...`, joins regions to customers
+on their relationship. When it cannot pick one join, the query fails
+rather than run as a cross join: two relationships between one pair of
+comma-joined datasets, or relationships that link a dataset to more
+than one of the others (a cycle), are errors; so is a relationship key
+column that the source table lacks, and a comma join no relationship
+links while one links it to a dataset the same query block reads
+through an outer join (`FROM a, b LEFT JOIN c ON ...`) and no positive
+equality (`=` or `IS NOT DISTINCT FROM`) in that block's `WHERE` or
+inner joins relates the two (the outer join's own `ON`, another
+`UNION` branch or a subquery does not count), and a relationship to a
+dataset the comma join reads more than once (`FROM orders o1, orders
+o2, customers c`). Write every join with `JOIN ... ON` in those cases.
+Two reads of one dataset are never joined on a relationship, so
+`FROM orders o1, orders o2` stays a cross join.
+If a `Hook.PROGRAM` handler added after Ossie's replaces Calcite's
+program instead of wrapping it, a query with a comma join fails rather
+than skip the auto-join. Datasets that no relationship links are left
+as written, so a
+comma join of them is a cross join; the auto-join does not add
+datasets the query does not name, so `FROM orders, regions` stays a
+cross join even when customers would link them. Before 0.2.0 the
+auto-join was a planner rule: it replaced a `JOIN ... ON` next to a
+comma join with the relationship's condition, and some orders of
+`FROM` with four datasets ran as a cross join.
 
 Besides the datasets, each connection carries a hidden schema
 `__<model>_jdbc` with the warehouse source tables the model's datasets
@@ -522,7 +554,10 @@ The engine picks one of two modes from the document's `version`:
     auto-join and the `<from>_JOIN_<to>` views join on the source
     column each key field reads. A key field must be a single source
     column: with a computed key the auto-join fails with an error
-    naming the field, and the join view is not registered.
+    naming the field, and the join view is not registered. A key column
+    that the source table does not have also fails, naming the
+    relationship and the column (before 0.2.0 the datasets stayed cross
+    joined, which multiplied every value).
   - Expressions use the portable syntax: double-quoted identifiers,
     standard `CAST(x AS type)`, no subqueries. Postgres `::` casts and
     backtick or bracket identifiers are not accepted. Unquoted niladic
@@ -541,15 +576,14 @@ The engine picks one of two modes from the document's `version`:
 - **`0.1.x` / `0.2.0.dev0` — legacy.** A field's
   `expression.dialects.ANSI_SQL` entry is the raw warehouse column (the
   field name when absent), a metric's `ANSI_SQL` text is emitted
-  verbatim, and relationship columns are warehouse columns. Shelf
-  queries keep their previous behaviour: datasets with no relationship
-  path between them are **not** rejected, so they still run as a cross
-  join (wrong totals), and datasets with several join paths are not
-  rejected either; ossie-sql logs a `WARN` from
-  `OssieShelfSqlTranslator` naming the datasets. Add the missing
-  relationship, or move the document to `0.3.0.dev0` to have such
-  queries rejected. Intermediate datasets are not added for legacy
-  documents.
+  verbatim, and relationship columns are warehouse columns. A shelf
+  query whose datasets no chain of relationships joins, or that several
+  equally short join paths could join, fails with `E_NO_PATH` or
+  `E_AMBIGUOUS_PATH` (before 0.2.0 it ran as a cross join that repeated
+  every row; only a `WARN` was logged). Datasets on the relationship
+  path between the ones a shelf query names are joined in (rows by
+  `regions.label` on an `orders` fact read through `customers`); before
+  0.2.0 they were left out and the named datasets were cross joined.
 
 ### What's supported
 

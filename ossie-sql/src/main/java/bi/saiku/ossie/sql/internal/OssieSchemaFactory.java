@@ -66,17 +66,14 @@ import org.apache.calcite.sql.SqlDialectFactory;
 public class OssieSchemaFactory implements SchemaFactory {
 
     static {
-        // Register OssieAutoJoinRule GLOBALLY with every Calcite planner. Fires each time
-        // Calcite instantiates a query planner (typically once per JDBC statement); our rule
-        // becomes part of the standard rule set from then on. The rule's onMatch method has
-        // enough guards (Ossie-schema check + Cartesian-condition check + relationship lookup)
-        // that it's a no-op for any query touching non-Ossie tables — safe to register
-        // globally.
+        // Install the auto-join GLOBALLY ahead of every Calcite statement's program
+        // (OssieAutoJoinRule.installPlannerHook). It leaves queries that read no Ossie dataset
+        // unchanged, so it is safe to install globally.
         //
         // Timing: this static block runs when Calcite first loads OssieSchemaFactory (via
         // Class.forName reflection driven by the connect model's "factory" operand), which
-        // happens BEFORE the planner for the first query is instantiated. So the hook is
-        // already installed by the time the first query needs it.
+        // happens BEFORE the first query is prepared. So the hook is already installed by the
+        // time the first query needs it.
         OssieAutoJoinRule.installPlannerHook();
         ReadOnlyTables.install();
         InListConversion.install();
