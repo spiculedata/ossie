@@ -42,11 +42,15 @@ import org.apache.calcite.sql.SqlNode;
  * missing (see {@link AggregateParts}). With no dimensions every branch has one row and the result
  * one row. This needs no NULL-safe join, which not every warehouse supports.
  *
- * <p>A branch that joins other datasets to a home dataset with a primary key aggregates each home
- * row once per group (Section 4): it groups {@code SELECT DISTINCT} of the home key, the dimensions
- * and the home columns its components read, so data that breaks a declared to-one relationship
- * (two rows on the "one" side for a key) does not count a home row twice. A branch whose every join
- * matches the joined dataset's declared primary key cannot repeat a home row and skips this.
+ * <p>A branch that joins other datasets to its home dataset aggregates each home row once per group
+ * (Section 4): it groups {@code SELECT DISTINCT} of the home row identity, the dimensions and the
+ * home columns its components read, so data that breaks a declared to-one relationship (two rows on
+ * the "one" side for a key) does not count a home row twice. The row identity is the home dataset's
+ * declared primary key; without one (or with a computed one) it is a row number synthesized over
+ * the home dataset ({@code ROW_NUMBER() OVER ()}), as Layer 2 Section 9 allows ("a single key column
+ * {@code k} synthesized when the measure is defined (for example from a declared key, or by row
+ * numbering)"). A branch whose every join matches the joined dataset's declared primary key cannot
+ * repeat a home row and skips this.
  */
 final class WideTableSql {
 
@@ -55,6 +59,8 @@ final class WideTableSql {
 
     private static final String GROUPED = "__g";
     private static final String STACKED = "__u";
+    /** Synthesized row identity of a home dataset without a usable primary key. */
+    private static final String ROW_ID = "__rid";
 
     private final FieldNameResolver resolver;
     private final List<Dimension> dimensions;
@@ -206,19 +212,19 @@ final class WideTableSql {
      * says so.
      */
     private String branchQuery(Branch branch, List<String> dimensionAliases, List<String> values) {
-        List<String> homeColumns = distinctHomeColumns(branch);
+        HomeRows homeRows = distinctHomeRows(branch);
         List<String> select = new ArrayList<>();
         List<String> groupBy = new ArrayList<>();
         StringBuilder from = new StringBuilder();
-        if (homeColumns == null) {
+        if (homeRows == null) {
             for (int d = 0; d < dimensions.size(); d++) {
                 select.add(dimensions.get(d).sql() + " AS " + quote(dimensionAliases.get(d)));
                 groupBy.add(dimensions.get(d).sql());
             }
-            from.append(joinedRows(branch));
+            from.append(joinedRows(branch, false));
         } else {
             List<String> distinct = new ArrayList<>();
-            for (String column : homeColumns) distinct.add(qualified(branch.home(), column));
+            for (String column : homeRows.columns()) distinct.add(qualified(branch.home(), column));
             for (int d = 0; d < dimensions.size(); d++) {
                 distinct.add(dimensions.get(d).sql() + " AS " + quote(distinctDimension(d)));
                 select.add(qualified(branch.home(), distinctDimension(d)) + " AS " + quote(dimensionAliases.get(d)));
@@ -226,21 +232,36 @@ final class WideTableSql {
             }
             from.append("(SELECT DISTINCT ")
                     .append(String.join(", ", distinct))
-                    .append(joinedRows(branch))
+                    .append(joinedRows(branch, homeRows.isNumbered()))
                     .append(") AS ")
                     .append(quote(branch.home()));
         }
         select.addAll(values);
         StringBuilder sql = new StringBuilder("SELECT ").append(String.join(", ", select));
-        if (homeColumns == null) sql.append(from);
+        if (homeRows == null) sql.append(from);
         else sql.append(" FROM ").append(from);
         if (!groupBy.isEmpty()) sql.append(" GROUP BY ").append(String.join(", ", groupBy));
         return sql.toString();
     }
 
-    /** {@code FROM <home> LEFT JOIN ... WHERE ...}. */
-    private String joinedRows(Branch branch) {
-        StringBuilder sql = new StringBuilder(" FROM ").append(quote(branch.home()));
+    /**
+     * {@code FROM <home> LEFT JOIN ... WHERE ...}; with {@code numbered}, the home dataset carries
+     * its synthesized row identity: {@code FROM (SELECT <home>.*, ROW_NUMBER() OVER () AS __rid FROM
+     * <home>) AS <home> LEFT JOIN ...}.
+     */
+    private String joinedRows(Branch branch, boolean numbered) {
+        String home = quote(branch.home());
+        StringBuilder sql = new StringBuilder(" FROM ");
+        if (numbered) {
+            sql.append("(SELECT ")
+                    .append(home)
+                    .append(".*, ROW_NUMBER() OVER () AS ")
+                    .append(quote(ROW_ID))
+                    .append(" FROM ")
+                    .append(home)
+                    .append(") AS ");
+        }
+        sql.append(home);
         for (DirectedPaths.Step step : branch.joins()) sql.append(join(step));
         if (!filters.isEmpty()) {
             List<String> predicates = new ArrayList<>();
@@ -250,24 +271,37 @@ final class WideTableSql {
         return sql.toString();
     }
 
+    /** The home columns to take distinct rows of, and whether they include the synthesized row id. */
+    private record HomeRows(List<String> columns, boolean isNumbered) {}
+
     /**
-     * The home columns to take distinct rows of before aggregating: the home dataset's primary key
-     * and every column the branch's components read. Null, aggregating the joined rows directly,
-     * when no home row can repeat (the branch joins nothing, or joins each dataset on its declared
-     * primary key), the branch aggregates nothing, the home dataset declares no primary key of
-     * plain columns, or a component reads something other than a home column.
+     * The home columns to take distinct rows of before aggregating: the home row identity (the
+     * declared primary key of plain columns, else the synthesized {@value #ROW_ID}) and every column
+     * the branch's components read. Null, aggregating the joined rows directly, when no home row can
+     * repeat: the branch joins nothing, or joins each dataset on its declared primary key, or
+     * aggregates nothing.
+     *
+     * @throws IllegalArgumentException ({@code E_UNSUPPORTED_QUERY}) when a component reads
+     *     something other than a home column, so its home rows cannot be told apart
      */
-    private List<String> distinctHomeColumns(Branch branch) {
+    private HomeRows distinctHomeRows(Branch branch) {
         if (branch.components().isEmpty() || branch.joins().stream().allMatch(this::joinsOnPrimaryKey)) return null;
         List<String> key = resolver.primaryKeyColumns(branch.home());
-        if (key.isEmpty()) return null;
-        LinkedHashSet<String> columns = new LinkedHashSet<>(key);
+        boolean numbered = key.isEmpty();
+        LinkedHashSet<String> columns = new LinkedHashSet<>(numbered ? List.of(ROW_ID) : key);
         for (int k : branch.components()) {
             List<String> read = HomeColumns.of(components.get(k).node(), branch.home());
-            if (read == null) return null;
+            if (read == null) throw readsOutsideHome(branch, k);
             columns.addAll(read);
         }
-        return List.copyOf(columns);
+        return new HomeRows(List.copyOf(columns), numbered);
+    }
+
+    private IllegalArgumentException readsOutsideHome(Branch branch, int k) {
+        return new IllegalArgumentException(WideTableLowering.E_UNSUPPORTED + ": the aggregate "
+                + resolver.renderNode(components.get(k).node()) + " of dataset '" + branch.home()
+                + "' reads a value that is not a column of '" + branch.home() + "', so its rows cannot be counted"
+                + " once per group across the joins of this query");
     }
 
     /** Whether {@code step} matches at most one row of its end, by the end's declared primary key. */

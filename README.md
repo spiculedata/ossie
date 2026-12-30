@@ -487,12 +487,13 @@ The engine picks one of two modes from the document's `version`:
     come from the metrics and the anchor from the dimensions.
   - When the data violates a relationship's declared cardinality (a
     "many-to-one" key that matches several rows), a branch still counts
-    each home row once per group if its home dataset declares a
-    `primary_key`: it aggregates the distinct home rows of each group.
-    A branch whose joins all match the joined dataset's `primary_key`
-    skips this, as no home row can repeat. Known limit: a home dataset
-    without a `primary_key` (or with a computed one) counts a home row
-    once per matching row.
+    each home row once per group: it aggregates the distinct home rows
+    of each group, identified by the home dataset's `primary_key`, or,
+    without one (or with a computed one), by a row number synthesized
+    over the home dataset (`ROW_NUMBER() OVER ()`, the "row numbering"
+    of the Layer 2 reference evaluation, Section 9). A branch whose
+    joins all match the joined dataset's `primary_key` skips this, as
+    no home row can repeat.
   - A declared `primary_key` is trusted to be unique, in the spirit of
     the specification's "RELY" constraints (Appendix A.1); it is not
     checked against the data. If it is not unique:
