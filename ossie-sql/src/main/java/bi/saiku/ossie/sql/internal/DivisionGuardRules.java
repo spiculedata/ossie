@@ -103,6 +103,11 @@ final class DivisionGuardRules {
      * Puts {@link #FILTER_TO_CASE} in front of the statement program in {@code holder}: the program
      * another {@link org.apache.calcite.runtime.Hook#PROGRAM} handler set, or Calcite's standard
      * program when none did. A program this method made is left as it is, so the step runs once.
+     *
+     * <p>Calcite runs thread-local PROGRAM handlers after global ones, so a thread-local handler
+     * that sets its own program replaces this one. A FILTER whose aggregate divides then reaches
+     * the warehouse as it is, and the query fails with an error rather than a value: the FILTER
+     * is only made into a CASE here.
      */
     static void wrapProgram(Holder<Program> holder) {
         Program current = holder.get();

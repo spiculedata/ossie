@@ -63,9 +63,6 @@ import org.apache.calcite.sql.type.SqlTypeUtil;
  * is cast to the type of the quotient ({@link #mysqlErrorType}): MariaDB types a COALESCE of a
  * number and an untyped NULL as a string, which MAX, MIN and ORDER BY then compare as text.
  *
- * <p>On DuckDB a DECIMAL quotient is computed by {@link DuckDbExactDivision}, as DuckDB divides
- * DECIMALs in DOUBLE.
- *
  * <p>A guard does not see the condition of a surrounding CASE, FILTER or AND: those are kept
  * around the division by {@link DivisionGuardRules} (CASE and FILTER in aggregates) and by writing
  * the other conjuncts of an AND first ({@link #prepare}).
@@ -120,11 +117,7 @@ final class DivisionGuard {
         boolean signed = isSignedInteger(dividend.getType()) && isSignedInteger(divisor.getType());
         // MySQL's DIV rejects an unsigned dividend whose quotient is negative: truncate instead
         String integerOperator = !mysql ? "//" : signed ? "DIV" : TRUNCATE;
-        boolean exactDecimal = !mysql && !modulo && DuckDbExactDivision.applies(call);
         if (isNonZeroLiteral(divisor)) {
-            if (exactDecimal) {
-                return new DivisionCall(call.getType(), DuckDbExactDivision.operator(call, null), call.getOperands());
-            }
             if (modulo || !integer) return rex;
             if (integerOperator.equals(TRUNCATE)) {
                 return new DivisionCall(call.getType(), new GuardedDivision(TRUNCATE, null), call.getOperands());
@@ -138,9 +131,7 @@ final class DivisionGuard {
         operands.addAll(leaves);
         String operator = modulo ? MOD : integer ? integerOperator : "/";
         String error = mysql ? mysqlError(mysqlErrorType(call.getType())) : DUCKDB_ERROR;
-        SqlOperator guarded =
-                exactDecimal ? DuckDbExactDivision.operator(call, error) : new GuardedDivision(operator, error);
-        return new DivisionCall(call.getType(), guarded, operands);
+        return new DivisionCall(call.getType(), new GuardedDivision(operator, error), operands);
     }
 
     private static final RelDataTypeFactory TYPES = new SqlTypeFactoryImpl(OssieTypeSystem.INSTANCE);

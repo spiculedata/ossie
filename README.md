@@ -647,15 +647,6 @@ of every version, the shelf, raw SQL and `OssieSchemaFactory` connections:
   at 19 digits); comparisons, joins and plain reads of them are exact.
   `OSSIE_SQL_2026` expressions in 0.3 documents use true division instead
   (below).
-- A DECIMAL quotient is exact: DuckDB, which divides DECIMALs in `DOUBLE`,
-  gets it computed on 128-bit integers (`HUGEINT`) and rounded half away
-  from zero, so `AVG` of BIGINTs near 2^63 or `d / 3` of a 20-digit DECIMAL
-  keeps every digit there too.
-- A cast of a DECIMAL to fewer places rounds half away from zero on every
-  warehouse: DuckDB 1.1 truncates some of them (`CAST(276.166667 AS
-  DECIMAL(10, 2))` of a `DECIMAL(38, 6)` gave `276.16`), so there the value
-  is rounded first. This includes the cast Calcite puts around a mean
-  (`AVG` of a `DECIMAL(10, 2)` column in a legacy document).
 - `CAST(x AS TINYINT)` is a `TINYINT` cast on DuckDB (the Postgres dialect
   writes `SMALLINT`, which read 255 back as -1), so a value out of range
   raises DuckDB's error.
@@ -742,10 +733,11 @@ raw `executeSql` included:
   integer digits (19 before this change).
   `AVG` of a floating-point argument stays floating-point. `STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`
   and `VAR_SAMP`, which Calcite computes from the same mean, keep their fractions too
-  (`STDDEV_POP` of 1, 2, 2, 2 is `0.433013`). DuckDB divides DECIMALs in `DOUBLE`, so there
-  Ossie works the quotients out on 128-bit integers (see Warehouse compatibility): a mean of
-  large BIGINTs and a variance of large values close together are exact (`VAR_POP` of
-  3000000000 … 3000000003 is `1.25`). A value too large for that raises DuckDB's overflow error. A Calcite connection you open yourself over
+  (`STDDEV_POP` of 1, 2, 2, 2 is `0.433013`). DuckDB divides the DECIMAL sum by the count in
+  `DOUBLE`, so there a mean of large BIGINTs or wide DECIMALs is good to about 16 significant
+  digits. The same applies to variance and standard deviation, which Calcite computes as sums of
+  squares, so on DuckDB they lose precision when the values are large and close together
+  (`VAR_POP` of 3000000000 … 3000000003 gives `0`, not `1.25`). A Calcite connection you open yourself over
   `OssieSchemaFactory` (your own `model.json`) gets this, and the 38-digit DECIMALs, only with the
   connection property `typeSystem=bi.saiku.ossie.sql.internal.OssieTypeSystem#INSTANCE`
   (`OssieSchemaFactory.connectionProperties`); without it, queries on a `0.3.0.dev0` document

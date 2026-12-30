@@ -23,7 +23,10 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Averages, variances and decimal quotients of values with more digits than a DOUBLE holds come
- * back exact on every warehouse (DuckDB divides DECIMALs in DOUBLE), for raw SQL on each path and both document versions.
+ * back exact, for raw SQL on each path and both document versions. Run here on H2, PostgreSQL, MySQL
+ * and MariaDB. DuckDB, which divides DECIMALs in DOUBLE and truncates some narrowing casts, fails
+ * it until #43 (NumericUnparse) lands: its subclass is on the test-only branch
+ * {@code tests/duckdb-exact-division}, which #43 takes in.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 public abstract class ExactArithmeticRoundTripContract {

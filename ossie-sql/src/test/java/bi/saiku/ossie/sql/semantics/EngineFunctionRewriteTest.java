@@ -82,8 +82,11 @@ class EngineFunctionRewriteTest {
     @Test
     void otherEnginesKeepTheirTrueDivision() {
         assertEquals("SELECT CAST(\"A\" AS DECIMAL(12, 1)) / \"B\" AS \"R\" FROM \"T\"", pushed("A / B", POSTGRES, PG));
-        // DuckDB divides by zero without an error and divides DECIMALs in DOUBLE (ArithmeticUnparse)
-        assertEquals(duckDbQuotient("CAST(\"A\" AS DECIMAL(12, 1))", "\"A\""), pushed("A / B", DUCKDB, DUCK));
+        // DuckDB divides by zero without an error, so the divisor is guarded (ArithmeticUnparse)
+        assertEquals(
+                "SELECT COALESCE((CAST(\"A\" AS DECIMAL(12, 1))) / NULLIF((\"B\"), 0), CASE WHEN (\"A\") IS NOT NULL"
+                        + " AND (\"B\") IS NOT NULL THEN error('Division by zero') END) AS \"R\" FROM \"T\"",
+                pushed("A / B", DUCKDB, DUCK));
     }
 
     // ---- DAYOFWEEK(d) is the ISO day number, like EXTRACT(DAYOFWEEK FROM d) --------------------
@@ -211,18 +214,5 @@ class EngineFunctionRewriteTest {
                 IllegalArgumentException.class, () -> OssieSql2026Rewriter.rewrite("DATE_TRUNC('week', D1)", OTHER));
         assertFalse(
                 OssieSql2026Rewriter.rewrite("DATE_TRUNC('month', D1)", OTHER).contains("DATE_TRUNC"));
-    }
-
-    /**
-     * DuckDB's exact quotient of {@code dividend} (a DECIMAL(p, 1)) by {@code "B"}, to scale 12, guarded
-     * against a zero divisor (DuckDbExactDivision): DuckDB divides DECIMALs in DOUBLE.
-     */
-    private static String duckDbQuotient(String dividend, String leaf) {
-        String n = "CAST(replace(CAST(CAST((" + dividend + ") AS DECIMAL(38, 1)) AS VARCHAR), '.', '') AS HUGEINT)"
-                + " * CAST(100000000000 AS HUGEINT)";
-        String t = "((2 * " + n + ") // NULLIF(CAST((\"B\") AS HUGEINT), 0)) ";
-        return "SELECT COALESCE(CAST(CAST((" + t + "+ SIGN(" + t + ")) // 2 AS DECIMAL(38, 0)) * 0.000000000001"
-                + " AS DECIMAL(38, 12)), CASE WHEN (" + leaf + ") IS NOT NULL AND (\"B\") IS NOT NULL THEN"
-                + " error('Division by zero') END) AS \"R\" FROM \"T\"";
     }
 }
